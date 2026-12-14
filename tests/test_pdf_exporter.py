@@ -222,6 +222,12 @@ def main() -> int:
           and "@page { size: A4 landscape" not in html_portrait
           and "repeat(3, minmax(0, 1fr))" in html_portrait
           and "@page { size: A4 landscape; margin: 10mm 12mm; }" in html_all)
+    html_kw_only = pdf_exporter.build_stock_report_html(
+        "AVGO", ["overview"], orientation="landscape"
+    )
+    check("signature: orientation keyword works with default ai_outputs/cached_news",
+          "@page { size: A4 landscape; margin: 10mm 12mm; }" in html_kw_only
+          and "Data Update Timestamps" in html_kw_only)
     check("css: Thai fonts + mobile/iPad body font 13.5px + 1.55 line-height",
           '"Leelawadee UI", "Tahoma", sans-serif' in css
           and "font-size: 13.5px" in css

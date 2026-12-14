@@ -1737,8 +1737,13 @@ def _css_for_orientation(orientation: str | None = "landscape") -> str:
     return PDF_CSS
 
 
-def build_stock_report_html(ticker: str, selected_sections, ai_outputs, cached_news,
-                            orientation: str = "landscape") -> str:
+def build_stock_report_html(
+    ticker: str,
+    selected_sections,
+    ai_outputs: dict | None = None,
+    cached_news: list | None = None,
+    orientation: str = "landscape",
+) -> str:
     """Build a printable HTML report; Page 1 cover is always included."""
     ticker_text = str(ticker or "").strip().upper()
     if not ticker_text:
