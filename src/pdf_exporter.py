@@ -1,16 +1,20 @@
-"""Local stock analysis PDF report exporter (SQLite + headless Edge)."""
+"""Local stock analysis PDF report exporter (SQLite + Pillow charts + headless Edge)."""
 from __future__ import annotations
 
+import base64
 import html as html_lib
+import io
+import math
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
+
+from PIL import Image, ImageDraw, ImageFont
 
 from src.database import get_connection
 from src.calc_engine import (
@@ -21,30 +25,37 @@ from src.calc_engine import (
     format_capital_model,
     is_bdc_company,
     normalize_capital_model,
+    payout_ratios,
     simulate_graham_scales,
     value_stock,
 )
 
 SELECTABLE_SECTIONS = (
-    "overview_valuation",
-    "financials_fcf",
-    "dividends",
-    "technicals",
-    "segments_filings",
+    "overview",
+    "financials",
+    "revenue_margins",
+    "valuation",
     "news",
     "ai_local",
     "ai_deepseek",
 )
 
 SECTION_LABELS = {
-    "overview_valuation": "overview_valuation — Overview & Valuation",
-    "financials_fcf": "financials_fcf — Financials & FCF",
-    "dividends": "dividends — Dividends",
-    "technicals": "technicals — Technical Indicators",
-    "segments_filings": "segments_filings — Segments & SEC Filings",
-    "news": "news — News & Form 8-K",
-    "ai_local": "ai_local — Local AI Analysis",
-    "ai_deepseek": "ai_deepseek — DeepSeek API Analysis",
+    "overview": "overview — Overview",
+    "financials": "financials — งบการเงิน",
+    "revenue_margins": "revenue_margins — เจาะลึกรายได้และมาร์จิ้น",
+    "valuation": "valuation — Valuation Engine",
+    "news": "news — ข่าว",
+    "ai_local": "ai_local — AI Analysis (Local AI)",
+    "ai_deepseek": "ai_deepseek — AI Analysis (DeepSeek API)",
+}
+
+LEGACY_SECTION_ALIASES = {
+    "overview_valuation": "overview",
+    "financials_fcf": "financials",
+    "segments_filings": "revenue_margins",
+    "dividends": "overview",
+    "technicals": "overview",
 }
 
 PDF_CSS = """
@@ -94,6 +105,7 @@ body {
 .cover-card .badge { background: rgba(255,255,255,0.96); }
 h2 { font-size: 16px; margin: 0 0 8px; color: #0f172a; }
 h3 { font-size: 14px; margin: 10px 0 6px; color: #1e293b; }
+h4 { font-size: 13px; margin: 8px 0 4px; color: #334155; }
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -113,7 +125,7 @@ table {
   width: 100%;
   border-collapse: collapse;
   font-size: 12px;
-  margin: 4px 0 2px;
+  margin: 4px 0 8px;
 }
 th, td {
   border: 1px solid #e2e8f0;
@@ -124,6 +136,18 @@ th, td {
 }
 th { background: #f1f5f9; font-weight: 700; color: #334155; }
 tr { break-inside: avoid; page-break-inside: avoid; }
+.chart-card {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 8px 10px 6px;
+  margin: 8px 0 10px;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+.chart-card h3 { margin: 0 0 4px; font-size: 13px; }
+.chart-card img { width: 100%; height: auto; display: block; border-radius: 8px; break-inside: avoid; }
+.chart-card.fallback { background: #fff7ed; border-color: #fed7aa; }
 .news-item, .ai-followup { border-left: 3px solid #2563eb; padding: 6px 9px; margin: 6px 0; background: #f8fafc; border-radius: 0 8px 8px 0; break-inside: avoid; }
 .muted { color: #64748b; }
 .ai-markdown { font-size: 13.5px; line-height: 1.55; }
@@ -133,13 +157,25 @@ tr { break-inside: avoid; page-break-inside: avoid; }
 .section-note { font-size: 11.5px; color: #64748b; margin-top: 4px; }
 """
 
+# ---------------------------------------------------------------------------
+# Formatting
+# ---------------------------------------------------------------------------
 
-def _fmt_money(value: Any) -> str:
+def _num(value: Any) -> float | None:
     if value is None:
-        return "N/A"
+        return None
     try:
         num = float(value)
+        if math.isnan(num) or math.isinf(num):
+            return None
+        return num
     except (TypeError, ValueError):
+        return None
+
+
+def _fmt_money(value: Any) -> str:
+    num = _num(value)
+    if num is None:
         return "N/A"
     sign = "-" if num < 0 else ""
     num_abs = abs(num)
@@ -151,35 +187,30 @@ def _fmt_money(value: Any) -> str:
 
 
 def _fmt_money_plain(value: Any) -> str:
-    if value is None:
-        return "N/A"
-    try:
-        num = float(value)
-    except (TypeError, ValueError):
+    num = _num(value)
+    if num is None:
         return "N/A"
     if abs(num) >= 1_000_000_000:
         return f"{num / 1_000_000_000:,.2f}B"
     if abs(num) >= 1_000_000:
         return f"{num / 1_000_000:,.2f}M"
+    if abs(num) >= 1_000:
+        return f"{num / 1_000:,.2f}K"
     return f"{num:,.2f}"
 
 
 def _fmt_pct(value: Any) -> str:
-    if value is None:
+    num = _num(value)
+    if num is None:
         return "N/A"
-    try:
-        return f"{float(value):,.2f}%"
-    except (TypeError, ValueError):
-        return "N/A"
+    return f"{num:,.2f}%"
 
 
 def _fmt_ratio(value: Any) -> str:
-    if value is None:
+    num = _num(value)
+    if num is None:
         return "N/A"
-    try:
-        return f"{float(value):,.2f}"
-    except (TypeError, ValueError):
-        return "N/A"
+    return f"{num:,.2f}"
 
 
 def _as_dict(row: Any) -> dict:
@@ -198,6 +229,297 @@ def _latest_timestamp(value: Any) -> str:
         return "N/A"
     return str(value).strip()
 
+
+# ---------------------------------------------------------------------------
+# Chart rendering (Pillow -> crisp PNG data URIs)
+# ---------------------------------------------------------------------------
+
+_FONT_CACHE: dict[tuple[int, bool], Any] = {}
+_FONT_CANDIDATES = {
+    False: [
+        r"C:\Windows\Fonts\leelawadeeui.ttf",
+        r"C:\Windows\Fonts\leelawadee.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+    ],
+    True: [
+        r"C:\Windows\Fonts\leelawadeeui-bold.ttf",
+        r"C:\Windows\Fonts\leelawadeeui.ttf",
+        r"C:\Windows\Fonts\tahomabd.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+    ],
+}
+
+
+def _font(size: int, bold: bool = False):
+    key = (size, bold)
+    if key in _FONT_CACHE:
+        return _FONT_CACHE[key]
+    font = None
+    for candidate in _FONT_CANDIDATES.get(bold, _FONT_CANDIDATES[False]):
+        if Path(candidate).exists():
+            try:
+                font = ImageFont.truetype(candidate, size)
+                break
+            except Exception:
+                continue
+    if font is None:
+        try:
+            font = ImageFont.load_default(size=size)
+        except Exception:
+            font = ImageFont.load_default()
+    _FONT_CACHE[key] = font
+    return font
+
+
+def _text_w(draw: ImageDraw.ImageDraw, text: str, font) -> float:
+    try:
+        return float(draw.textlength(str(text), font=font))
+    except Exception:
+        return float(len(str(text)) * 8)
+
+
+def _fit_text(text: str, max_chars: int = 22) -> str:
+    text = str(text or "")
+    return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
+
+
+def _img_to_uri(img: Image.Image) -> str:
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
+def _axis_label(value: float, percent: bool = False) -> str:
+    if percent:
+        return f"{value:,.1f}%"
+    av = abs(value)
+    if av >= 1_000_000_000:
+        return f"{value / 1_000_000_000:,.1f}B"
+    if av >= 1_000_000:
+        return f"{value / 1_000_000:,.1f}M"
+    if av >= 1_000:
+        return f"{value / 1_000:,.1f}K"
+    if av >= 100:
+        return f"{value:,.0f}"
+    return f"{value:,.2f}"
+
+
+def _draw_title_legend(draw, width: int, title: str, series: list[tuple[str, list, str]]):
+    draw.text((34, 18), title, fill="#0f172a", font=_font(26, True))
+    x = 36
+    y = 54
+    for name, _values, color in series:
+        draw.rounded_rectangle((x, y + 3, x + 18, y + 18), radius=4, fill=color)
+        draw.text((x + 25, y), str(name), fill="#475569", font=_font(17))
+        x += int(_text_w(draw, str(name), _font(17)) + 44)
+        if x > width - 180:
+            x = 36
+            y += 23
+
+
+def _line_chart(title: str, labels: list[str], series: list[tuple[str, list, str]],
+                percent: bool = False) -> str | None:
+    cleaned: list[tuple[str, list[float | None], str]] = []
+    all_values: list[float] = []
+    for name, values, color in series:
+        vals = [_num(v) for v in values]
+        if any(v is not None for v in vals):
+            cleaned.append((str(name), vals, color))
+            all_values.extend(v for v in vals if v is not None)
+    if not labels or not cleaned or not all_values:
+        return None
+    width, height = 1200, 440
+    img = Image.new("RGB", (width, height), "#ffffff")
+    draw = ImageDraw.Draw(img)
+    _draw_title_legend(draw, width, title, [(n, v, c) for n, v, c in cleaned])
+    left, right, top, bottom = 92, width - 36, 102, height - 64
+    y_min, y_max = min(all_values), max(all_values)
+    if percent:
+        y_min = min(y_min, 0.0)
+    if y_max == y_min:
+        y_max += 1.0
+        y_min -= 1.0
+    pad = (y_max - y_min) * 0.08
+    y_min -= pad
+    y_max += pad
+    grid_color = "#e2e8f0"
+    text_color = "#64748b"
+    for i in range(5):
+        gy = top + (bottom - top) * i / 4
+        draw.line((left, gy, right, gy), fill=grid_color, width=1)
+        val = y_max - (y_max - y_min) * i / 4
+        label = _axis_label(val, percent)
+        draw.text((8, gy - 10), label, fill=text_color, font=_font(15))
+    n = len(labels)
+    x_positions = [left + (right - left) * (i / (n - 1) if n > 1 else 0.5) for i in range(n)]
+    step = max(1, math.ceil(n / 8))
+    for i, label in enumerate(labels):
+        if i % step == 0 or i == n - 1:
+            text = _fit_text(str(label), 14)
+            tw = _text_w(draw, text, _font(14))
+            draw.text((x_positions[i] - tw / 2, bottom + 10), text,
+                      fill=text_color, font=_font(14))
+    def ypix(v):
+        return top + (y_max - v) / (y_max - y_min) * (bottom - top)
+    for name, vals, color in cleaned:
+        prev = None
+        for i, val in enumerate(vals):
+            if val is None:
+                prev = None
+                continue
+            px, py = x_positions[i], ypix(val)
+            if prev is not None:
+                draw.line((prev[0], prev[1], px, py), fill=color, width=4)
+            draw.ellipse((px - 4, py - 4, px + 4, py + 4), fill=color)
+            prev = (px, py)
+    return _img_to_uri(img)
+
+
+def _bar_chart(title: str, labels: list[str], series: list[tuple[str, list, str]],
+               percent: bool = False) -> str | None:
+    cleaned: list[tuple[str, list[float | None], str]] = []
+    all_values: list[float] = []
+    for name, values, color in series:
+        vals = [_num(v) for v in values]
+        if any(v is not None for v in vals):
+            cleaned.append((str(name), vals, color))
+            all_values.extend(v for v in vals if v is not None)
+    if not labels or not cleaned or not all_values:
+        return None
+    width, height = 1200, 440
+    img = Image.new("RGB", (width, height), "#ffffff")
+    draw = ImageDraw.Draw(img)
+    _draw_title_legend(draw, width, title, [(n, v, c) for n, v, c in cleaned])
+    left, right, top, bottom = 92, width - 36, 110, height - 64
+    y_min = min(0.0, min(all_values))
+    y_max = max(0.0, max(all_values))
+    if y_max == y_min:
+        y_max = 1.0
+    pad = (y_max - y_min) * 0.08
+    if y_max > 0:
+        y_max += pad
+    if y_min < 0:
+        y_min -= pad
+    grid_color = "#e2e8f0"
+    text_color = "#64748b"
+    for i in range(5):
+        gy = top + (bottom - top) * i / 4
+        draw.line((left, gy, right, gy), fill=grid_color, width=1)
+        val = y_max - (y_max - y_min) * i / 4
+        draw.text((8, gy - 10), _axis_label(val, percent), fill=text_color, font=_font(15))
+    zero_y = top + (y_max - 0.0) / (y_max - y_min) * (bottom - top) if y_max != y_min else bottom
+    n = len(labels)
+    group_width = (right - left) / max(n, 1)
+    bar_count = len(cleaned)
+    bar_gap = 4
+    inner = group_width * 0.72
+    bar_width = max(4.0, inner / max(bar_count, 1) - bar_gap)
+    def ypix(v):
+        return top + (y_max - v) / (y_max - y_min) * (bottom - top)
+    for i, label in enumerate(labels):
+        center = left + group_width * (i + 0.5)
+        group_left = center - inner / 2
+        for j, (name, vals, color) in enumerate(cleaned):
+            val = vals[i] if i < len(vals) else None
+            if val is None:
+                continue
+            bx0 = group_left + j * (bar_width + bar_gap)
+            bx1 = bx0 + bar_width
+            py = ypix(val)
+            y0, y1 = (py, zero_y) if val >= 0 else (zero_y, py)
+            if abs(y1 - y0) < 1:
+                y1 = y0 + 1
+            draw.rectangle((bx0, y0, bx1, y1), fill=color)
+        text = _fit_text(str(label), 13)
+        tw = _text_w(draw, text, _font(14))
+        draw.text((center - tw / 2, bottom + 10), text, fill=text_color, font=_font(14))
+    return _img_to_uri(img)
+
+
+def _donut_chart(title: str, labels: list[str], values: list[Any]) -> str | None:
+    pairs = []
+    for label, value in zip(labels, values):
+        val = _num(value)
+        if val is not None and val > 0:
+            pairs.append((str(label), val))
+    if not pairs:
+        return None
+    pairs.sort(key=lambda item: item[1], reverse=True)
+    total = sum(v for _, v in pairs)
+    if total <= 0:
+        return None
+    colors = ["#2563eb", "#0ea5e9", "#22c55e", "#f59e0b", "#ef4444",
+              "#8b5cf6", "#14b8a6", "#f97316", "#64748b", "#ec4899"]
+    width, height = 1120, 420
+    img = Image.new("RGB", (width, height), "#ffffff")
+    draw = ImageDraw.Draw(img)
+    draw.text((34, 18), title, fill="#0f172a", font=_font(26, True))
+    cx, cy, r = 280, 230, 135
+    box = (cx - r, cy - r, cx + r, cy + r)
+    start = -90.0
+    for idx, (label, val) in enumerate(pairs[:10]):
+        sweep = val / total * 360.0
+        color = colors[idx % len(colors)]
+        draw.pieslice(box, start=start, end=start + sweep, fill=color, outline="#ffffff", width=3)
+        start += sweep
+    inner_r = 78
+    draw.ellipse((cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r), fill="#ffffff")
+    draw.text((cx - 38, cy - 12), "Mix", fill="#334155", font=_font(20, True))
+    lx, ly = 520, 105
+    for idx, (label, val) in enumerate(pairs[:10]):
+        color = colors[idx % len(colors)]
+        draw.rounded_rectangle((lx, ly + 3, lx + 18, ly + 21), radius=4, fill=color)
+        pct = val / total * 100.0
+        line = f"{_fit_text(label, 26)}  {_fmt_money_plain(val)} ({pct:,.1f}%)"
+        draw.text((lx + 27, ly), line, fill="#334155", font=_font(18))
+        ly += 29
+    return _img_to_uri(img)
+
+
+def _chart_card(title: str, data_uri: str | None, fallback_html: str) -> str:
+    if data_uri:
+        return (
+            '<div class="chart-card">'
+            f'<h3>{title}</h3>'
+            f'<img src="{data_uri}" alt="{html_lib.escape(title)}">'
+            '</div>'
+        )
+    return (
+        '<div class="chart-card fallback">'
+        f'<h3>{title} — ตารางข้อมูล (ไม่มีข้อมูลกราฟ)</h3>'
+        f'{fallback_html or "<p class=\"muted\">ไม่มีข้อมูลสำหรับกราฟ</p>"}'
+        '</div>'
+    )
+
+
+def _table(headers: list[str], rows: list[list[Any]]) -> str:
+    head = "".join(f"<th>{html_lib.escape(str(h))}</th>" for h in headers)
+    if not rows:
+        return (
+            '<table class="fallback-table"><thead><tr>'
+            f'{head}</tr></thead><tbody><tr><td colspan="{max(1, len(headers))}">'
+            'ไม่มีข้อมูล</td></tr></tbody></table>'
+        )
+    body = "".join(
+        "<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>"
+        for row in rows
+    )
+    return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+
+
+def _kv_table(rows: list[tuple[str, Any]]) -> str:
+    return _table(["รายการ", "ข้อมูล"], [
+        [html_lib.escape(str(label)), value] for label, value in rows
+    ])
+
+
+# ---------------------------------------------------------------------------
+# SQLite data helpers
+# ---------------------------------------------------------------------------
 
 def _load_cover_metrics(conn, ticker: str) -> dict:
     ticker = ticker.upper()
@@ -247,35 +569,37 @@ def _load_cover_metrics(conn, ticker: str) -> dict:
         sic_description=sic_description,
     )
     zones = {}
+    dcf_data = {}
     dcf_fair_value = None
+    sector_fair = {}
     sector_fair_value = None
+    graham_scales = []
     graham_base = None
     if valuation is not None:
         try:
             dcf_data = calculate_dcf_fair_value(ticker)
             dcf_fair_value = dcf_data.get("fair_value")
         except Exception:
+            dcf_data = {}
             dcf_fair_value = None
         try:
-            sector_fair = calculate_sector_fair_value(
-                ticker, allow_network=False
-            )
+            sector_fair = calculate_sector_fair_value(ticker, allow_network=False)
             sector_fair_value = sector_fair.get("fair_value")
-            relative_method = sector_fair.get("primary_method")
         except Exception:
+            sector_fair = {}
             sector_fair_value = None
-            relative_method = None
         try:
-            g_scales = simulate_graham_scales(
+            graham_scales = simulate_graham_scales(
                 valuation.graham_ttm_eps, valuation.graham_aaa_yield,
                 valuation.price,
             )
             graham_base = next(
-                (row.get("Graham Intrinsic Value ($)") for row in g_scales
+                (row.get("Graham Intrinsic Value ($)") for row in graham_scales
                  if row.get("growth_pct") == 8.0),
                 None,
             )
         except Exception:
+            graham_scales = []
             graham_base = None
         primary_fair = (
             dcf_fair_value
@@ -283,15 +607,12 @@ def _load_cover_metrics(conn, ticker: str) -> dict:
             else sector_fair_value
         )
         try:
-            zones = build_price_zones(
-                ticker, valuation, base_fair_value=primary_fair
-            )
+            zones = build_price_zones(ticker, valuation, base_fair_value=primary_fair)
         except Exception:
             zones = {}
     price = valuation.price if valuation is not None else market.get("close_price_usd")
     price_date = (
-        valuation.price_date if valuation is not None
-        else market.get("price_date")
+        valuation.price_date if valuation is not None else market.get("price_date")
     )
     return {
         "ticker": ticker,
@@ -303,7 +624,7 @@ def _load_cover_metrics(conn, ticker: str) -> dict:
         "capital_model": model,
         "capital_model_label": capital_label,
         "is_bdc": bool(
-            (valuation.is_bdc if valuation is not None else False)
+            (getattr(valuation, "is_bdc", False) if valuation is not None else False)
             or is_bdc_company(ticker, sic_code, sic_description)
         ),
         "market": market,
@@ -313,9 +634,12 @@ def _load_cover_metrics(conn, ticker: str) -> dict:
         "zone_status": zones.get("status") or "UNKNOWN",
         "zones": zones,
         "valuation": valuation,
+        "dcf_data": dcf_data,
         "dcf_fair_value": dcf_fair_value,
+        "sector_fair": sector_fair,
         "sector_fair_value": sector_fair_value,
-        "relative_method": relative_method if valuation is not None else None,
+        "relative_method": sector_fair.get("method") or sector_fair.get("primary_method"),
+        "graham_scales": graham_scales,
         "graham_base": graham_base,
         "timestamps": {
             "SEC Filings / Financials updated": _latest_timestamp(sec_ts),
@@ -337,6 +661,219 @@ def get_stock_cover_data(ticker: str) -> dict:
         conn.close()
 
 
+def _annual_records(conn, ticker: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT fiscal_year, line_item, period_end_date, statement_type, period_type,"
+        " value_usd FROM canonical_financials WHERE ticker=? AND value_usd IS NOT NULL"
+        " AND ((statement_type IN ('IS','CF') AND period_type='Y')"
+        "      OR (statement_type='BS' AND period_type='I'))",
+        (ticker.upper(),),
+    ).fetchall()
+    annual: dict[int, dict] = {}
+    ends: dict[int, str] = {}
+    item_ends: dict[tuple[int, str], str] = {}
+    for raw in rows:
+        row = _as_dict(raw)
+        try:
+            year = int(row["fiscal_year"])
+        except (TypeError, ValueError):
+            continue
+        item = row["line_item"]
+        value = _num(row.get("value_usd"))
+        if value is None:
+            continue
+        period_end = str(row.get("period_end_date") or "")
+        if period_end and (year not in ends or period_end > ends[year]):
+            ends[year] = period_end
+        key = (year, item)
+        if item not in annual.setdefault(year, {}) or period_end >= item_ends.get(key, ""):
+            annual[year][item] = value
+            item_ends[key] = period_end
+    records: list[dict] = []
+    for year in sorted(annual):
+        d = annual[year]
+        rev = _num(d.get("revenue"))
+        gross = _num(d.get("gross_profit"))
+        op = _num(d.get("operating_income"))
+        net = _num(d.get("net_income"))
+        ocf = _num(d.get("ocf"))
+        capex = _num(d.get("capex"))
+        fcf = _num(d.get("fcf"))
+        if fcf is None and ocf is not None and capex is not None:
+            fcf = ocf - capex
+        debt = _num(d.get("total_debt"))
+        if debt is None:
+            parts = [_num(d.get("short_term_debt")), _num(d.get("long_term_debt"))]
+            if any(p is not None for p in parts):
+                debt = sum(p for p in parts if p is not None)
+        cash = _num(d.get("cash_and_equivalents"))
+        equity = _num(d.get("total_equity"))
+        eps = _num(d.get("eps_diluted"))
+        pretax = _num(d.get("pretax_income"))
+        tax_exp = _num(d.get("income_tax_expense"))
+        tax_rate = None
+        if pretax and pretax > 0 and tax_exp is not None:
+            tax_rate = max(0.0, min(0.6, tax_exp / pretax))
+        if tax_rate is None:
+            tax_rate = 0.21
+        nopat = op * (1 - tax_rate) if op is not None else None
+        invested = None
+        if debt is not None and equity is not None:
+            invested = debt + equity - (cash or 0.0)
+        roic = (nopat / invested * 100.0) if (
+            nopat is not None and invested and invested > 0
+        ) else None
+        roe = (net / equity * 100.0) if (
+            net is not None and equity and equity > 0
+        ) else None
+        dividends = _num(d.get("dividends_paid"))
+        buybacks = _num(d.get("buybacks"))
+        records.append({
+            "year": year,
+            "period_end": ends.get(year, "N/A"),
+            "revenue": rev,
+            "gross_profit": gross,
+            "operating_income": op,
+            "net_income": net,
+            "eps_diluted": eps,
+            "shares_diluted": _num(d.get("shares_diluted_wa")),
+            "ocf": ocf,
+            "capex": capex,
+            "fcf": fcf,
+            "total_debt": debt,
+            "cash": cash,
+            "equity": equity,
+            "dividends_paid": dividends,
+            "buybacks": buybacks,
+            "gross_margin": (gross / rev * 100.0) if rev and gross is not None else None,
+            "operating_margin": (op / rev * 100.0) if rev and op is not None else None,
+            "net_margin": (net / rev * 100.0) if rev and net is not None else None,
+            "roe": roe,
+            "roic": roic,
+            "effective_tax_rate": tax_rate,
+        })
+    return records
+
+
+def _quarter_records(conn, ticker: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT fiscal_year, fiscal_period, line_item, period_end_date, value_usd"
+        " FROM canonical_financials WHERE ticker=? AND value_usd IS NOT NULL"
+        " AND period_type='Q' AND statement_type IN ('IS','CF')",
+        (ticker.upper(),),
+    ).fetchall()
+    periods: dict[str, dict] = {}
+    for raw in rows:
+        row = _as_dict(raw)
+        end = str(row.get("period_end_date") or "")
+        if not end:
+            continue
+        item = row["line_item"]
+        val = _num(row.get("value_usd"))
+        if val is None:
+            continue
+        d = periods.setdefault(end, {
+            "period_end": end,
+            "fiscal_year": row.get("fiscal_year"),
+            "fiscal_period": row.get("fiscal_period"),
+        })
+        d[item] = val
+    result = []
+    for end in sorted(periods, reverse=True)[:8]:
+        d = periods[end]
+        ocf = _num(d.get("ocf"))
+        capex = _num(d.get("capex"))
+        fcf = _num(d.get("fcf"))
+        if fcf is None and ocf is not None and capex is not None:
+            fcf = ocf - capex
+        d["fcf"] = fcf
+        result.append(d)
+    return result
+
+
+def _latest_segment_data(conn, ticker: str) -> tuple[list[dict], list[tuple[str, list[dict]]]]:
+    rows = conn.execute(
+        "SELECT fiscal_year, period_end, period_type, dimension_type,"
+        " segment_name, revenue, operating_income, segment_da"
+        " FROM revenue_segments WHERE ticker=? AND revenue IS NOT NULL"
+        " ORDER BY fiscal_year DESC, period_end DESC, revenue DESC",
+        (ticker.upper(),),
+    ).fetchall()
+    all_rows = [_as_dict(r) for r in rows]
+    if not all_rows:
+        return [], []
+    latest_year = all_rows[0].get("fiscal_year")
+    latest_period = all_rows[0].get("period_end")
+    latest = [
+        r for r in all_rows
+        if r.get("fiscal_year") == latest_year and r.get("period_end") == latest_period
+    ]
+    by_dimension: dict[str, list[dict]] = {}
+    for row in latest:
+        by_dimension.setdefault(str(row.get("dimension_type") or "OTHER"), []).append(row)
+    ordered = sorted(
+        by_dimension.items(),
+        key=lambda item: sum(_num(r.get("revenue")) or 0 for r in item[1]),
+        reverse=True,
+    )
+    return latest, ordered
+
+
+def _latest_kpis(conn, ticker: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT segment_name, kpi_name, unit, period_label, kpi_value, source_note"
+        " FROM segment_kpis WHERE ticker=? ORDER BY id DESC LIMIT 24",
+        (ticker.upper(),),
+    ).fetchall()
+    return [_as_dict(r) for r in rows]
+
+
+def _recent_sec_8k(conn, ticker: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT form_type, filed_date, period_end_date, accession_number, source_url"
+        " FROM sec_filings WHERE ticker=? AND form_type LIKE '8-K%'"
+        " ORDER BY filed_date DESC, filing_id DESC LIMIT 12",
+        (ticker.upper(),),
+    ).fetchall()
+    if not rows:
+        rows = conn.execute(
+            "SELECT form_type, filed_date, period_end_date, accession_number, source_url"
+            " FROM sec_filings WHERE ticker=?"
+            " ORDER BY filed_date DESC, filing_id DESC LIMIT 12",
+            (ticker.upper(),),
+        ).fetchall()
+    return [_as_dict(r) for r in rows]
+
+
+def _payout_rows(conn, ticker: str, cover: dict) -> list[dict]:
+    records = _annual_records(conn, ticker)
+    model = cover.get("capital_model") or "unclassified"
+    rows = []
+    for rec in reversed(records):
+        try:
+            ratios = payout_ratios(
+                rec.get("dividends_paid"), rec.get("buybacks"),
+                rec.get("net_income"), rec.get("fcf"), model,
+            )
+        except Exception:
+            net = _num(rec.get("net_income"))
+            fcf = _num(rec.get("fcf"))
+            div = abs(_num(rec.get("dividends_paid")) or 0.0)
+            buy = abs(_num(rec.get("buybacks")) or 0.0)
+            ratios = {
+                "net_income_payout_pct": (div / net * 100) if net and net > 0 else None,
+                "fcf_payout_pct": (div / fcf * 100) if fcf and fcf > 0 else None,
+                "total_shareholder_payout_fcf_pct": ((div + buy) / fcf * 100) if fcf and fcf > 0 else None,
+            }
+        rows.append({
+            "year": rec["year"],
+            "net_income_payout_pct": ratios.get("net_income_payout_pct"),
+            "fcf_payout_pct": ratios.get("fcf_payout_pct"),
+            "total_shareholder_payout_fcf_pct": ratios.get("total_shareholder_payout_fcf_pct"),
+        })
+    return rows
+
+
 def _badge_class(status: str) -> str:
     status_text = str(status or "").upper()
     if status_text in {"BUY", "IN_BUY_ZONE"}:
@@ -347,6 +884,10 @@ def _badge_class(status: str) -> str:
         return "badge-amber"
     return "badge-slate"
 
+
+# ---------------------------------------------------------------------------
+# Markdown / HTML helpers
+# ---------------------------------------------------------------------------
 
 def _markdown_to_html(text: str) -> str:
     escaped = html_lib.escape(str(text or ""))
@@ -409,23 +950,20 @@ def _render_cover(cover: dict) -> str:
     price_text = _fmt_money(cover.get("price"))
     price_date = cover.get("price_date") or "N/A"
     kval = valuation
-    quality_score = kval.quality_score_pct if kval is not None else None
-    valuation_score = kval.valuation_score_pct if kval is not None else None
-    quality_verdict = kval.quality_verdict if kval is not None else "N/A"
-    valuation_verdict = kval.valuation_verdict if kval is not None else "N/A"
+    quality_score = getattr(kval, "quality_score_pct", None) if kval is not None else None
+    valuation_score = getattr(kval, "valuation_score_pct", None) if kval is not None else None
+    quality_verdict = getattr(kval, "quality_verdict", None) if kval is not None else None
+    valuation_verdict = getattr(kval, "valuation_verdict", None) if kval is not None else None
     trailing_pe = kval.trailing_pe if kval is not None else None
     pb_ratio = kval.pb_ratio if kval is not None else None
     roe_pct = kval.roe_pct if kval is not None else None
-    dcf_value = cover.get("dcf_fair_value") or (
-        kval.dcf_value if kval is not None else None
-    )
+    dcf_value = cover.get("dcf_fair_value") or getattr(kval, "dcf_value", None)
     relative_value = cover.get("sector_fair_value")
     if relative_value is None and kval is not None:
-        relative_value = kval.ddm_value
+        relative_value = kval.ddm_value if hasattr(kval, "ddm_value") else None
     graham_value = cover.get("graham_base")
     if graham_value is None and kval is not None:
         graham_value = kval.graham_value
-    target_buy = zones.get("base_fair_value")
     kpis = [
         ("Quality Score", f"{quality_score:.0f}%" if quality_score is not None else "N/A",
          str(quality_verdict or "N/A")),
@@ -469,176 +1007,76 @@ def _render_cover(cover: dict) -> str:
     </section>"""
 
 
-def _render_overview_valuation(cover: dict) -> str:
-    valuation = cover.get("valuation")
+# ---------------------------------------------------------------------------
+# Section renderers (matching the 6 core web tabs)
+# ---------------------------------------------------------------------------
+
+def _fair_value_series(cover: dict) -> tuple[list[str], list[float]]:
+    labels = ["Price", "DCF", "Relative/DDM", "Graham", "Target Buy"]
     zones = cover.get("zones") or {}
-    rows = []
-    if valuation is not None:
-        rows = [
-            ("Current Price", _fmt_money(cover.get("price"))),
-            ("Market Cap", _fmt_money(valuation.market_cap if hasattr(valuation, "market_cap") else None)),
-            ("Trailing P/E", _fmt_ratio(valuation.trailing_pe)),
-            ("Forward P/E", _fmt_ratio(valuation.forward_pe)),
-            ("EV/EBITDA", _fmt_ratio(valuation.ev_to_ebitda)),
-            ("P/B", _fmt_ratio(valuation.pb_ratio)),
-            ("ROE", _fmt_pct(valuation.roe_pct)),
-            ("ROIC", _fmt_pct(valuation.roic_pct)),
-            ("DCF Fair Value", _fmt_money(cover.get("dcf_fair_value"))),
-            ("Relative / DDM Fair Value", _fmt_money(cover.get("sector_fair_value"))),
-            ("Benjamin Graham Fair Value", _fmt_money(cover.get("graham_base"))),
-            ("Target Buy / Buy Zone Threshold", _fmt_money(zones.get("buy_zone_max"))),
-            ("Buy Zone Status", str(cover.get("zone_label") or "N/A")),
-        ]
-    table_rows = "".join(
-        f"<tr><td>{html_lib.escape(label)}</td><td>{value}</td></tr>"
-        for label, value in rows
-    )
-    return f"""
-    <section class="card report-section" id="section-overview_valuation" data-section="overview_valuation">
-      <h2>Overview & Valuation</h2>
-      <table><tbody>{table_rows}</tbody></table>
-    </section>"""
+    values = [
+        _num(cover.get("price")),
+        _num(cover.get("dcf_fair_value")),
+        _num(cover.get("sector_fair_value")),
+        _num(cover.get("graham_base")),
+        _num(zones.get("buy_zone_max")),
+    ]
+    out_labels, out_values = [], []
+    for label, value in zip(labels, values):
+        if value is not None:
+            out_labels.append(label)
+            out_values.append(value)
+    return out_labels, out_values
 
 
-def _annual_rows(conn, ticker: str) -> list[dict]:
-    ticker = ticker.upper()
-    rows = conn.execute(
-        "SELECT fiscal_year, line_item, period_end_date, value_usd"
-        " FROM canonical_financials WHERE ticker=? AND value_usd IS NOT NULL"
-        " AND ((statement_type IN ('IS','CF') AND period_type='Y')"
-        "      OR (statement_type='BS' AND period_type='I'))",
-        (ticker,),
-    ).fetchall()
-    annual: dict[int, dict] = {}
-    ends: dict[int, str] = {}
-    for raw in rows:
-        row = _as_dict(raw)
-        try:
-            year = int(row["fiscal_year"])
-        except (TypeError, ValueError):
-            continue
-        item = row["line_item"]
-        value = float(row["value_usd"])
-        period_end = str(row.get("period_end_date") or "")
-        if period_end and (year not in ends or period_end > ends[year]):
-            ends[year] = period_end
-        d = annual.setdefault(year, {})
-        if item not in d or period_end >= str(d.get(f"_{item}_end", "")):
-            d[item] = value
-            d[f"_{item}_end"] = period_end
-    result = []
-    for year in sorted(annual, reverse=True):
-        d = annual[year]
-        rev = d.get("revenue")
-        gross = d.get("gross_profit")
-        op = d.get("operating_income")
-        net = d.get("net_income")
-        ocf = d.get("ocf")
-        capex = d.get("capex")
-        fcf = d.get("fcf")
-        if fcf is None and ocf is not None and capex is not None:
-            fcf = ocf - capex
-        debt_parts = [d.get("short_term_debt"), d.get("long_term_debt")]
-        total_debt = (
-            sum(p for p in debt_parts if p is not None)
-            if any(p is not None for p in debt_parts) else None
-        )
-        def margin(val):
-            if val is None:
-                return "N/A"
-            if rev and rev > 0:
-                return f"{_fmt_money_plain(val)} ({_fmt_pct(val / rev * 100.0)})"
-            return _fmt_money_plain(val)
-        result.append({
-            "year": year,
-            "period_end": ends.get(year, "N/A"),
-            "revenue": _fmt_money_plain(rev),
-            "gross": margin(gross),
-            "operating": margin(op),
-            "net": margin(net),
-            "eps": f"{float(d.get('eps_diluted')):,.2f}" if d.get("eps_diluted") is not None else "N/A",
-            "ocf": _fmt_money_plain(ocf),
-            "capex": _fmt_money_plain(capex),
-            "fcf": _fmt_money_plain(fcf),
-            "debt": _fmt_money_plain(total_debt),
-            "cash": _fmt_money_plain(d.get("cash_and_equivalents")),
-            "equity": _fmt_money_plain(d.get("total_equity")),
-        })
-    return result
-
-
-def _render_financials(conn, ticker: str) -> str:
-    rows = _annual_rows(conn, ticker)
-    if not rows:
-        body = '<p class="muted">ไม่มีข้อมูลงบการเงินรายปีใน SQLite</p>'
-    else:
-        headers = ["Fiscal Year", "Period End", "Revenue", "Gross Profit & Margin %",
-                   "Operating Income & Margin %", "Net Income & Margin %", "Diluted EPS",
-                   "Operating Cash Flow (CFO)", "Capex", "Real FCF", "Total Debt",
-                   "Cash & Equivalents", "Total Stockholders' Equity"]
-        head = "".join(f"<th>{html_lib.escape(h)}</th>" for h in headers)
-        trs = []
-        for r in rows:
-            trs.append(
-                f"<tr><td>FY{int(r['year'])}</td><td>{html_lib.escape(str(r['period_end']))}</td>"
-                f"<td>{r['revenue']}</td><td>{r['gross']}</td><td>{r['operating']}</td>"
-                f"<td>{r['net']}</td><td>{r['eps']}</td><td>{r['ocf']}</td>"
-                f"<td>{r['capex']}</td><td>{r['fcf']}</td><td>{r['debt']}</td>"
-                f"<td>{r['cash']}</td><td>{r['equity']}</td></tr>"
-            )
-        body = f"<table><thead><tr>{head}</tr></thead><tbody>{''.join(trs)}</tbody></table>"
-    return f"""
-    <section class="card report-section" id="section-financials_fcf" data-section="financials_fcf">
-      <h2>Financials & FCF</h2>
-      {body}
-    </section>"""
-
-
-def _render_dividends(conn, ticker: str, cover: dict) -> str:
-    rows = conn.execute(
-        "SELECT ex_date, fiscal_year, amount, currency, price_on_ex_date,"
-        " yield_on_ex_date_pct, pay_date FROM dividend_history"
-        " WHERE ticker=? ORDER BY ex_date DESC LIMIT 15",
-        (ticker.upper(),),
-    ).fetchall()
+def _render_overview(conn, ticker: str, cover: dict) -> str:
+    valuation = cover.get("valuation")
     market = cover.get("market") or {}
-    summary = (
-        '<div class="kpi-grid two-col">'
-        f'<div class="kpi-item"><div class="kpi-label">Yahoo Dividend Yield</div><div class="kpi-value">{_fmt_pct(market.get("yahoo_dividend_yield_pct"))}</div></div>'
-        f'<div class="kpi-item"><div class="kpi-label">Yahoo 5Y Avg Yield</div><div class="kpi-value">{_fmt_pct(market.get("yahoo_five_year_avg_yield_pct"))}</div></div>'
-        '</div>'
-    )
-    if not rows:
-        body = '<p class="muted">ไม่มีประวัติเงินปันผลใน SQLite</p>'
-    else:
-        head = ("<tr><th>Ex-Date</th><th>Fiscal Year</th><th>Amount</th>"
-                "<th>Currency</th><th>Price on Ex-Date</th><th>Yield %</th>"
-                "<th>Pay Date</th></tr>")
-        trs = []
-        for raw in rows:
-            r = _as_dict(raw)
-            trs.append(
-                f"<tr><td>{html_lib.escape(str(r.get('ex_date') or 'N/A'))}</td>"
-                f"<td>{html_lib.escape(str(r.get('fiscal_year') or 'N/A'))}</td>"
-                f"<td>{_fmt_ratio(r.get('amount'))}</td>"
-                f"<td>{html_lib.escape(str(r.get('currency') or 'N/A'))}</td>"
-                f"<td>{_fmt_ratio(r.get('price_on_ex_date'))}</td>"
-                f"<td>{_fmt_pct(r.get('yield_on_ex_date_pct'))}</td>"
-                f"<td>{html_lib.escape(str(r.get('pay_date') or 'N/A'))}</td></tr>"
-            )
-        body = f"<table><thead>{head}</thead><tbody>{''.join(trs)}</tbody></table>"
-    return f"""
-    <section class="card report-section" id="section-dividends" data-section="dividends">
-      <h2>Dividends</h2>
-      {summary}
-      <br>{body}
-    </section>"""
-
-
-def _render_technicals(cover: dict) -> str:
-    market = cover.get("market") or {}
-    items = [
-        ("Technical As-Of Date", market.get("tech_as_of_date") or market.get("price_date") or "N/A"),
+    zones = cover.get("zones") or {}
+    company = cover.get("company") or {}
+    badges_rows = [
+        ("Ticker", html_lib.escape(cover["ticker"])),
+        ("Company Name", html_lib.escape(str(cover.get("company_name") or "N/A"))),
+        ("Security Type", html_lib.escape(str(company.get("security_type") or "N/A"))),
+        ("Reporting Currency", html_lib.escape(str(company.get("reporting_currency") or "N/A"))),
+        ("ADR Ratio", html_lib.escape(f"{float(company.get('adr_ratio') or 1):g}")),
+        ("Capital Model", html_lib.escape(str(cover.get("capital_model_label") or "N/A"))),
+        ("Sector / Industry", html_lib.escape(str(cover.get("sector_industry") or "N/A"))),
+        ("Fiscal Year End", html_lib.escape(str(company.get("fiscal_year_end") or "N/A"))),
+    ]
+    valuation_rows = [
+        ("Current Market Price", _fmt_money(cover.get("price"))),
+        ("Price Date", html_lib.escape(str(cover.get("price_date") or "N/A"))),
+        ("Price Zone", html_lib.escape(str(cover.get("zone_label") or "N/A"))),
+        ("Trailing P/E", _fmt_ratio(getattr(valuation, "trailing_pe", None) if valuation else None)),
+        ("Forward P/E", _fmt_ratio(getattr(valuation, "forward_pe", None) if valuation else None)),
+        ("EV/EBITDA", _fmt_ratio(getattr(valuation, "ev_to_ebitda", None) if valuation else None)),
+        ("P/B", _fmt_ratio(getattr(valuation, "pb_ratio", None) if valuation else None)),
+        ("P/S", _fmt_ratio(getattr(valuation, "ps_ratio", None) if valuation else None)),
+        ("P/FCF", _fmt_ratio(getattr(valuation, "p_fcf", None) if valuation else None)),
+        ("ROE (%)", _fmt_pct(getattr(valuation, "roe_pct", None) if valuation else None)),
+        ("ROIC (%)", _fmt_pct(getattr(valuation, "roic_pct", None) if valuation else None)),
+        ("D/E Ratio", _fmt_ratio(getattr(valuation, "de_ratio", None) if valuation else None)),
+        ("ROIIC 3Y (%)", _fmt_pct(getattr(valuation, "roiic_3y_pct", None) if valuation else None)),
+        ("ROIIC 5Y (%)", _fmt_pct(getattr(valuation, "roiic_5y_pct", None) if valuation else None)),
+        ("FCF Yield (%)", _fmt_pct(getattr(valuation, "fcf_yield_pct", None) if valuation else None)),
+        ("FCF Margin (%)", _fmt_pct(getattr(valuation, "fcf_margin_pct", None) if valuation else None)),
+        ("Enterprise Value", _fmt_money(getattr(valuation, "enterprise_value", None) if valuation else None)),
+        ("Dividend Yield (%)", _fmt_pct(getattr(valuation, "dividend_yield_pct", market.get("yahoo_dividend_yield_pct")) if valuation else market.get("yahoo_dividend_yield_pct"))),
+        ("Cash Conversion Cycle (วัน)", _fmt_ratio(getattr(valuation, "ccc_days", None) if valuation else None)),
+        ("DSO (วัน)", _fmt_ratio(getattr(valuation, "dso_days", None) if valuation else None)),
+        ("DIO (วัน)", _fmt_ratio(getattr(valuation, "dio_days", None) if valuation else None)),
+        ("DPO (วัน)", _fmt_ratio(getattr(valuation, "dpo_days", None) if valuation else None)),
+        ("SBC % of Revenue", _fmt_pct(getattr(valuation, "sbc_pct_revenue", None) if valuation else None)),
+        ("DCF Fair Value", _fmt_money(cover.get("dcf_fair_value") or getattr(valuation, "dcf_value", None) if valuation else cover.get("dcf_fair_value"))),
+        ("Relative / DDM Fair Value", _fmt_money(cover.get("sector_fair_value"))),
+        ("Benjamin Graham Fair Value", _fmt_money(cover.get("graham_base"))),
+        ("Base Fair Value", _fmt_money(zones.get("base_fair_value"))),
+        ("Buy Zone Max", _fmt_money(zones.get("buy_zone_max"))),
+        ("Fair Zone Max", _fmt_money(zones.get("fair_zone_max"))),
+    ]
+    technical_rows = [
+        ("Technical As-Of Date", html_lib.escape(str(market.get("tech_as_of_date") or market.get("price_date") or "N/A"))),
         ("Close", _fmt_ratio(market.get("close_price_usd") if market.get("close_price_usd") is not None else market.get("close_price_local"))),
         ("EMA 200", _fmt_ratio(market.get("ema_200"))),
         ("Close vs EMA 200", _fmt_pct(market.get("price_vs_ema200_pct"))),
@@ -649,80 +1087,484 @@ def _render_technicals(cover: dict) -> str:
         ("Volume Latest", _fmt_money_plain(market.get("volume_latest"))),
         ("Volume 20D Avg", _fmt_money_plain(market.get("volume_avg_20d"))),
         ("Volume Ratio", _fmt_ratio(market.get("volume_ratio"))),
-        ("Candlestick Summary", market.get("candle_summary") or "N/A"),
+        ("Candlestick Summary", html_lib.escape(str(market.get("candle_summary") or "N/A"))),
     ]
-    kpis = "".join(
-        '<div class="kpi-item">'
-        f'<div class="kpi-label">{html_lib.escape(label)}</div>'
-        f'<div class="kpi-value">{html_lib.escape(str(value))}</div>'
-        '</div>'
-        for label, value in items
+    snapshot_rows = [
+        ("Market Cap (Yahoo)", _fmt_money(market.get("market_cap_usd"))),
+        ("Beta (Yahoo)", _fmt_ratio(market.get("beta"))),
+        ("Forward EPS (USD)", _fmt_money(market.get("forward_eps_usd"))),
+        ("Growth Estimate (Yahoo)", _fmt_pct(market.get("growth_estimate"))),
+        ("Earnings Date", html_lib.escape(str(market.get("earnings_date") or "N/A"))),
+        ("Shares Outstanding", _fmt_money_plain(market.get("shares_outstanding"))),
+        ("Dividend Yield (Yahoo)", _fmt_pct(market.get("yahoo_dividend_yield_pct"))),
+        ("Dividend Rate (Yahoo)", _fmt_money(market.get("yahoo_dividend_rate"))),
+        ("5Y Avg Yield (Yahoo)", _fmt_pct(market.get("yahoo_five_year_avg_yield_pct"))),
+        ("Ex-Dividend Date (Yahoo)", html_lib.escape(str(market.get("yahoo_ex_dividend_date") or "N/A"))),
+        ("Market Data Source", html_lib.escape(str(market.get("source") or "N/A"))),
+        ("Fetch Status", html_lib.escape(str(market.get("fetch_status") or "N/A"))),
+        ("Quality Notes", html_lib.escape(str(market.get("quality_notes") or "N/A"))),
+    ]
+    payout_rows = _payout_rows(conn, ticker, cover)
+    dividend_rows_db = conn.execute(
+        "SELECT ex_date, fiscal_year, amount, currency, yield_on_ex_date_pct"
+        " FROM dividend_history WHERE ticker=? ORDER BY ex_date DESC LIMIT 8",
+        (ticker.upper(),),
+    ).fetchall()
+    payout_table = _table(
+        ["Period", "Net Income Payout (%)", "FCF Payout (%)",
+         "Total Shareholder Payout / FCF (%)"],
+        [
+            [f"FY{int(r['year'])}", _fmt_pct(r["net_income_payout_pct"]),
+             _fmt_pct(r["fcf_payout_pct"]),
+             _fmt_pct(r["total_shareholder_payout_fcf_pct"])]
+            for r in reversed(payout_rows)
+        ],
     )
+    dividend_table = _table(
+        ["Ex-Date", "Fiscal Year", "Amount", "Currency", "Yield %"],
+        [
+            [html_lib.escape(str(_as_dict(r).get("ex_date") or "N/A")),
+             html_lib.escape(str(_as_dict(r).get("fiscal_year") or "N/A")),
+             _fmt_ratio(_as_dict(r).get("amount")),
+             html_lib.escape(str(_as_dict(r).get("currency") or "N/A")),
+             _fmt_pct(_as_dict(r).get("yield_on_ex_date_pct"))]
+            for r in dividend_rows_db
+        ],
+    )
+    labels, values = _fair_value_series(cover)
+    overview_uri = _bar_chart(
+        "Overview — Price vs Fair Value Snapshot", labels,
+        [("USD / Share", values, "#2563eb")],
+    ) if labels else None
+    overview_fallback = _kv_table([
+        ("Current Price", _fmt_money(cover.get("price"))),
+        ("DCF Fair Value", _fmt_money(cover.get("dcf_fair_value"))),
+        ("Relative / DDM Fair Value", _fmt_money(cover.get("sector_fair_value"))),
+        ("Benjamin Graham Fair Value", _fmt_money(cover.get("graham_base"))),
+        ("Target Buy", _fmt_money(zones.get("buy_zone_max"))),
+    ])
     return f"""
-    <section class="card report-section" id="section-technicals" data-section="technicals">
-      <h2>Technical Indicators (Yahoo Finance — Display-Only)</h2>
-      <div class="kpi-grid two-col">{kpis}</div>
+    <section class="card report-section" id="section-overview" data-section="overview">
+      <h2>Overview</h2>
+      <h3>Company & Capital Model</h3>
+      {_kv_table(badges_rows)}
+      <h3>Valuation Summary</h3>
+      {_kv_table(valuation_rows)}
+      <h3>Yahoo Market Snapshot (Display-Only)</h3>
+      {_kv_table(snapshot_rows)}
+      <h3>Technical Snapshot (Yahoo Finance — Display-Only)</h3>
+      {_kv_table(technical_rows)}
+      <h3>Dividends & Payout</h3>
+      {payout_table}
+      {dividend_table}
+      <h3>Overview Chart</h3>
+      {_chart_card("Overview — Price vs Fair Value Snapshot", overview_uri, overview_fallback)}
     </section>"""
 
 
-def _render_segments_filings(conn, ticker: str) -> str:
-    seg_rows = conn.execute(
-        "SELECT fiscal_year, period_end, dimension_type, segment_name, revenue,"
-        " operating_income, segment_da FROM revenue_segments"
-        " WHERE ticker=? ORDER BY fiscal_year DESC, revenue DESC LIMIT 20",
-        (ticker.upper(),),
-    ).fetchall()
-    filing_rows = conn.execute(
-        "SELECT form_type, filed_date, period_end_date, accession_number"
-        " FROM sec_filings WHERE ticker=?"
-        " ORDER BY filed_date DESC, filing_id DESC LIMIT 12",
-        (ticker.upper(),),
-    ).fetchall()
-    if seg_rows:
-        head = ("<tr><th>FY</th><th>Period End</th><th>Dimension</th>"
-                "<th>Segment</th><th>Revenue</th><th>Operating Income</th>"
-                "<th>Segment D&A</th></tr>")
-        trs = "".join(
-            f"<tr><td>{html_lib.escape(str(_as_dict(r).get('fiscal_year') or 'N/A'))}</td>"
-            f"<td>{html_lib.escape(str(_as_dict(r).get('period_end') or 'N/A'))}</td>"
-            f"<td>{html_lib.escape(str(_as_dict(r).get('dimension_type') or 'N/A'))}</td>"
-            f"<td>{html_lib.escape(str(_as_dict(r).get('segment_name') or 'N/A'))}</td>"
-            f"<td>{_fmt_money_plain(_as_dict(r).get('revenue'))}</td>"
-            f"<td>{_fmt_money_plain(_as_dict(r).get('operating_income'))}</td>"
-            f"<td>{_fmt_money_plain(_as_dict(r).get('segment_da'))}</td></tr>"
-            for r in seg_rows
-        )
-        seg_html = f"<table><thead>{head}</thead><tbody>{trs}</tbody></table>"
+def _render_financials(conn, ticker: str, cover: dict) -> str:
+    records = _annual_records(conn, ticker)
+    table_rows = []
+    for rec in reversed(records):
+        def margin(val, rev=rec["revenue"]):
+            if val is None:
+                return "N/A"
+            base = f"{_fmt_money_plain(val)}"
+            if rev and rev > 0:
+                base += f" ({_fmt_pct(val / rev * 100.0)})"
+            return base
+        table_rows.append([
+            f"FY{int(rec['year'])}",
+            html_lib.escape(str(rec["period_end"])),
+            _fmt_money_plain(rec["revenue"]),
+            margin(rec.get("gross_profit")),
+            margin(rec.get("operating_income")),
+            margin(rec.get("net_income")),
+            _fmt_ratio(rec.get("eps_diluted")),
+            _fmt_money_plain(rec.get("ocf")),
+            _fmt_money_plain(rec.get("capex")),
+            _fmt_money_plain(rec.get("fcf")),
+            _fmt_money_plain(rec.get("total_debt")),
+            _fmt_money_plain(rec.get("cash")),
+            _fmt_money_plain(rec.get("equity")),
+            _fmt_pct(rec.get("roic")),
+            _fmt_pct(rec.get("roe")),
+            _fmt_money_plain(rec.get("shares_diluted")),
+            _fmt_money_plain(rec.get("buybacks")),
+        ])
+    annual_table = _table(
+        ["Fiscal Year", "Period End", "Revenue", "Gross Profit & Margin %",
+         "Operating Income & Margin %", "Net Income & Margin %", "Diluted EPS",
+         "Operating Cash Flow (CFO)", "Capex", "Real FCF", "Total Debt",
+         "Cash & Equivalents", "Total Stockholders' Equity", "ROIC (%)", "ROE (%)",
+         "Diluted Shares", "Share Buybacks"],
+        table_rows,
+    )
+    quarters = _quarter_records(conn, ticker)
+    quarter_table = _table(
+        ["Quarter End", "Fiscal Year", "Period", "Revenue", "Net Income",
+         "CFO", "Capex", "Real FCF"],
+        [
+            [html_lib.escape(str(q.get("period_end") or "N/A")),
+             html_lib.escape(str(q.get("fiscal_year") or "N/A")),
+             html_lib.escape(str(q.get("fiscal_period") or "N/A")),
+             _fmt_money_plain(q.get("revenue")),
+             _fmt_money_plain(q.get("net_income")),
+             _fmt_money_plain(q.get("ocf")),
+             _fmt_money_plain(q.get("capex")),
+             _fmt_money_plain(q.get("fcf"))]
+            for q in quarters
+        ],
+    )
+    if not records:
+        charts_html = _chart_card("Revenue & Net Income", None,
+                                  '<p class="muted">ไม่มีข้อมูลงบการเงินรายปี</p>')
     else:
-        seg_html = '<p class="muted">ไม่มีข้อมูล revenue_segments ใน SQLite</p>'
-    if filing_rows:
-        fhead = ("<tr><th>Form</th><th>Filed Date</th><th>Period End</th>"
-                 "<th>Accession</th></tr>")
-        ftrs = "".join(
-            f"<tr><td>{html_lib.escape(str(_as_dict(r).get('form_type') or 'N/A'))}</td>"
-            f"<td>{html_lib.escape(str(_as_dict(r).get('filed_date') or 'N/A'))}</td>"
-            f"<td>{html_lib.escape(str(_as_dict(r).get('period_end_date') or 'N/A'))}</td>"
-            f"<td>{html_lib.escape(str(_as_dict(r).get('accession_number') or 'N/A'))}</td></tr>"
-            for r in filing_rows
+        years = [f"FY{int(r['year'])}" for r in records]
+        rev_net_uri = _bar_chart(
+            "Revenue & Net Income (USD)",
+            years,
+            [("Revenue", [r["revenue"] for r in records], "#2563eb"),
+             ("Net Income", [r["net_income"] for r in records], "#22c55e")],
         )
-        filings_html = f"<table><thead>{fhead}</thead><tbody>{ftrs}</tbody></table>"
-    else:
-        filings_html = '<p class="muted">ไม่มีข้อมูล SEC filings</p>'
+        rev_net_fallback = _table(
+            ["Year", "Revenue", "Net Income"],
+            [[f"FY{int(r['year'])}", _fmt_money_plain(r["revenue"]),
+              _fmt_money_plain(r["net_income"])] for r in records],
+        )
+        margin_uri = _line_chart(
+            "Margin Trends (%)",
+            years,
+            [("Gross Margin %", [r["gross_margin"] for r in records], "#0ea5e9"),
+             ("Operating Margin %", [r["operating_margin"] for r in records], "#f59e0b"),
+             ("Net Margin %", [r["net_margin"] for r in records], "#22c55e")],
+            percent=True,
+        )
+        margin_fallback = _table(
+            ["Year", "Gross Margin %", "Operating Margin %", "Net Margin %"],
+            [[f"FY{int(r['year'])}", _fmt_pct(r["gross_margin"]),
+              _fmt_pct(r["operating_margin"]), _fmt_pct(r["net_margin"])]
+             for r in records],
+        )
+        cashflow_uri = _bar_chart(
+            "Cash Flow: CFO / Capex / Real FCF (USD)",
+            years,
+            [("CFO", [r["ocf"] for r in records], "#2563eb"),
+             ("Capex", [r["capex"] for r in records], "#ef4444"),
+             ("Real FCF", [r["fcf"] for r in records], "#22c55e")],
+        )
+        cashflow_fallback = _table(
+            ["Year", "CFO", "Capex", "Real FCF"],
+            [[f"FY{int(r['year'])}", _fmt_money_plain(r["ocf"]),
+              _fmt_money_plain(r["capex"]), _fmt_money_plain(r["fcf"])]
+             for r in records],
+        )
+        bs_uri = _bar_chart(
+            "Balance Sheet: Cash / Total Debt / Equity (USD)",
+            years,
+            [("Cash", [r["cash"] for r in records], "#0ea5e9"),
+             ("Total Debt", [r["total_debt"] for r in records], "#ef4444"),
+             ("Equity", [r["equity"] for r in records], "#8b5cf6")],
+        )
+        bs_fallback = _table(
+            ["Year", "Cash", "Total Debt", "Equity"],
+            [[f"FY{int(r['year'])}", _fmt_money_plain(r["cash"]),
+              _fmt_money_plain(r["total_debt"]), _fmt_money_plain(r["equity"])]
+             for r in records],
+        )
+        charts_html = "".join([
+            _chart_card("Revenue & Net Income (USD)", rev_net_uri, rev_net_fallback),
+            _chart_card("Margin Trends (%)", margin_uri, margin_fallback),
+            _chart_card("Cash Flow: CFO / Capex / Real FCF (USD)", cashflow_uri, cashflow_fallback),
+            _chart_card("Balance Sheet: Cash / Total Debt / Equity (USD)", bs_uri, bs_fallback),
+        ])
     return f"""
-    <section class="card report-section" id="section-segments_filings" data-section="segments_filings">
-      <h2>Segments & SEC Filings</h2>
-      <h3>Revenue Segments (SQLite)</h3>
-      {seg_html}
-      <h3>SEC Filings</h3>
-      {filings_html}
+    <section class="card report-section" id="section-financials" data-section="financials">
+      <h2>งบการเงิน</h2>
+      <h3>งบการเงินรายปี (Annual, Multi-Year, USD)</h3>
+      {annual_table}
+      <h3>Cash Flow / FCF / Debt & Margins</h3>
+      {charts_html}
+      <h3>งบรายไตรมาส (Quarterly, Unaudited)</h3>
+      {quarter_table}
     </section>"""
 
 
-def _render_news(cached_news: list | None) -> str:
-    if not cached_news:
-        body = '<p class="muted">ไม่มีข้อมูลข่าวที่แคชไว้ (cached news unavailable)</p>'
-    else:
-        items = []
+def _render_revenue_margins(conn, ticker: str, cover: dict) -> str:
+    latest_segments, by_dimension = _latest_segment_data(conn, ticker)
+    segment_tables = []
+    for dimension, rows in by_dimension:
+        segment_tables.append(f"<h3>Revenue Mix — {html_lib.escape(dimension)}</h3>")
+        segment_tables.append(_table(
+            ["Fiscal Year", "Period End", "Segment", "Revenue",
+             "Operating Income", "Segment D&A"],
+            [
+                [html_lib.escape(str(r.get("fiscal_year") or "N/A")),
+                 html_lib.escape(str(r.get("period_end") or "N/A")),
+                 html_lib.escape(str(r.get("segment_name") or "N/A")),
+                 _fmt_money_plain(r.get("revenue")),
+                 _fmt_money_plain(r.get("operating_income")),
+                 _fmt_money_plain(r.get("segment_da"))]
+                for r in rows
+            ],
+        ))
+    if not segment_tables:
+        segment_tables.append(
+            '<p class="muted">ไม่มีข้อมูล revenue segments ใน SQLite '
+            '(fallback: revenue/operating income งบการเงินรวม)</p>'
+        )
+    records = _annual_records(conn, ticker)
+    margin_table = _table(
+        ["Year", "Revenue", "Gross Margin %", "Operating Margin %", "Net Margin %"],
+        [
+            [f"FY{int(r['year'])}", _fmt_money_plain(r["revenue"]),
+             _fmt_pct(r["gross_margin"]), _fmt_pct(r["operating_margin"]),
+             _fmt_pct(r["net_margin"])]
+            for r in reversed(records)
+        ],
+    )
+    showcase_rows = conn.execute(
+        "SELECT product_name, revenue_model, linked_segment_name,"
+        " manual_share_pct, description, source FROM product_showcase"
+        " WHERE ticker=? ORDER BY id",
+        (ticker.upper(),),
+    ).fetchall()
+    showcase_table = _table(
+        ["Product / Service", "Revenue Model", "Linked Segment",
+         "Share (%)", "Description", "Source"],
+        [
+            [html_lib.escape(str(_as_dict(r).get("product_name") or "N/A")),
+             html_lib.escape(str(_as_dict(r).get("revenue_model") or "N/A")),
+             html_lib.escape(str(_as_dict(r).get("linked_segment_name") or "N/A")),
+             _fmt_pct(_as_dict(r).get("manual_share_pct")),
+             html_lib.escape(str(_as_dict(r).get("description") or "N/A")),
+             html_lib.escape(str(_as_dict(r).get("source") or "N/A"))]
+            for r in showcase_rows
+        ],
+    )
+    kpis = _latest_kpis(conn, ticker)
+    kpi_table = _table(
+        ["Segment", "KPI", "Unit", "Period", "Value"],
+        [
+            [html_lib.escape(str(k.get("segment_name") or "N/A")),
+             html_lib.escape(str(k.get("kpi_name") or "N/A")),
+             html_lib.escape(str(k.get("unit") or "N/A")),
+             html_lib.escape(str(k.get("period_label") or "N/A")),
+             _fmt_money_plain(k.get("kpi_value"))
+             if str(k.get("unit") or "").upper() in {"USD", "SHARES", "UNIT"}
+             else _fmt_ratio(k.get("kpi_value"))]
+            for k in kpis
+        ],
+    )
+    primary_dimension = ""
+    primary_uri = None
+    primary_fallback = '<p class="muted">ไม่มีข้อมูล revenue segments สำหรับกราฟ</p>'
+    if by_dimension:
+        primary_dimension, primary_rows = by_dimension[0]
+        labels = [str(r.get("segment_name") or "N/A") for r in primary_rows]
+        values = [_num(r.get("revenue")) for r in primary_rows]
+        primary_uri = _donut_chart(
+            f"Revenue Mix — {primary_dimension} (Latest Period)", labels, values
+        )
+        primary_fallback = _table(
+            ["Segment", "Revenue"],
+            [[html_lib.escape(label), _fmt_money_plain(value)]
+             for label, value in zip(labels, values)],
+        )
+    margin_uri = _line_chart(
+        "Margin Trends (%)",
+        [f"FY{int(r['year'])}" for r in records],
+        [("Gross Margin %", [r["gross_margin"] for r in records], "#0ea5e9"),
+         ("Operating Margin %", [r["operating_margin"] for r in records], "#f59e0b"),
+         ("Net Margin %", [r["net_margin"] for r in records], "#22c55e")],
+        percent=True,
+    ) if records else None
+    margin_fallback = _table(
+        ["Year", "Gross Margin %", "Operating Margin %", "Net Margin %"],
+        [[f"FY{int(r['year'])}", _fmt_pct(r["gross_margin"]),
+          _fmt_pct(r["operating_margin"]), _fmt_pct(r["net_margin"])]
+         for r in records],
+    )
+    segment_bar_uri = None
+    segment_bar_fallback = primary_fallback
+    if by_dimension:
+        primary_dimension, primary_rows = by_dimension[0]
+        labels = [str(r.get("segment_name") or "N/A") for r in primary_rows]
+        segment_bar_uri = _bar_chart(
+            f"Segment Revenue — {primary_dimension} (USD)",
+            labels,
+            [("Revenue", [_num(r.get("revenue")) for r in primary_rows], "#2563eb")],
+        )
+        segment_bar_fallback = _table(
+            ["Segment", "Revenue"],
+            [[html_lib.escape(label), _fmt_money_plain(r.get("revenue"))]
+             for label, r in zip(labels, primary_rows)],
+        )
+    revenue_section = "".join(segment_tables)
+    return f"""
+    <section class="card report-section" id="section-revenue_margins" data-section="revenue_margins">
+      <h2>เจาะลึกรายได้และมาร์จิ้น</h2>
+      {revenue_section}
+      <h3>Revenue Mix Chart</h3>
+      {_chart_card("Revenue Mix — Latest Period", primary_uri, primary_fallback)}
+      {_chart_card(f"Segment Revenue — {primary_dimension or 'Segments'} (USD)", segment_bar_uri, segment_bar_fallback)}
+      <h3>Margin Trends</h3>
+      {margin_table}
+      {_chart_card("Margin Trends (%)", margin_uri, margin_fallback)}
+      <h3>Product / Service Showcase</h3>
+      {showcase_table}
+      <h3>Operational / Segment KPIs</h3>
+      {kpi_table}
+    </section>"""
+
+
+def _render_valuation(conn, ticker: str, cover: dict) -> str:
+    valuation = cover.get("valuation")
+    dcf_data = cover.get("dcf_data") or {}
+    audit = dcf_data.get("audit") or {}
+    zones = cover.get("zones") or {}
+    v = valuation
+    metrics_rows = [
+        ("Current Price", _fmt_money(cover.get("price"))),
+        ("Trailing P/E", _fmt_ratio(getattr(v, "trailing_pe", None) if v else None)),
+        ("Forward P/E", _fmt_ratio(getattr(v, "forward_pe", None) if v else None)),
+        ("Trailing PEG", _fmt_ratio(getattr(v, "trailing_peg", None) if v else None)),
+        ("Forward PEG", _fmt_ratio(getattr(v, "forward_peg", None) if v else None)),
+        ("P/B", _fmt_ratio(getattr(v, "pb_ratio", None) if v else None)),
+        ("P/S", _fmt_ratio(getattr(v, "ps_ratio", None) if v else None)),
+        ("P/FCF", _fmt_ratio(getattr(v, "p_fcf", None) if v else None)),
+        ("EV/EBITDA", _fmt_ratio(getattr(v, "ev_to_ebitda", None) if v else None)),
+        ("ROE (%)", _fmt_pct(getattr(v, "roe_pct", None) if v else None)),
+        ("ROIC (%)", _fmt_pct(getattr(v, "roic_pct", None) if v else None)),
+        ("Quality Score (%)", f"{getattr(v, 'quality_score_pct'):.0f}%" if v and getattr(v, "quality_score_pct", None) is not None else "N/A"),
+        ("Quality Verdict", html_lib.escape(str(getattr(v, "quality_verdict", None) or "N/A") if v else "N/A")),
+        ("Valuation Score (%)", f"{getattr(v, 'valuation_score_pct'):.0f}%" if v and getattr(v, "valuation_score_pct", None) is not None else "N/A"),
+        ("Valuation Verdict", html_lib.escape(str(getattr(v, "valuation_verdict", None) or "N/A") if v else "N/A")),
+    ]
+    fair_rows = [
+        ("DCF Fair Value", _fmt_money(cover.get("dcf_fair_value") or getattr(v, "dcf_value", None) if v else cover.get("dcf_fair_value"))),
+        ("Relative / DDM Fair Value", _fmt_money(cover.get("sector_fair_value"))),
+        ("Relative Method", html_lib.escape(str(cover.get("relative_method") or "N/A"))),
+        ("Benjamin Graham Fair Value", _fmt_money(cover.get("graham_base"))),
+        ("Benjamin Graham Margin of Safety (%)", _fmt_pct(getattr(v, "margin_of_safety", None) if v else None)),
+        ("Base Fair Value", _fmt_money(zones.get("base_fair_value"))),
+        ("Base Fair Value Source", html_lib.escape(str(zones.get("base_source") or "N/A"))),
+        ("Buy Zone Max", _fmt_money(zones.get("buy_zone_max"))),
+        ("Fair Zone Min", _fmt_money(zones.get("fair_zone_min"))),
+        ("Fair Zone Max", _fmt_money(zones.get("fair_zone_max"))),
+        ("Expensive Zone Min", _fmt_money(zones.get("expensive_zone_min"))),
+        ("Price Zone Status", html_lib.escape(str(cover.get("zone_label") or "N/A"))),
+        ("Difference vs Fair Value (%)", _fmt_pct(zones.get("difference_pct"))),
+        ("Distance to Buy Zone (%)", _fmt_pct(zones.get("distance_to_buy_pct"))),
+    ]
+    scenario_rows = []
+    for sc in dcf_data.get("scenarios") or []:
+        scenario_rows.append([
+            html_lib.escape(str(sc.get("name") or "N/A")),
+            _fmt_pct(sc.get("growth_pct")),
+            _fmt_pct(sc.get("wacc_pct")),
+            _fmt_pct(sc.get("terminal_pct")),
+            _fmt_money(sc.get("fair_value")),
+            _fmt_pct(sc.get("margin_of_safety_pct")),
+        ])
+    audit_rows = []
+    for key in ("base_fcf", "growth", "terminal_growth", "wacc", "cost_of_equity",
+                "cost_of_debt", "ke", "kd", "tax_wacc", "tax_interest", "tax_sbc",
+                "pv_5yr_fcf", "pv_terminal_value", "enterprise_value", "net_cash",
+                "net_debt", "diluted_shares", "fair_value_per_share",
+                "normalized_etr", "fx_fcf", "fx_balance", "capex_scope", "fcf_method"):
+        if key in audit:
+            val = audit.get(key)
+            if key in ("growth", "terminal_growth", "wacc", "cost_of_equity",
+                       "cost_of_debt", "ke", "kd", "tax_wacc", "tax_interest",
+                       "tax_sbc", "normalized_etr"):
+                formatted = _fmt_pct(val)
+            elif key in ("diluted_shares",):
+                formatted = _fmt_money_plain(val)
+            elif key in ("base_fcf", "pv_5yr_fcf", "pv_terminal_value",
+                         "enterprise_value", "net_cash", "net_debt"):
+                formatted = _fmt_money_plain(val)
+            elif key == "fair_value_per_share":
+                formatted = _fmt_money(val)
+            else:
+                formatted = html_lib.escape(str(val))
+            audit_rows.append([html_lib.escape(key), formatted])
+    graham_rows = []
+    for row in cover.get("graham_scales") or []:
+        graham_rows.append([
+            _fmt_pct(row.get("growth_pct")),
+            html_lib.escape(str(row.get("คำอธิบายระดับ") or "N/A")),
+            _fmt_ratio(row.get("ตัวคูณ P/E (8.5 + 2g)")),
+            _fmt_money(row.get("Graham Intrinsic Value ($)")),
+            _fmt_pct(row.get("Margin of Safety (%)")),
+            html_lib.escape(str(row.get("สถานะเทียบราคาตลาด") or "N/A")),
+        ])
+    sector_methods = (cover.get("sector_fair") or {}).get("methods") or []
+    sector_method_rows = [
+        [html_lib.escape(str(m.get("method") or "N/A")),
+         _fmt_money(m.get("fair_value")),
+         html_lib.escape(str(m.get("basis") or m.get("multiple_source") or "N/A")),
+         html_lib.escape(str(m.get("multiple_source") or "N/A"))]
+        for m in sector_methods
+    ]
+    labels, values = _fair_value_series(cover)
+    fair_uri = _bar_chart(
+        "Valuation Engine — Fair Value Comparison (USD / Share)",
+        labels,
+        [("Fair Value", values, "#2563eb")],
+    ) if labels else None
+    fair_fallback = _kv_table(fair_rows[:5])
+    graham_uri = None
+    graham_fallback = graham_table = _table(
+        ["Growth (g)", "Level", "P/E Multiple", "Graham Value ($)",
+         "Margin of Safety (%)", "Status"],
+        graham_rows,
+    )
+    if graham_rows:
+        graham_uri = _line_chart(
+            "Benjamin Graham Scenarios",
+            [str(row.get("growth_pct")) + "%" for row in cover.get("graham_scales") or []],
+            [("Graham Intrinsic Value ($)",
+              [row.get("Graham Intrinsic Value ($)") for row in cover.get("graham_scales") or []],
+              "#22c55e")],
+        )
+        graham_fallback = graham_table
+    dcf_scenario_uri = None
+    dcf_scenario_fallback = _table(
+        ["Scenario", "Growth %", "WACC %", "Terminal %", "Fair Value", "MoS %"],
+        scenario_rows,
+    )
+    if scenario_rows:
+        scenarios = dcf_data.get("scenarios") or []
+        dcf_scenario_uri = _bar_chart(
+            "DCF Scenarios — Fair Value (USD / Share)",
+            [str(sc.get("name") or "N/A") for sc in scenarios],
+            [("Fair Value", [sc.get("fair_value") for sc in scenarios], "#f59e0b")],
+        )
+    return f"""
+    <section class="card report-section" id="section-valuation" data-section="valuation">
+      <h2>Valuation Engine</h2>
+      <h3>Multiples & Scores</h3>
+      {_kv_table(metrics_rows)}
+      <h3>Fair Value & Price Zones</h3>
+      {_kv_table(fair_rows)}
+      <h4>Sector / Relative Fair Value Methods</h4>
+      {_table(["Method", "Fair Value", "Basis", "Multiple Source"], sector_method_rows)}
+      {_chart_card("Valuation Engine — Fair Value Comparison (USD / Share)", fair_uri, fair_fallback)}
+      <h3>DCF Scenarios</h3>
+      {_table(["Scenario", "Growth %", "WACC %", "Terminal %", "Fair Value", "MoS %"], scenario_rows)}
+      {_chart_card("DCF Scenarios — Fair Value (USD / Share)", dcf_scenario_uri, dcf_scenario_fallback)}
+      <h3>DCF Audit Breakdown</h3>
+      {_table(["Audit Item", "Value"], audit_rows)}
+      <h3>Benjamin Graham Growth Scales</h3>
+      {graham_table}
+      {_chart_card("Benjamin Graham Scenarios", graham_uri, graham_fallback)}
+    </section>"""
+
+
+def _render_news(conn, ticker: str, cached_news: list | None) -> str:
+    items_html = []
+    if cached_news:
         for item in cached_news:
             if isinstance(item, dict):
                 date_text = (
@@ -734,31 +1576,50 @@ def _render_news(cached_news: list | None) -> str:
                     or item.get("headline") or item.get("summary_th")
                     or item.get("summary_en") or "N/A"
                 )
+                summary = item.get("summary_th") or item.get("summary_en") or item.get("summary")
                 source = item.get("source") or item.get("publisher") or ""
-                items.append(
+                items_html.append(
                     '<div class="news-item">'
                     f'<div class="muted">{html_lib.escape(str(date_text))}'
                     f'{(" · " + html_lib.escape(str(source))) if source else ""}</div>'
-                    f'<div>{html_lib.escape(str(title))}</div>'
-                    '</div>'
+                    f'<div><strong>{html_lib.escape(str(title))}</strong></div>'
+                    + (f'<div>{html_lib.escape(str(summary))}</div>' if summary and summary != title else "")
+                    + '</div>'
                 )
             else:
-                items.append(f'<div class="news-item">{html_lib.escape(str(item))}</div>')
-        body = "".join(items)
+                items_html.append(f'<div class="news-item">{html_lib.escape(str(item))}</div>')
+    sec_items = _recent_sec_8k(conn, ticker)
+    news_table = _table(
+        ["Form", "Filed Date", "Period End", "Accession Number"],
+        [
+            [html_lib.escape(str(r.get("form_type") or "N/A")),
+             html_lib.escape(str(r.get("filed_date") or "N/A")),
+             html_lib.escape(str(r.get("period_end_date") or "N/A")),
+             html_lib.escape(str(r.get("accession_number") or "N/A"))]
+            for r in sec_items
+        ],
+    )
+    if not items_html and not sec_items:
+        cached_html = '<p class="muted">ไม่มีข้อมูลข่าวที่แคชไว้ (cached news unavailable)</p>'
+    elif not items_html:
+        cached_html = '<p class="muted">ไม่มี cached news ใน session — แสดง SEC 8-K filings จาก SQLite</p>'
+    else:
+        cached_html = "".join(items_html)
     return f"""
     <section class="card report-section" id="section-news" data-section="news">
-      <h2>Latest News & Form 8-K</h2>
-      {body}
+      <h2>ข่าว</h2>
+      <h3>Cached News / Thai Summaries</h3>
+      {cached_html}
+      <h3>SEC 8-K / Recent Filings (SQLite)</h3>
+      {news_table}
     </section>"""
 
 
 def _render_ai_section(section_key: str, ai_outputs: dict | None) -> str:
     outputs = ai_outputs or {}
     provider_key = "local_ai" if section_key == "ai_local" else "deepseek_api"
-    alt_key = section_key
-    output = outputs.get(provider_key) or outputs.get(alt_key)
+    output = outputs.get(provider_key) or outputs.get(section_key)
     if isinstance(output, dict):
-        label = output.get("label") or ("Local AI" if provider_key == "local_ai" else "DeepSeek API")
         model_name = output.get("model_name") or "N/A"
         markdown = output.get("markdown") or output.get("answer") or ""
         elapsed = output.get("elapsed_seconds")
@@ -788,7 +1649,7 @@ def _render_ai_section(section_key: str, ai_outputs: dict | None) -> str:
             if provider_key == "local_ai" else
             '<p class="muted">ไม่มีผลวิเคราะห์จาก DeepSeek API ใน session นี้</p>'
         )
-    title = "Local AI Analysis" if provider_key == "local_ai" else "DeepSeek API Analysis"
+    title = "AI Analysis (Local AI)" if provider_key == "local_ai" else "AI Analysis (DeepSeek API)"
     return f"""
     <section class="card report-section" id="section-{section_key}" data-section="{section_key}">
       <h2>{title}</h2>
@@ -804,23 +1665,24 @@ def build_stock_report_html(ticker: str, selected_sections, ai_outputs, cached_n
     if selected_sections is None:
         selected = set(SELECTABLE_SECTIONS)
     else:
-        selected = {str(item) for item in selected_sections}
+        selected = set()
+        for item in selected_sections:
+            key = str(item)
+            selected.add(LEGACY_SECTION_ALIASES.get(key, key))
     conn = get_connection()
     try:
         cover = _load_cover_metrics(conn, ticker_text)
         sections_html: list[str] = []
-        if "overview_valuation" in selected:
-            sections_html.append(_render_overview_valuation(cover))
-        if "financials_fcf" in selected:
-            sections_html.append(_render_financials(conn, ticker_text))
-        if "dividends" in selected:
-            sections_html.append(_render_dividends(conn, ticker_text, cover))
-        if "technicals" in selected:
-            sections_html.append(_render_technicals(cover))
-        if "segments_filings" in selected:
-            sections_html.append(_render_segments_filings(conn, ticker_text))
+        if "overview" in selected:
+            sections_html.append(_render_overview(conn, ticker_text, cover))
+        if "financials" in selected:
+            sections_html.append(_render_financials(conn, ticker_text, cover))
+        if "revenue_margins" in selected:
+            sections_html.append(_render_revenue_margins(conn, ticker_text, cover))
+        if "valuation" in selected:
+            sections_html.append(_render_valuation(conn, ticker_text, cover))
         if "news" in selected:
-            sections_html.append(_render_news(cached_news))
+            sections_html.append(_render_news(conn, ticker_text, cached_news))
         if "ai_local" in selected:
             sections_html.append(_render_ai_section("ai_local", ai_outputs))
         if "ai_deepseek" in selected:
@@ -844,6 +1706,10 @@ def build_stock_report_html(ticker: str, selected_sections, ai_outputs, cached_n
 </body>
 </html>"""
 
+
+# ---------------------------------------------------------------------------
+# Headless Edge PDF rendering
+# ---------------------------------------------------------------------------
 
 def _find_edge_executable() -> str | None:
     env_path = (

@@ -1440,11 +1440,17 @@ def main() -> int:
               and "DeepSeek API Output:" in pdf_markdown
               and {"เลือกทั้งหมด", "ล้างการเลือก", "สร้างไฟล์ PDF"}
               <= {item.label for item in at.button}
+              and "Section & Output Readiness" in pdf_markdown
+              and "Sections in SQLite:" in pdf_markdown
               and all(any(key in label for label in pdf_checkbox_labels)
-                      for key in ("overview_valuation", "financials_fcf",
-                                  "dividends", "technicals",
-                                  "segments_filings", "news",
-                                  "ai_local", "ai_deepseek"))
+                      for key in ("overview", "financials",
+                                  "revenue_margins", "valuation",
+                                  "news", "ai_local", "ai_deepseek"))
+              and all(name in " ".join(pdf_checkbox_labels)
+                      for name in ("งบการเงิน", "เจาะลึกรายได้และมาร์จิ้น",
+                                   "Valuation Engine", "ข่าว",
+                                   "AI Analysis (Local AI)",
+                                   "AI Analysis (DeepSeek API)"))
               and "if generate_clicked:" in pdf_render_source
               and pdf_render_source.index("if generate_clicked:")
               < pdf_render_source.index("build_stock_report_html(")

@@ -5169,12 +5169,23 @@ def render_export_pdf_tab(ticker: str) -> None:
         "local_ai": local_output,
         "deepseek_api": deepseek_output,
     }
-    status_cols = st.columns(2, gap="small")
+    cached_news = _session_cached_news(ticker)
+    st.markdown("#### Section & Output Readiness")
+    st.markdown(
+        "**Sections in SQLite:** ✅ Overview · ✅ งบการเงิน · "
+        "✅ เจาะลึกรายได้และมาร์จิ้น · ✅ Valuation Engine"
+    )
+    status_cols = st.columns(3, gap="small")
     status_cols[0].markdown(
+        "**ข่าว (News):** "
+        + ("✅ พร้อมใช้งาน (cached news)" if cached_news
+           else "⚪ ใช้ SEC 8-K จาก SQLite fallback")
+    )
+    status_cols[1].markdown(
         "**Local AI Output:** "
         + ("✅ พร้อมใช้งาน" if local_output else "⬜ ยังไม่มีผลวิเคราะห์")
     )
-    status_cols[1].markdown(
+    status_cols[2].markdown(
         "**DeepSeek API Output:** "
         + ("✅ พร้อมใช้งาน" if deepseek_output else "⬜ ยังไม่มีผลวิเคราะห์")
     )
@@ -5187,7 +5198,6 @@ def render_export_pdf_tab(ticker: str) -> None:
     )
     if generate_clicked:
         try:
-            cached_news = _session_cached_news(ticker)
             html_content = build_stock_report_html(
                 ticker, selected_sections, ai_outputs, cached_news
             )
