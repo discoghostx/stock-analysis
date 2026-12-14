@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import base64
+import io
 import re
 import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
+
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -205,27 +208,72 @@ def main() -> int:
     check("charts: graceful structured table fallback when chart has no data",
           "chart-card fallback" in html_jpm
           and "ตารางข้อมูล (ไม่มีข้อมูลกราฟ)" in html_jpm
-          and "<table>" in html_jpm)
+          and "<table" in html_jpm)
 
     css = pdf_exporter.PDF_CSS
-    check("css: A4 portrait 12mm page rule",
-          "@page { size: A4 portrait; margin: 12mm; }" in css)
+    check("css: default A4 landscape page rule (10mm 12mm)",
+          "@page { size: A4 landscape; margin: 10mm 12mm; }" in css
+          and "@page { size: A4 landscape; margin: 10mm 12mm; }" in html_all)
+    html_portrait = pdf_exporter.build_stock_report_html(
+        "AVGO", ["overview"], {}, None, orientation="portrait"
+    )
+    check("orientation: optional portrait switches page rule + 3-col grid",
+          "@page { size: A4 portrait; margin: 12mm; }" in html_portrait
+          and "@page { size: A4 landscape" not in html_portrait
+          and "repeat(3, minmax(0, 1fr))" in html_portrait
+          and "@page { size: A4 landscape; margin: 10mm 12mm; }" in html_all)
     check("css: Thai fonts + mobile/iPad body font 13.5px + 1.55 line-height",
           '"Leelawadee UI", "Tahoma", sans-serif' in css
           and "font-size: 13.5px" in css
           and "line-height: 1.55" in css)
-    check("css: web cards radius 10px + break-inside avoid cards/rows/charts",
-          "border-radius: 10px" in css
-          and "break-inside: avoid" in css
-          and "page-break-inside: avoid" in css
-          and ".chart-card img" in css
-          and "break-inside: avoid" in css.split(".chart-card {")[1].split("}")[0])
-    check("css: KPI values 20px + max 2-column KPI grid + 12px compact tables",
+    card_block = css.split(".card {", 1)[1].split("}", 1)[0]
+    table_block = css.split("\ntable {", 1)[1].split("}", 1)[0]
+    ai_block = css.split(".ai-markdown {", 1)[1].split("}", 1)[0]
+    news_block = css.split(".news-item, .ai-followup", 1)[1].split("}", 1)[0]
+    check("css: no overflow hidden; cards/tables/AI paginate (no clipping)",
+          "overflow: hidden" not in css
+          and "break-inside" not in card_block
+          and "page-break-inside" not in card_block
+          and "break-inside" not in table_block
+          and "break-inside" not in ai_block
+          and "break-inside" not in news_block
+          and "border-radius: 10px" in css)
+    kpi_block = css.split(".kpi-item {", 1)[1].split("}", 1)[0]
+    chart_block = css.split(".chart-card {", 1)[1].split("}", 1)[0]
+    check("css: break-inside avoid only on KPI cards, table rows, chart figures",
+          "break-inside: avoid" in kpi_block
+          and "break-inside: avoid" in chart_block
+          and "break-inside: avoid" in css.split("\ntr {", 1)[1].split("}", 1)[0]
+          and ".chart-card img" in css)
+    check("css: wide tables 10.5px-11px + compact padding + numeric nowrap",
+          ".wide-table" in css
+          and re.search(r"\.wide-table\s*\{[^}]*font-size:\s*10\.5px", css, re.S) is not None
+          and re.search(r"width:\s*100%", css.split(".wide-table {", 1)[1].split("}", 1)[0]) is not None
+          and "padding: 4px 6px" in css
+          and "white-space: nowrap" in css
+          and 'class="wide-table"' in html_all
+          and 'class="num"' in html_all)
+    check("css: landscape 4-col KPI grids + 20px values + 11px compact tables",
           "font-size: 20px" in css
-          and "grid-template-columns: repeat(2, minmax(0, 1fr))" in css
-          and "repeat(3" not in css
-          and "repeat(4" not in css
-          and re.search(r"table\s*\{[^}]*font-size:\s*12px", css, re.S) is not None)
+          and "grid-template-columns: repeat(4, minmax(0, 1fr))" in css
+          and "repeat(2" not in css
+          and html_all.count("kpi-grid landscape-grid") >= 2
+          and re.search(r"table\s*\{[^}]*font-size:\s*11px", css, re.S) is not None)
+    chart_img_ok = False
+    if imgs:
+        try:
+            img_bytes = base64.b64decode(imgs[0].split(",", 1)[1])
+            chart_img_ok = Image.open(io.BytesIO(img_bytes)).size == (
+                pdf_exporter.CHART_WIDTH, pdf_exporter.CHART_HEIGHT
+            )
+        except Exception:
+            chart_img_ok = False
+    check("charts: landscape 1150x420 PNG + CSS max-width 100% height auto",
+          pdf_exporter.CHART_WIDTH == 1150
+          and pdf_exporter.CHART_HEIGHT == 420
+          and chart_img_ok
+          and re.search(r"\.chart-card img\s*\{[^}]*max-width:\s*100%", css, re.S) is not None
+          and re.search(r"\.chart-card img\s*\{[^}]*height:\s*auto", css, re.S) is not None)
 
     captured = {}
 
@@ -256,6 +304,18 @@ def main() -> int:
             missing_error = str(exc)
     check("render: clear error when msedge is missing",
           "Microsoft Edge" in missing_error, missing_error)
+    edge_path = pdf_exporter._find_edge_executable()
+    if edge_path:
+        real_html = pdf_exporter.build_stock_report_html(
+            "AVGO", ["overview"], {}, None, orientation="landscape"
+        )
+        real_pdf = pdf_exporter.render_pdf_bytes(real_html)
+        check("render: real headless Microsoft Edge produces valid PDF bytes",
+              real_pdf.startswith(b"%PDF") and len(real_pdf) > 1000,
+              f"bytes={len(real_pdf)}")
+    else:
+        check("render: real headless Microsoft Edge produces valid PDF bytes",
+              False, "msedge.exe not found")
 
     print("\n=== RESULT ===")
     if failures:

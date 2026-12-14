@@ -58,8 +58,12 @@ LEGACY_SECTION_ALIASES = {
     "technicals": "overview",
 }
 
+CHART_WIDTH = 1150
+CHART_HEIGHT = 420
+PDF_ORIENTATIONS = ("landscape", "portrait")
+
 PDF_CSS = """
-@page { size: A4 portrait; margin: 12mm; }
+@page { size: A4 landscape; margin: 10mm 12mm; }
 * { box-sizing: border-box; }
 body {
   margin: 0;
@@ -72,18 +76,17 @@ body {
   -webkit-print-color-adjust: exact;
   print-color-adjust: exact;
 }
-.report-page { padding: 0; }
+.report-page { padding: 0; overflow: visible; }
 .card {
   background: #ffffff;
   border: 1px solid #dbe3ef;
   border-radius: 10px;
-  padding: 14px 16px;
-  margin: 0 0 12px 0;
+  padding: 12px 14px;
+  margin: 0 0 10px 0;
   box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
-  break-inside: avoid;
-  page-break-inside: avoid;
+  overflow: visible;
 }
-.cover-card { background: linear-gradient(135deg, #0f172a 0%, #1e3a5f 100%); color: #f8fafc; border: 0; }
+.cover-card { background: linear-gradient(135deg, #0f172a 0%, #1e3a5f 100%); color: #f8fafc; border: 0; padding: 14px 18px; }
 .cover-card h1 { margin: 4px 0 4px; font-size: 24px; line-height: 1.25; }
 .cover-card .subtitle { opacity: 0.9; margin-bottom: 10px; }
 .cover-top { font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; opacity: 0.85; }
@@ -108,7 +111,7 @@ h3 { font-size: 14px; margin: 10px 0 6px; color: #1e293b; }
 h4 { font-size: 13px; margin: 8px 0 4px; color: #334155; }
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
 }
 .kpi-item {
@@ -117,6 +120,8 @@ h4 { font-size: 13px; margin: 8px 0 4px; color: #334155; }
   border-radius: 10px;
   padding: 8px 10px;
   break-inside: avoid;
+  page-break-inside: avoid;
+  overflow: visible;
 }
 .kpi-label { font-size: 11.5px; color: #64748b; margin-bottom: 2px; }
 .kpi-value { font-size: 20px; font-weight: 700; color: #0f172a; line-height: 1.25; }
@@ -124,17 +129,25 @@ h4 { font-size: 13px; margin: 8px 0 4px; color: #334155; }
 table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12px;
+  font-size: 11px;
   margin: 4px 0 8px;
+  table-layout: auto;
+}
+.wide-table {
+  width: 100%;
+  font-size: 10.5px;
+}
+.wide-table th, .wide-table td {
+  padding: 4px 6px;
 }
 th, td {
   border: 1px solid #e2e8f0;
-  padding: 5px 6px;
+  padding: 4px 6px;
   text-align: left;
   vertical-align: top;
-  break-inside: avoid;
 }
 th { background: #f1f5f9; font-weight: 700; color: #334155; }
+td.num, th.num, td.numeric, .numeric { white-space: nowrap; }
 tr { break-inside: avoid; page-break-inside: avoid; }
 .chart-card {
   background: #f8fafc;
@@ -144,11 +157,20 @@ tr { break-inside: avoid; page-break-inside: avoid; }
   margin: 8px 0 10px;
   break-inside: avoid;
   page-break-inside: avoid;
+  overflow: visible;
 }
 .chart-card h3 { margin: 0 0 4px; font-size: 13px; }
-.chart-card img { width: 100%; height: auto; display: block; border-radius: 8px; break-inside: avoid; }
+.chart-card img {
+  max-width: 100%;
+  height: auto;
+  width: auto;
+  display: block;
+  margin: 0 auto;
+  border-radius: 8px;
+  break-inside: avoid;
+}
 .chart-card.fallback { background: #fff7ed; border-color: #fed7aa; }
-.news-item, .ai-followup { border-left: 3px solid #2563eb; padding: 6px 9px; margin: 6px 0; background: #f8fafc; border-radius: 0 8px 8px 0; break-inside: avoid; }
+.news-item, .ai-followup { border-left: 3px solid #2563eb; padding: 6px 9px; margin: 6px 0; background: #f8fafc; border-radius: 0 8px 8px 0; }
 .muted { color: #64748b; }
 .ai-markdown { font-size: 13.5px; line-height: 1.55; }
 .ai-markdown p { margin: 0 0 6px; }
@@ -332,7 +354,7 @@ def _line_chart(title: str, labels: list[str], series: list[tuple[str, list, str
             all_values.extend(v for v in vals if v is not None)
     if not labels or not cleaned or not all_values:
         return None
-    width, height = 1200, 440
+    width, height = CHART_WIDTH, CHART_HEIGHT
     img = Image.new("RGB", (width, height), "#ffffff")
     draw = ImageDraw.Draw(img)
     _draw_title_legend(draw, width, title, [(n, v, c) for n, v, c in cleaned])
@@ -390,7 +412,7 @@ def _bar_chart(title: str, labels: list[str], series: list[tuple[str, list, str]
             all_values.extend(v for v in vals if v is not None)
     if not labels or not cleaned or not all_values:
         return None
-    width, height = 1200, 440
+    width, height = CHART_WIDTH, CHART_HEIGHT
     img = Image.new("RGB", (width, height), "#ffffff")
     draw = ImageDraw.Draw(img)
     _draw_title_legend(draw, width, title, [(n, v, c) for n, v, c in cleaned])
@@ -454,7 +476,7 @@ def _donut_chart(title: str, labels: list[str], values: list[Any]) -> str | None
         return None
     colors = ["#2563eb", "#0ea5e9", "#22c55e", "#f59e0b", "#ef4444",
               "#8b5cf6", "#14b8a6", "#f97316", "#64748b", "#ec4899"]
-    width, height = 1120, 420
+    width, height = CHART_WIDTH, CHART_HEIGHT
     img = Image.new("RGB", (width, height), "#ffffff")
     draw = ImageDraw.Draw(img)
     draw.text((34, 18), title, fill="#0f172a", font=_font(26, True))
@@ -496,25 +518,44 @@ def _chart_card(title: str, data_uri: str | None, fallback_html: str) -> str:
     )
 
 
-def _table(headers: list[str], rows: list[list[Any]]) -> str:
+def _cell_html(cell: Any) -> str:
+    raw = str(cell)
+    plain = re.sub(r"<[^>]+>", "", html_lib.unescape(raw)).strip()
+    if (
+        plain in {"N/A", "-"}
+        or re.fullmatch(
+            r"[-+]?[$€£¥]?[\d,]+(?:\.\d+)?(?:\s?(?:%|x|B|M|K|T))?",
+            plain,
+        )
+    ):
+        return f'<td class="num">{raw}</td>'
+    return f"<td>{raw}</td>"
+
+
+def _table(headers: list[str], rows: list[list[Any]],
+           table_class: str = "") -> str:
     head = "".join(f"<th>{html_lib.escape(str(h))}</th>" for h in headers)
+    class_text = table_class if table_class else "data-table"
     if not rows:
         return (
-            '<table class="fallback-table"><thead><tr>'
+            f'<table class="{class_text} fallback-table"><thead><tr>'
             f'{head}</tr></thead><tbody><tr><td colspan="{max(1, len(headers))}">'
             'ไม่มีข้อมูล</td></tr></tbody></table>'
         )
     body = "".join(
-        "<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>"
+        "<tr>" + "".join(_cell_html(cell) for cell in row) + "</tr>"
         for row in rows
     )
-    return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+    return (
+        f'<table class="{class_text}"><thead><tr>{head}</tr></thead>'
+        f"<tbody>{body}</tbody></table>"
+    )
 
 
-def _kv_table(rows: list[tuple[str, Any]]) -> str:
+def _kv_table(rows: list[tuple[str, Any]], table_class: str = "") -> str:
     return _table(["รายการ", "ข้อมูล"], [
         [html_lib.escape(str(label)), value] for label, value in rows
-    ])
+    ], table_class=table_class)
 
 
 # ---------------------------------------------------------------------------
@@ -1003,7 +1044,7 @@ def _render_cover(cover: dict) -> str:
     {_render_timestamps_card(cover)}
     <section class="card" id="executive-summary">
       <h2>Executive Valuation & Quality Summary</h2>
-      <div class="kpi-grid two-col">{kpi_html}</div>
+      <div class="kpi-grid landscape-grid">{kpi_html}</div>
     </section>"""
 
 
@@ -1119,6 +1160,7 @@ def _render_overview(conn, ticker: str, cover: dict) -> str:
              _fmt_pct(r["total_shareholder_payout_fcf_pct"])]
             for r in reversed(payout_rows)
         ],
+        table_class="wide-table",
     )
     dividend_table = _table(
         ["Ex-Date", "Fiscal Year", "Amount", "Currency", "Yield %"],
@@ -1130,6 +1172,7 @@ def _render_overview(conn, ticker: str, cover: dict) -> str:
              _fmt_pct(_as_dict(r).get("yield_on_ex_date_pct"))]
             for r in dividend_rows_db
         ],
+        table_class="wide-table",
     )
     labels, values = _fair_value_series(cover)
     overview_uri = _bar_chart(
@@ -1143,9 +1186,27 @@ def _render_overview(conn, ticker: str, cover: dict) -> str:
         ("Benjamin Graham Fair Value", _fmt_money(cover.get("graham_base"))),
         ("Target Buy", _fmt_money(zones.get("buy_zone_max"))),
     ])
+    overview_kpis = [
+        ("Current Price", _fmt_money(cover.get("price"))),
+        ("Market Cap", _fmt_money(market.get("market_cap_usd"))),
+        ("Trailing P/E", _fmt_ratio(getattr(valuation, "trailing_pe", None) if valuation else None)),
+        ("ROE (%)", _fmt_pct(getattr(valuation, "roe_pct", None) if valuation else None)),
+        ("DCF Fair Value", _fmt_money(cover.get("dcf_fair_value"))),
+        ("Relative / DDM Fair Value", _fmt_money(cover.get("sector_fair_value"))),
+        ("Dividend Yield (%)", _fmt_pct(market.get("yahoo_dividend_yield_pct"))),
+        ("Price Zone", html_lib.escape(str(cover.get("zone_label") or "N/A"))),
+    ]
+    overview_kpi_html = "".join(
+        '<div class="kpi-item">'
+        f'<div class="kpi-label">{html_lib.escape(label)}</div>'
+        f'<div class="kpi-value">{value}</div>'
+        '</div>'
+        for label, value in overview_kpis
+    )
     return f"""
     <section class="card report-section" id="section-overview" data-section="overview">
       <h2>Overview</h2>
+      <div class="kpi-grid landscape-grid">{overview_kpi_html}</div>
       <h3>Company & Capital Model</h3>
       {_kv_table(badges_rows)}
       <h3>Valuation Summary</h3>
@@ -1199,6 +1260,7 @@ def _render_financials(conn, ticker: str, cover: dict) -> str:
          "Cash & Equivalents", "Total Stockholders' Equity", "ROIC (%)", "ROE (%)",
          "Diluted Shares", "Share Buybacks"],
         table_rows,
+        table_class="wide-table",
     )
     quarters = _quarter_records(conn, ticker)
     quarter_table = _table(
@@ -1215,6 +1277,7 @@ def _render_financials(conn, ticker: str, cover: dict) -> str:
              _fmt_money_plain(q.get("fcf"))]
             for q in quarters
         ],
+        table_class="wide-table",
     )
     if not records:
         charts_html = _chart_card("Revenue & Net Income", None,
@@ -1519,6 +1582,7 @@ def _render_valuation(conn, ticker: str, cover: dict) -> str:
         ["Growth (g)", "Level", "P/E Multiple", "Graham Value ($)",
          "Margin of Safety (%)", "Status"],
         graham_rows,
+        table_class="wide-table",
     )
     if graham_rows:
         graham_uri = _line_chart(
@@ -1533,6 +1597,7 @@ def _render_valuation(conn, ticker: str, cover: dict) -> str:
     dcf_scenario_fallback = _table(
         ["Scenario", "Growth %", "WACC %", "Terminal %", "Fair Value", "MoS %"],
         scenario_rows,
+        table_class="wide-table",
     )
     if scenario_rows:
         scenarios = dcf_data.get("scenarios") or []
@@ -1545,17 +1610,17 @@ def _render_valuation(conn, ticker: str, cover: dict) -> str:
     <section class="card report-section" id="section-valuation" data-section="valuation">
       <h2>Valuation Engine</h2>
       <h3>Multiples & Scores</h3>
-      {_kv_table(metrics_rows)}
+      {_kv_table(metrics_rows, table_class="wide-table")}
       <h3>Fair Value & Price Zones</h3>
-      {_kv_table(fair_rows)}
+      {_kv_table(fair_rows, table_class="wide-table")}
       <h4>Sector / Relative Fair Value Methods</h4>
-      {_table(["Method", "Fair Value", "Basis", "Multiple Source"], sector_method_rows)}
+      {_table(["Method", "Fair Value", "Basis", "Multiple Source"], sector_method_rows, table_class="wide-table")}
       {_chart_card("Valuation Engine — Fair Value Comparison (USD / Share)", fair_uri, fair_fallback)}
       <h3>DCF Scenarios</h3>
-      {_table(["Scenario", "Growth %", "WACC %", "Terminal %", "Fair Value", "MoS %"], scenario_rows)}
+      {_table(["Scenario", "Growth %", "WACC %", "Terminal %", "Fair Value", "MoS %"], scenario_rows, table_class="wide-table")}
       {_chart_card("DCF Scenarios — Fair Value (USD / Share)", dcf_scenario_uri, dcf_scenario_fallback)}
       <h3>DCF Audit Breakdown</h3>
-      {_table(["Audit Item", "Value"], audit_rows)}
+      {_table(["Audit Item", "Value"], audit_rows, table_class="wide-table")}
       <h3>Benjamin Graham Growth Scales</h3>
       {graham_table}
       {_chart_card("Benjamin Graham Scenarios", graham_uri, graham_fallback)}
@@ -1657,11 +1722,28 @@ def _render_ai_section(section_key: str, ai_outputs: dict | None) -> str:
     </section>"""
 
 
-def build_stock_report_html(ticker: str, selected_sections, ai_outputs, cached_news) -> str:
+def _css_for_orientation(orientation: str | None = "landscape") -> str:
+    mode = str(orientation or "landscape").strip().lower()
+    if mode not in PDF_ORIENTATIONS:
+        mode = "landscape"
+    if mode == "portrait":
+        return PDF_CSS.replace(
+            "@page { size: A4 landscape; margin: 10mm 12mm; }",
+            "@page { size: A4 portrait; margin: 12mm; }",
+        ).replace(
+            "grid-template-columns: repeat(4, minmax(0, 1fr));",
+            "grid-template-columns: repeat(3, minmax(0, 1fr));",
+        )
+    return PDF_CSS
+
+
+def build_stock_report_html(ticker: str, selected_sections, ai_outputs, cached_news,
+                            orientation: str = "landscape") -> str:
     """Build a printable HTML report; Page 1 cover is always included."""
     ticker_text = str(ticker or "").strip().upper()
     if not ticker_text:
         raise ValueError("ticker is required")
+    css = _css_for_orientation(orientation)
     if selected_sections is None:
         selected = set(SELECTABLE_SECTIONS)
     else:
@@ -1696,7 +1778,7 @@ def build_stock_report_html(ticker: str, selected_sections, ai_outputs, cached_n
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html_lib.escape(title)}</title>
-<style>{PDF_CSS}</style>
+<style>{css}</style>
 </head>
 <body>
 <div class="report-page">

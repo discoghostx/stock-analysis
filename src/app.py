@@ -5573,6 +5573,20 @@ def render_export_pdf_tab(ticker: str) -> None:
         else:
             st.info("ไม่มีข้อมูล Valuation สำหรับ summary")
 
+    orientation_label = st.radio(
+        "รูปแบบหน้ากระดาษ",
+        options=[
+            "A4 แนวนอน (แนะนำสำหรับตารางงบและกราฟ)",
+            "A4 แนวตั้ง",
+        ],
+        index=0,
+        horizontal=True,
+        key=f"pdf_orientation_{ticker}",
+    )
+    pdf_orientation = (
+        "portrait" if orientation_label == "A4 แนวตั้ง" else "landscape"
+    )
+
     st.markdown("#### Selectable Sections")
     for key in PDF_SELECTABLE_SECTIONS:
         st.session_state.setdefault(f"pdf_section_{ticker}_{key}", True)
@@ -5636,7 +5650,8 @@ def render_export_pdf_tab(ticker: str) -> None:
     if generate_clicked:
         try:
             html_content = build_stock_report_html(
-                ticker, selected_sections, ai_outputs, cached_news
+                ticker, selected_sections, ai_outputs, cached_news,
+                orientation=pdf_orientation,
             )
             pdf_bytes = render_pdf_bytes(html_content)
             filename = (

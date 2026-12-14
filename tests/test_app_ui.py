@@ -1656,6 +1656,24 @@ def main() -> int:
                   "if generate_clicked:")[0],
               str((pdf_checkbox_labels[:10],
                    [item.label for item in at.button][-12:])))
+        orientation_radios = [
+            item for item in at.radio if item.label == "รูปแบบหน้ากระดาษ"
+        ]
+        check("PDF tab: orientation selector defaults A4 landscape + portrait optional",
+              len(orientation_radios) == 1
+              and list(orientation_radios[0].options) == [
+                  "A4 แนวนอน (แนะนำสำหรับตารางงบและกราฟ)",
+                  "A4 แนวตั้ง",
+              ]
+              and orientation_radios[0].value
+              == "A4 แนวนอน (แนะนำสำหรับตารางงบและกราฟ)"
+              and "pdf_orientation =" in pdf_render_source
+              and "orientation=pdf_orientation" in pdf_render_source
+              and "build_stock_report_html(" in pdf_render_source,
+              str((orientation_radios[0].options
+                   if orientation_radios else None,
+                   orientation_radios[0].value
+                   if orientation_radios else None)))
         check("BDC detection: label + BDC valuation cards replace NIM labels",
               app.format_capital_model("bank", ticker="ARCC")
               == "BDC / Specialty Finance (Justified P/B & Yield)"
