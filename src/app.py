@@ -37,6 +37,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.calc_engine import (
+    BDC_CAPITAL_MODEL_LABEL,
     RANKING_CRITERIA,
     ValuationParams,
     build_ai_analysis_context,
@@ -51,6 +52,7 @@ from src.calc_engine import (
     format_graham_comparison,
     format_operational_kpis,
     get_ratio_definitions,
+    is_bdc_company,
     sort_geographic_rows,
     simulate_dcf_scales,
     simulate_graham_scales,
@@ -88,6 +90,13 @@ from src.ingestor import (  # noqa: E402
     check_sec_updates,
     pipeline_market_daily,
     pipeline_registry_sec,
+)
+from src.pdf_exporter import (  # noqa: E402
+    SECTION_LABELS as PDF_SECTION_LABELS,
+    SELECTABLE_SECTIONS as PDF_SELECTABLE_SECTIONS,
+    build_stock_report_html,
+    get_stock_cover_data,
+    render_pdf_bytes,
 )
 from src.ai_engine import (  # noqa: E402
     AIEngineError,
@@ -397,6 +406,10 @@ def load_ticker_badges(ticker: str) -> dict | None:
             except (TypeError, ValueError):
                 pass
 
+        sic_code = company["sic_code"] if "sic_code" in company.keys() else None
+        sic_description = (
+            company["sic_description"] if "sic_description" in company.keys() else None
+        )
         return {
             "ticker": company["ticker"],
             "company_name": company["company_name"],
@@ -404,6 +417,12 @@ def load_ticker_badges(ticker: str) -> dict | None:
             "reporting_currency": company["reporting_currency"],
             "adr_ratio": company["adr_ratio"],
             "capital_model": company["capital_model"],
+            "capital_model_label": format_capital_model(
+                company["capital_model"], ticker=company["ticker"],
+                sic_code=sic_code, sic_description=sic_description,
+            ),
+            "sic_code": sic_code,
+            "sic_description": sic_description,
             "fiscal_year_end": company["fiscal_year_end"],
             "sec_sync_status": company["sec_sync_status"],
             "quality_flags": flags,
@@ -1328,6 +1347,19 @@ def logo_bytes(ticker: str) -> bytes | None:
 def model_metric_cards(valuation: dict) -> list[tuple[str, str]]:
     """Return model-specific SEC metric cards for the Valuation Engine."""
     model = normalize_capital_model(valuation.get("capital_model"))
+    is_bdc_valuation = bool(valuation.get("is_bdc")) or is_bdc_company(
+        valuation.get("ticker"), valuation.get("sic_code"),
+        valuation.get("sic_description"),
+    )
+    if is_bdc_valuation:
+        return [
+            (BDC_CAPITAL_MODEL_LABEL, "P/B & Yield"),
+            ("P/B", format_metric(valuation.get("pb_ratio"), "ratio")),
+            ("Dividend Yield (%)",
+             format_metric(valuation.get("dividend_yield_pct"), "percent")),
+            ("ROE (%)", format_metric(valuation.get("roe_pct"), "percent")),
+            ("P/E", format_metric(valuation.get("trailing_pe"), "ratio")),
+        ]
     if model in {"bank", "insurance"}:
         cards = [
             ("NII", format_enterprise_value(valuation.get("net_interest_income"))),
@@ -2344,6 +2376,8 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
     )
 
     model = valuation.get("capital_model")
+    if valuation.get("is_bdc") or is_bdc_company(ticker):
+        st.markdown(f"**{BDC_CAPITAL_MODEL_LABEL}**")
     model_cards = model_metric_cards(valuation)
     if model_cards:
         for row_start in range(0, len(model_cards), 5):
@@ -2487,7 +2521,8 @@ def render_valuation(ticker: str) -> None:
             zone_columns[2].metric("🔴 โซนแพง", f"> ${zones['expensive_zone_min']:,.2f}")
             st.caption(
                 f"Fair Value หลัก: ${zones['base_fair_value']:,.2f} "
-                f"({zones.get('base_source')}) · Capital Model: {format_capital_model(model)}"
+                f"({zones.get('base_source')}) · Capital Model: "
+                f"{valuation.get('capital_model_label') or format_capital_model(model, ticker=ticker)}"
             )
             if zones.get("distance_to_buy_amount") is not None:
                 amount = zones["distance_to_buy_amount"]
@@ -3415,7 +3450,10 @@ def render_bank_income_table(breakdown: dict, currency: str) -> None:
 
 def render_bank_revenue_margin(ticker: str) -> None:
     st.subheader("เจาะลึกรายได้และมาร์จิ้น")
-    st.caption("Bank / Credit / BDC — ข้อมูลจาก SEC XBRL เท่านั้น")
+    if is_bdc_company(ticker):
+        st.caption(f"{BDC_CAPITAL_MODEL_LABEL} — ข้อมูลจาก SEC XBRL เท่านั้น")
+    else:
+        st.caption("Bank / Credit / BDC — ข้อมูลจาก SEC XBRL เท่านั้น")
     breakdown = load_financial_income_breakdown(ticker)
     currency = _bank_currency(ticker)
     render_bank_income_mix(breakdown, currency)
@@ -3972,7 +4010,7 @@ def render_compact_company_identity(ticker: str, company_name: str,
         '<div style="font-size:1.1rem;font-weight:600;line-height:1.2;">'
         f'{html.escape(company_name)} ({html.escape(ticker)})</div>'
         '<div style="font-size:0.8rem;opacity:0.7;">'
-        f'Capital Model: {html.escape(format_capital_model(capital_model))}</div>'
+        f'Capital Model: {html.escape(format_capital_model(capital_model, ticker=ticker))}</div>'
         '</div></div>',
         unsafe_allow_html=True,
     )
@@ -5028,6 +5066,157 @@ def render_ai_analysis_tab(ticker: str) -> None:
             )
 
 
+def render_export_pdf_tab(ticker: str) -> None:
+    st.subheader("📄 Export PDF")
+    st.caption(
+        "สร้างรายงาน PDF แบบมือถือ/iPad-ready จากข้อมูล SQLite ล้วน "
+        "(ไม่ดึงเครือข่าย; ต้องกดปุ่มสร้างไฟล์ PDF เท่านั้น)"
+    )
+    try:
+        cover = get_stock_cover_data(ticker)
+    except Exception as exc:
+        st.error(f"โหลดข้อมูลหน้า Cover ไม่สำเร็จ: {type(exc).__name__}: {exc}")
+        return
+
+    st.markdown("### Page 1 — Stock Cover & Data Update Timestamps")
+    st.markdown(
+        f"**{cover.get('ticker')} — {cover.get('company_name')}**\n\n"
+        f"Sector / Industry: {cover.get('sector_industry') or 'N/A'} "
+        f"{('· SIC ' + str(cover.get('sic_code'))) if cover.get('sic_code') else ''}"
+    )
+    page_cols = st.columns(3, gap="small")
+    page_cols[0].metric(
+        "Capital Model",
+        str(cover.get("capital_model_label") or cover.get("capital_model") or "N/A"),
+    )
+    page_cols[1].metric(
+        "Current Market Price",
+        format_metric(cover.get("price"), "price"),
+    )
+    page_cols[2].metric(
+        "Price Zone",
+        str(cover.get("zone_label") or "N/A"),
+    )
+    st.markdown("#### Data Update Timestamps")
+    for label, value in (cover.get("timestamps") or {}).items():
+        st.markdown(f"- **{label}:** {value}")
+
+    with st.expander("Executive Valuation & Quality Summary (Page 1 Preview)", expanded=True):
+        valuation = cover.get("valuation")
+        summary_cols = st.columns(2, gap="small")
+        if valuation is not None:
+            summary_cols[0].metric(
+                "Quality Score",
+                format_metric(valuation.quality_score_pct, "percent"),
+                help=str(valuation.quality_verdict or "N/A"),
+            )
+            summary_cols[1].metric(
+                "Valuation Score",
+                format_metric(valuation.valuation_score_pct, "percent"),
+                help=str(valuation.valuation_verdict or "N/A"),
+            )
+            fair_cols = st.columns(2, gap="small")
+            fair_cols[0].metric(
+                "DCF Fair Value",
+                format_metric(cover.get("dcf_fair_value"), "price"),
+            )
+            fair_cols[1].metric(
+                "Relative / DDM Fair Value",
+                format_metric(cover.get("sector_fair_value"), "price"),
+            )
+            fair_cols2 = st.columns(2, gap="small")
+            fair_cols2[0].metric(
+                "Benjamin Graham Fair Value",
+                format_metric(cover.get("graham_base"), "price"),
+            )
+            fair_cols2[1].metric(
+                "Target Buy / Buy Zone Threshold",
+                format_metric((cover.get("zones") or {}).get("buy_zone_max"), "price"),
+            )
+        else:
+            st.info("ไม่มีข้อมูล Valuation สำหรับ summary")
+
+    st.markdown("#### Selectable Sections")
+    for key in PDF_SELECTABLE_SECTIONS:
+        st.session_state.setdefault(f"pdf_section_{ticker}_{key}", True)
+    select_cols = st.columns(2, gap="small")
+    select_all_clicked = select_cols[0].button(
+        "เลือกทั้งหมด", key=f"pdf_select_all_{ticker}", width="stretch"
+    )
+    clear_all_clicked = select_cols[1].button(
+        "ล้างการเลือก", key=f"pdf_clear_all_{ticker}", width="stretch"
+    )
+    if select_all_clicked:
+        for key in PDF_SELECTABLE_SECTIONS:
+            st.session_state[f"pdf_section_{ticker}_{key}"] = True
+    if clear_all_clicked:
+        for key in PDF_SELECTABLE_SECTIONS:
+            st.session_state[f"pdf_section_{ticker}_{key}"] = False
+    selected_sections: list[str] = []
+    for key in PDF_SELECTABLE_SECTIONS:
+        if st.checkbox(
+            PDF_SECTION_LABELS.get(key, key),
+            key=f"pdf_section_{ticker}_{key}",
+        ):
+            selected_sections.append(key)
+
+    workspace = st.session_state.get(f"ai_workspace_{ticker}")
+    if not isinstance(workspace, dict):
+        workspace = {}
+    local_output = workspace.get("local_ai")
+    deepseek_output = workspace.get("deepseek_api")
+    ai_outputs = {
+        "local_ai": local_output,
+        "deepseek_api": deepseek_output,
+    }
+    status_cols = st.columns(2, gap="small")
+    status_cols[0].markdown(
+        "**Local AI Output:** "
+        + ("✅ พร้อมใช้งาน" if local_output else "⬜ ยังไม่มีผลวิเคราะห์")
+    )
+    status_cols[1].markdown(
+        "**DeepSeek API Output:** "
+        + ("✅ พร้อมใช้งาน" if deepseek_output else "⬜ ยังไม่มีผลวิเคราะห์")
+    )
+
+    generate_clicked = st.button(
+        "สร้างไฟล์ PDF",
+        key=f"generate_pdf_{ticker}",
+        type="primary",
+        width="stretch",
+    )
+    if generate_clicked:
+        try:
+            cached_news = _session_cached_news(ticker)
+            html_content = build_stock_report_html(
+                ticker, selected_sections, ai_outputs, cached_news
+            )
+            pdf_bytes = render_pdf_bytes(html_content)
+            filename = (
+                f"{ticker.upper()}_Analysis_"
+                f"{date.today().strftime('%Y%m%d')}.pdf"
+            )
+            st.session_state[f"pdf_bytes_{ticker}"] = pdf_bytes
+            st.session_state[f"pdf_filename_{ticker}"] = filename
+            st.success(f"สร้างไฟล์ PDF สำเร็จ: {filename}")
+        except Exception as exc:
+            st.error(f"สร้าง PDF ไม่สำเร็จ: {type(exc).__name__}: {exc}")
+
+    pdf_bytes = st.session_state.get(f"pdf_bytes_{ticker}")
+    if pdf_bytes:
+        filename = st.session_state.get(f"pdf_filename_{ticker}") or (
+            f"{ticker.upper()}_Analysis_{date.today().strftime('%Y%m%d')}.pdf"
+        )
+        st.caption(f"PDF พร้อมแล้ว: {filename} ({len(pdf_bytes):,} bytes)")
+        st.download_button(
+            "ดาวน์โหลด PDF",
+            data=pdf_bytes,
+            file_name=filename,
+            mime="application/pdf",
+            key=f"download_pdf_{ticker}",
+        )
+
+
 def render_stock_analysis() -> None:
     st.title("Stock Analysis")
 
@@ -5160,9 +5349,10 @@ def render_stock_analysis() -> None:
         st.error("ไม่พบข้อมูลบริษัทใน DB")
         return
 
-    tab_overview, tab_financials, tab_revenue, tab_valuation, tab_news, tab_ai = st.tabs(
+    (tab_overview, tab_financials, tab_revenue, tab_valuation,
+     tab_news, tab_ai, tab_export_pdf) = st.tabs(
         ["Overview", "งบการเงิน", "เจาะลึกรายได้และมาร์จิ้น",
-         "Valuation Engine", "ข่าว", "AI Analysis"]
+         "Valuation Engine", "ข่าว", "AI Analysis", "📄 Export PDF"]
     )
 
     with tab_overview:
@@ -5173,7 +5363,11 @@ def render_stock_analysis() -> None:
         badge_columns[0].metric("Security Type", badges["security_type"])
         badge_columns[1].metric("Reporting Currency", badges["reporting_currency"])
         badge_columns[2].metric("ADR Ratio", f"{badges['adr_ratio']:g}")
-        badge_columns[3].metric("Capital Model", format_capital_model(badges["capital_model"]))
+        badge_columns[3].metric(
+            "Capital Model",
+            badges.get("capital_model_label")
+            or format_capital_model(badges["capital_model"], ticker=badges["ticker"]),
+        )
 
         other_flags = [
             flag for flag in badges["quality_flags"]
@@ -5254,6 +5448,10 @@ def render_stock_analysis() -> None:
     with tab_ai:
         render_compact_company_identity(ticker, badges["company_name"], badges["capital_model"])
         render_ai_analysis_tab(ticker)
+
+    with tab_export_pdf:
+        render_compact_company_identity(ticker, badges["company_name"], badges["capital_model"])
+        render_export_pdf_tab(ticker)
 
 
 # ---------------------------------------------------------------------------

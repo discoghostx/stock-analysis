@@ -6,8 +6,8 @@
 | Field | Value |
 |---|---|
 | Project | Stock Analysis APP — New Concept (แยกจาก repo `I:\Stockanalysis` โดยเด็ดขาด) |
-| Status | **STEP 6.5 — UI v0.11.0 + PRICE CHART (ISOLATED)** |
-| Version | 0.33.0 (Frozen Spec v1.0 ingestion/canonical) |
+| Status | **v0.33.0 (Schema v12, 13 tables, AI workspace & technical indicators active)** |
+| Version | v0.33.0 (Schema v12, 13 tables, AI workspace & technical indicators active) |
 | Owner | ผู้ใช้ (เจ้าของโปรเจกต์) |
 | Spec หลัก | `specs/01_Technical_Spec.md` |
 | อัปเดตล่าสุด | 2026-12-13 |
@@ -92,7 +92,7 @@ I:\Stock analysis APP New Concept\
 ├── AGENT_ENTRYPOINT.md          ← ไฟล์นี้ (กฎเหล็ก)
 ├── run_app.bat                 ← launcher (python -m streamlit run src\app.py --server.port 8501)
 ├── specs\
-│   └── 01_Technical_Spec.md     ← schema 12 ตาราง + canonical dictionary + flaw guards
+│   └── 01_Technical_Spec.md     ← schema v12 (13 tables) + canonical dictionary + flaw guards
 ├── src\
 │   ├── __init__.py
 │   ├── database.py              ← Step 2: SCHEMA_SQL + init_db() + get_connection()
@@ -127,5 +127,5 @@ src/ui/app.py                 # สร้างเป็นลำดับสุ
 
 - [x] สร้างโฟลเดอร์ `specs/`, `src/`, `data/`, `tests/`
 - [x] `AGENT_ENTRYPOINT.md` ที่ root
-- [x] `specs/01_Technical_Spec.md` ระบุ 12 ตาราง + รายการตัวเลขดิบทั้ง 3 งบ
+- [x] `specs/01_Technical_Spec.md` ระบุ 13 ตาราง (schema v12) + รายการตัวเลขดิบทั้ง 3 งบ
 - [ ] Owner review + อนุมัติ spec (ก่อนเริ่ม Step 2)

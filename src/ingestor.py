@@ -76,6 +76,25 @@ RETRY_BASE_DELAY = 1.0                # exponential backoff 1s → 2s → 4s
 FX_MIN_YEARS = 12
 
 # adr_ratio ต้องมาจาก depositary (manual) — ค่าเหล่านี้เป็น registry ที่ Owner ระบุ
+BDC_TICKERS = frozenset({"ARCC", "MAIN", "OBDC"})
+BDC_SIC_CODES = frozenset({"6199", "6726"})
+BDC_CAPITAL_MODEL_LABEL = "BDC / Specialty Finance (Justified P/B & Yield)"
+
+
+def is_bdc_company(ticker: str | None = None, sic_code: str | None = None,
+                   sic_description: str | None = None) -> bool:
+    """Detect Business Development Companies (BDC / specialty finance)."""
+    code_text = str(ticker or "").strip().upper()
+    if code_text in BDC_TICKERS:
+        return True
+    sic = str(sic_code or "").strip()
+    if sic in BDC_SIC_CODES:
+        return True
+    description = str(sic_description or "").strip().lower()
+    return any(token in description for token in
+               ("business development", "bdc", "specialty finance"))
+
+
 ADR_RATIO_REGISTRY = {
     "TSM": 5.0,
     "GFS": 1.0,
@@ -534,7 +553,9 @@ def _num(value) -> float | None:
 
 
 CAPITAL_MODEL_OVERRIDES = {
-    "ARCC": "bank",       # BDC / credit model
+    "ARCC": "bank",       # BDC / specialty finance model
+    "MAIN": "bank",       # BDC / specialty finance model
+    "OBDC": "bank",       # BDC / specialty finance model
     "ASML": "asset_heavy",  # capital-intensive equipment manufacturing
     "AVGO": "asset_light",  # fabless semiconductor
     "GFS": "asset_heavy",   # foundry
@@ -550,10 +571,14 @@ CAPITAL_MODEL_OVERRIDES = {
 def _sic_to_capital_model(sic: str | None, ticker: str | None = None) -> str:
     if ticker and ticker.upper() in CAPITAL_MODEL_OVERRIDES:
         return CAPITAL_MODEL_OVERRIDES[ticker.upper()]
+    if is_bdc_company(ticker=ticker, sic_code=sic):
+        return "bank"
     try:
         code = int(str(sic).strip())
     except (TypeError, ValueError):
         return "unclassified"
+    if code in {6199, 6726}:
+        return "bank"
     if 4900 <= code <= 4999 or 4911 <= code <= 4941:
         return "utility"
     if 6020 <= code <= 6036:
@@ -594,6 +619,107 @@ def _security_type(edgar_company) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _fact_attr(fact, key: str, default=None):
+    if isinstance(fact, dict):
+        return fact.get(key, default)
+    return getattr(fact, key, default)
+
+
+def _filing_metadata_from_facts(
+    facts,
+    form_type: str | None,
+    period_end: date | None,
+) -> tuple[int | None, int | None, str | None]:
+    """Derive (duration_days, fiscal_year, fiscal_period) from parsed facts."""
+    candidates: list[tuple[object, int, str | None, int | None, str | None]] = []
+    for fact in facts or []:
+        raw_end = _fact_attr(fact, "period_end_date")
+        if isinstance(raw_end, datetime):
+            end_date = raw_end.date()
+        elif isinstance(raw_end, date):
+            end_date = raw_end
+        elif isinstance(raw_end, str):
+            try:
+                end_date = date.fromisoformat(raw_end[:10])
+            except ValueError:
+                continue
+        else:
+            continue
+        raw_start = _fact_attr(fact, "period_start_date")
+        if isinstance(raw_start, datetime):
+            start_date = raw_start.date()
+        elif isinstance(raw_start, date):
+            start_date = raw_start
+        elif isinstance(raw_start, str):
+            try:
+                start_date = date.fromisoformat(raw_start[:10])
+            except ValueError:
+                start_date = None
+        else:
+            start_date = None
+        duration = _fact_attr(fact, "duration_days")
+        try:
+            duration = int(duration) if duration is not None else None
+        except (TypeError, ValueError):
+            duration = None
+        if duration is None and start_date is not None:
+            duration = (end_date - start_date).days + 1
+        if duration is None:
+            continue
+        period_type = _fact_attr(fact, "period_type")
+        if period_type is None:
+            if 70 <= duration <= 110:
+                period_type = "Q"
+            elif 150 <= duration <= 210:
+                period_type = "H"
+            elif 250 <= duration <= 300:
+                period_type = "9M"
+            elif 330 <= duration <= 400:
+                period_type = "Y"
+        fy = _fact_attr(fact, "fiscal_year")
+        try:
+            fy = int(fy) if fy is not None else None
+        except (TypeError, ValueError):
+            fy = None
+        fp = _fact_attr(fact, "fiscal_period")
+        fp = str(fp) if isinstance(fp, str) and fp.strip() else None
+        candidates.append((fact, duration, period_type, fy, fp))
+
+    if not candidates:
+        return None, None, None
+
+    matched = [
+        item for item in candidates
+        if period_end is not None and _fact_attr(item[0], "period_end_date") == period_end
+    ] or candidates
+
+    base_form = str(form_type or "").upper().split("/")[0]
+    is_annual = base_form in ("10-K", "20-F", "40-F")
+    if is_annual:
+        annual = [c for c in matched if c[2] == "Y" or c[1] >= 300] or matched
+        chosen = max(annual, key=lambda c: c[1])
+    else:
+        quarters = [c for c in matched if c[2] == "Q"] or matched
+        chosen = min(quarters, key=lambda c: c[1])
+    _, duration, _ptype, fiscal_year, fiscal_period = chosen
+    return duration, fiscal_year, fiscal_period
+
+
+def _apply_filing_metadata(ff: "_FilingFacts") -> None:
+    if (ff.duration_days is not None and ff.fiscal_year is not None
+            and ff.fiscal_period is not None):
+        return
+    duration, fiscal_year, fiscal_period = _filing_metadata_from_facts(
+        ff.raw_facts, ff.form_type, ff.period_end
+    )
+    if ff.duration_days is None and duration is not None:
+        ff.duration_days = duration
+    if ff.fiscal_year is None and fiscal_year is not None:
+        ff.fiscal_year = fiscal_year
+    if ff.fiscal_period is None and fiscal_period is not None:
+        ff.fiscal_period = fiscal_period
+
+
 @dataclass
 class _FilingFacts:
     filing: object
@@ -606,6 +732,9 @@ class _FilingFacts:
     error: str | None = None
     flags: tuple[str, ...] = ()
     segment_rows: list[dict] = field(default_factory=list)
+    duration_days: int | None = None
+    fiscal_year: int | None = None
+    fiscal_period: str | None = None
 
 
 def _recent_filings(edgar_company, form: str, limit: int) -> list:
@@ -1049,6 +1178,7 @@ def _extract_filing_facts(
         base.status = "skipped"
         base.error = "6-K HTML: no XBRL instance (allowed by G4/I-8)"
         base.flags = ("6K_HTML_UNAUDITED",)
+        _apply_filing_metadata(base)
         return base
 
     try:
@@ -1072,6 +1202,7 @@ def _extract_filing_facts(
                 else:
                     base.status = "skipped"
                     base.error = note
+                _apply_filing_metadata(base)
                 return base
             base.status = "skipped"
             base.error = "XBRL instance not available"
@@ -1101,9 +1232,11 @@ def _extract_filing_facts(
             base.raw_facts = html_facts
             base.status = "parsed"
             base.error = note
+            _apply_filing_metadata(base)
             return base
         base.status = "skipped"
         base.error = note
+        _apply_filing_metadata(base)
         return base
 
     base.raw_facts = facts
@@ -1112,6 +1245,7 @@ def _extract_filing_facts(
         base.flags = ("6K_HTML_UNAUDITED",)
     if not facts:
         base.error = "no mapped canonical facts"
+    _apply_filing_metadata(base)
     return base
 
 
@@ -1864,6 +1998,7 @@ def _upsert_filing(conn: sqlite3.Connection, ticker: str, ff: _FilingFacts) -> i
         return None
     base_form = form_type[:-2] if form_type.endswith("/A") else form_type
     period_type = "Y" if base_form in ("10-K", "20-F", "40-F") else "Q"
+    _apply_filing_metadata(ff)
     conn.execute(
         """
         INSERT INTO sec_filings (
@@ -1875,7 +2010,10 @@ def _upsert_filing(conn: sqlite3.Connection, ticker: str, ff: _FilingFacts) -> i
             form_type=excluded.form_type,
             filed_date=excluded.filed_date,
             period_end_date=excluded.period_end_date,
+            duration_days=excluded.duration_days,
             period_type=excluded.period_type,
+            fiscal_year=excluded.fiscal_year,
+            fiscal_period=excluded.fiscal_period,
             source_url=excluded.source_url,
             parse_status=excluded.parse_status,
             parse_error=excluded.parse_error,
@@ -1889,10 +2027,10 @@ def _upsert_filing(conn: sqlite3.Connection, ticker: str, ff: _FilingFacts) -> i
             1 if form_type.endswith("/A") else 0,
             ff.filed_date.isoformat() if ff.filed_date else None,
             ff.period_end.isoformat() if ff.period_end else None,
-            None,
+            ff.duration_days,
             period_type,
-            None,
-            None,
+            ff.fiscal_year,
+            ff.fiscal_period,
             getattr(ff.filing, "url", None) or getattr(ff.filing, "homepage", "") or "",
             None,
             ff.status,
@@ -2231,6 +2369,21 @@ def pipeline_registry_sec(ticker: str, force_refresh: bool = False) -> dict:
 
     canonical_result = canonicalize(canonical_company, raw_facts, fx_rates)
     metrics, debug = compute_fundamental_metrics(ticker, reg["capital_model"], canonical_result.facts)
+
+    canonical_by_filing: dict[int, list] = {}
+    for fact in canonical_result.facts:
+        canonical_by_filing.setdefault(fact.filing_id, []).append(fact)
+    for result_index, result in enumerate(filing_results, start=1):
+        duration, fiscal_year, fiscal_period = _filing_metadata_from_facts(
+            canonical_by_filing.get(result_index, []),
+            result.form_type, result.period_end,
+        )
+        if duration is not None:
+            result.duration_days = duration
+        if fiscal_year is not None:
+            result.fiscal_year = fiscal_year
+        if fiscal_period is not None:
+            result.fiscal_period = fiscal_period
 
     if canonical_result.rejected:
         stats["errors"].append(f"canonical rejected {len(canonical_result.rejected)} rows")

@@ -67,9 +67,31 @@ CAPITAL_MODEL_LABELS = {
     "unclassified": "Unclassified",
 }
 
+BDC_TICKERS = frozenset({"ARCC", "MAIN", "OBDC"})
+BDC_SIC_CODES = frozenset({"6199", "6726"})
+BDC_CAPITAL_MODEL_LABEL = "BDC / Specialty Finance (Justified P/B & Yield)"
 
-def format_capital_model(model_key: str | None) -> str:
+
+def is_bdc_company(ticker: str | None = None, sic_code: str | None = None,
+                   sic_description: str | None = None) -> bool:
+    """Detect Business Development Companies (BDC / specialty finance)."""
+    ticker_text = str(ticker or "").strip().upper()
+    if ticker_text in BDC_TICKERS:
+        return True
+    if str(sic_code or "").strip() in BDC_SIC_CODES:
+        return True
+    description = str(sic_description or "").strip().lower()
+    return any(token in description for token in
+               ("business development", "bdc", "specialty finance"))
+
+
+def format_capital_model(model_key: str | None, ticker: str | None = None,
+                         sic_code: str | None = None,
+                         sic_description: str | None = None) -> str:
     """Human-readable Capital Model label for the UI; raw keys stay unchanged."""
+    if is_bdc_company(ticker=ticker, sic_code=sic_code,
+                      sic_description=sic_description):
+        return BDC_CAPITAL_MODEL_LABEL
     if model_key is None or str(model_key).strip() == "":
         return "N/A"
     key = str(model_key).strip()
@@ -230,6 +252,8 @@ class StockValuation:
     group_assumptions: dict = field(default_factory=dict)
     references: dict[str, str] = field(default_factory=dict)
     notes: dict[str, str] = field(default_factory=dict)
+    is_bdc: bool = False
+    capital_model_label: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -3559,6 +3583,14 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
     company = _company(conn, ticker)
     if company is None:
         raise KeyError(f"ticker not in companies table: {ticker}")
+    company_sic_code = company["sic_code"] if "sic_code" in company.keys() else None
+    company_sic_description = (
+        company["sic_description"] if "sic_description" in company.keys() else None
+    )
+    bdc_company = is_bdc_company(
+        ticker=ticker, sic_code=company_sic_code,
+        sic_description=company_sic_description,
+    )
 
     market = _latest_market(conn, ticker)
     price = _f(market["close_price_usd"]) if market is not None else None
@@ -4269,6 +4301,11 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
         group_assumptions=group_assumptions,
         references=references,
         notes=notes,
+        is_bdc=bdc_company,
+        capital_model_label=format_capital_model(
+            model, ticker=ticker, sic_code=company_sic_code,
+            sic_description=company_sic_description,
+        ),
     )
 
 

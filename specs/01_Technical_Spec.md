@@ -1,6 +1,6 @@
-# 01 — Technical Specification (DRAFT v0.1)
+# 01 — Technical Specification (v1.1 / v0.33.0)
 
-> **สถานะ:** DRAFT — Step 1 (Spec only, ยังไม่เขียนโค้ด Python)
+> **สถานะ:** ACTIVE — v1.1 / v0.33.0 · Schema v12 · 13 tables (AI workspace & technical indicators active)
 > **โปรเจกต์:** Stock Analysis APP — New Concept (`I:\Stock analysis APP New Concept`)
 > **Stack:** Python + SQLite + edgartools + yfinance + Streamlit
 > **เอกสารแม่:** `AGENT_ENTRYPOINT.md` (ถ้าขัดกัน ให้ยึด AGENT_ENTRYPOINT ก่อน)
@@ -74,11 +74,13 @@
 | Precision | REAL (double, ~15–16 หลัก) เพียงพอต่อมูลค่าถึง 1e12; ปัดเศษเฉพาะตอนแสดงผล |
 | Idempotency | ทุก write เป็น UPSERT ด้วย natural key (§5.8) |
 | Transaction | TX-A งบ SEC = 1 filing ต่อ 1 transaction (atomic) · TX-B market · TX-C macro · TX-D metric snapshot |
-| Schema version | `PRAGMA user_version = 10` + `src/database.py::SCHEMA_SQL` เป็น source of truth |
+| Schema version | `PRAGMA user_version = 12` / `SCHEMA_VERSION = 12` + `src/database.py::SCHEMA_SQL` เป็น source of truth |
 
 ---
 
 ## 4. ERD
+
+**ERD summary (13 tables):** `companies` is the parent for `sec_filings`, `canonical_financials`, `fundamental_metrics`, `market_daily`, `dividend_history`, `ticker_assumptions`, `revenue_segments`, `product_showcase`, `segment_kpis`, and `ai_analyses`; `sec_filings` sources `canonical_financials`. Macro tables `macro_rates` and `macro_ohlc` are system-wide (not ticker-scoped).
 
 ```mermaid
 erDiagram
@@ -86,6 +88,12 @@ erDiagram
     companies ||--o{ canonical_financials : owns
     companies ||--o{ fundamental_metrics : has
     companies ||--o{ market_daily : has
+    companies ||--o{ dividend_history : has
+    companies ||--o{ ticker_assumptions : has
+    companies ||--o{ revenue_segments : has
+    companies ||--o{ product_showcase : has
+    companies ||--o{ segment_kpis : has
+    companies ||--o{ ai_analyses : has
     sec_filings ||--o{ canonical_financials : sources
     companies {
         text ticker PK
@@ -141,7 +149,7 @@ erDiagram
 
 ---
 
-## 5. โครงสร้างตาราง SQL (12 ตาราง)
+## 5. โครงสร้างตาราง SQL (13 ตาราง)
 
 > DDL ด้านล่างเป็น SQLite dialect และเป็น **ข้อกำหนด** — Step 2 สร้างใน `src/database.py` (ตัวแปร `SCHEMA_SQL`; เติม `IF NOT EXISTS` เพื่อ idempotency) เพิ่ม index ได้ ห้ามตัด column/constraint
 
@@ -208,7 +216,7 @@ CREATE TABLE sec_filings (
     fiscal_year      INTEGER,
     fiscal_period    TEXT,                                -- 'Q1','Q2','Q3','Q4','H1','H2','9M','FY'
     source_url       TEXT NOT NULL,                       -- https://www.sec.gov/Archives/...
-    raw_path         TEXT,                                -- data/raw/sec/<cik>/<accession>/
+    raw_path         TEXT,                                -- NULL — SEC filings are streamed on-demand; not saved to data/raw/
     parse_status     TEXT NOT NULL DEFAULT 'queued'
                      CHECK (parse_status IN ('queued','parsed','partial','failed','skipped')),
     parse_error      TEXT,
@@ -803,7 +811,7 @@ dcf_value_adr = (equity_value / shares_outstanding) × adr_ratio   # US: ratio =
 - Rate limit & resiliency: timeout 90 วินาที (SEC/FX/Market/Macro), sleep 0.15s ระหว่างเอกสาร SEC (≤ 10 req/s), retry ด้วย exponential backoff สูงสุด 3 ครั้งเมื่อเจอ timeout หรือ HTTP 429
 - ฟอร์มที่รับ: US → `10-K`,`10-Q`; ADR → `20-F`,`6-K` (รองรับ `40-F` แบบ optional)
 - โควต้าประวัติ 10 ปี: annual (`10-K`/`20-F`) **10 ฉบับล่าสุด** + quarterly `10-Q` **12 ฉบับล่าสุด**; `6-K` สแกนสูงสุด **48 ฉบับ** เพราะมี monthly report ปน (คัดเฉพาะเอกสารงบการเงิน)
-- เก็บ raw (HTML/JSON ที่ edgartools คืน) ที่ `data/raw/sec/<cik>/<accession>/` เพื่อ audit
+- Raw SEC filings (HTML/JSON) are streamed on-demand through edgartools and are NOT saved to `data/raw/`; only parsed canonical rows and filing metadata are persisted to SQLite (raw_path remains NULL)
 
 ### 9.2 yfinance
 - ราคา: `history(period='5d')` → ใช้ close ล่าสุด (ยังไม่ adjust corporate actions; v1 ยอมรับ + `quality_notes`)
@@ -961,3 +969,5 @@ Fixture ขั้นต่ำ: 1) บริษัท US calendar FY (เช่�
 | 0.32.2 | 2026-12-14 | v0.32.2: relative DCF growth scenarios + historical median multiples |
 | 0.32.3 | 2026-12-14 | v0.32.3: yfinance/price_history median multiples + sector benchmark label |
 | 0.33.0 | 2026-12-14 | Frozen Spec v1.0 ingestion/canonical: interest_paid, intangible_capex, lease liabilities, IFRS interest-income tags, accounting_standard + filed_date (schema v10) |
+
+| 1.1.0 | 2026-12-14 | v1.1 / v0.33.0: synced spec with schema v12 (13 tables: dividend_history, macro_ohlc, ticker_assumptions, revenue_segments, product_showcase, segment_kpis, ai_analyses + technical indicator columns); ERD summary updated; raw SEC filings streamed on-demand (no data/raw persistence); BDC / Specialty Finance labeling |

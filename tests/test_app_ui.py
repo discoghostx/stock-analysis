@@ -1011,12 +1011,13 @@ def main() -> int:
         at.selectbox[0].set_value("AVGO").run()
         check("เลือก AVGO แล้วแสดงผลครบ", len(at.exception) == 0, str(list(at.exception)))
         all_tab_labels = [tab.label for tab in at.tabs]
-        check("render Stock Analysis: 6 tabs + AI sub-tabs Local/DeepSeek",
+        check("render Stock Analysis: 6 tabs + AI sub-tabs + Export PDF",
               all_tab_labels[:6] ==
               ["Overview", "งบการเงิน", "เจาะลึกรายได้และมาร์จิ้น",
                "Valuation Engine", "ข่าว", "AI Analysis"]
               and "🖥️ Local AI" in all_tab_labels
-              and "☁️ DeepSeek API" in all_tab_labels,
+              and "☁️ DeepSeek API" in all_tab_labels
+              and "📄 Export PDF" in all_tab_labels,
               str(all_tab_labels))
         app_source = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
         check("Tabs อยู่เหนือโลโก้หุ้น",
@@ -1420,6 +1421,103 @@ def main() -> int:
               and "def _session_cached_news(" in app_source
               and 'news_bundle_{ticker}' in app_source,
               "elapsed/cached news wiring missing")
+        pdf_markdown = " ".join(str(item.value) for item in at.markdown)
+        pdf_checkbox_labels = [
+            str(getattr(item, "label", "")) for item in at.checkbox
+        ]
+        pdf_render_source = app_source[
+            app_source.index("def render_export_pdf_tab"):
+            app_source.index("def render_stock_analysis")
+        ]
+        check("PDF tab: Page 1 preview + timestamps + controls + zero auto-render",
+              "Page 1 — Stock Cover & Data Update Timestamps" in pdf_markdown
+              and "Data Update Timestamps" in pdf_markdown
+              and "SEC Filings / Financials updated" in pdf_markdown
+              and "Market & Technical Indicators updated" in pdf_markdown
+              and "Dividend History updated" in pdf_markdown
+              and "PDF Exported timestamp" in pdf_markdown
+              and "Local AI Output:" in pdf_markdown
+              and "DeepSeek API Output:" in pdf_markdown
+              and {"เลือกทั้งหมด", "ล้างการเลือก", "สร้างไฟล์ PDF"}
+              <= {item.label for item in at.button}
+              and all(any(key in label for label in pdf_checkbox_labels)
+                      for key in ("overview_valuation", "financials_fcf",
+                                  "dividends", "technicals",
+                                  "segments_filings", "news",
+                                  "ai_local", "ai_deepseek"))
+              and "if generate_clicked:" in pdf_render_source
+              and pdf_render_source.index("if generate_clicked:")
+              < pdf_render_source.index("build_stock_report_html(")
+              < pdf_render_source.index("render_pdf_bytes(")
+              and "st.download_button(" in pdf_render_source
+              and "_Analysis_" in pdf_render_source
+              and "get_stock_cover_data(ticker)" in pdf_render_source
+              and "render_pdf_bytes(" not in pdf_render_source.split(
+                  "if generate_clicked:")[0],
+              str((pdf_checkbox_labels[:10],
+                   [item.label for item in at.button][-12:])))
+        check("BDC detection: label + BDC valuation cards replace NIM labels",
+              app.format_capital_model("bank", ticker="ARCC")
+              == "BDC / Specialty Finance (Justified P/B & Yield)"
+              and app.is_bdc_company(ticker="MAIN")
+              and app.is_bdc_company(ticker="OBDC")
+              and app.is_bdc_company(ticker="X", sic_code="6199")
+              and app.is_bdc_company(ticker="X", sic_code="6726")
+              and ingestor._sic_to_capital_model("6199", "X") == "bank"
+              and ingestor._sic_to_capital_model("6726", "X") == "bank"
+              and "ARCC" in ingestor.BDC_TICKERS
+              and "MAIN" in ingestor.BDC_TICKERS
+              and "OBDC" in ingestor.BDC_TICKERS)
+        bdc_card_labels = [
+            label for label, _ in app.model_metric_cards({
+                "capital_model": "bank", "ticker": "ARCC", "is_bdc": True,
+                "pb_ratio": 1.1, "dividend_yield_pct": 9.2,
+                "roe_pct": 12.0, "trailing_pe": 12.5,
+            })
+        ]
+        check("BDC valuation card labels (no bank NIM/NII labels)",
+              "BDC / Specialty Finance (Justified P/B & Yield)"
+              in bdc_card_labels
+              and "P/B" in bdc_card_labels
+              and "Dividend Yield (%)" in bdc_card_labels
+              and "NIM (%)" not in bdc_card_labels
+              and "NII" not in bdc_card_labels,
+              str(bdc_card_labels))
+        with tempfile.TemporaryDirectory() as tmp:
+            meta_db = Path(tmp) / "filing_meta.db"
+            ingestor.init_db(meta_db)
+            meta_conn = ingestor.get_connection(meta_db)
+            try:
+                meta_conn.execute(
+                    "INSERT INTO companies(ticker, cik, company_name, security_type, reporting_currency)"
+                    " VALUES ('TSM', '0001046179', 'Taiwan Semiconductor', 'ADR', 'TWD')"
+                )
+                meta_filing = types.SimpleNamespace(url="https://www.sec.gov/meta")
+                meta_facts = [types.SimpleNamespace(
+                    period_end_date=date(2025, 12, 31),
+                    period_start_date=date(2025, 1, 1),
+                    duration_days=None,
+                    fiscal_year=2025,
+                    fiscal_period="FY",
+                )]
+                meta_ff = ingestor._FilingFacts(
+                    filing=meta_filing, accession="meta-2025",
+                    form_type="20-F", filed_date=date(2026, 3, 1),
+                    period_end=date(2025, 12, 31), raw_facts=meta_facts,
+                    status="parsed",
+                )
+                ingestor._upsert_filing(meta_conn, "TSM", meta_ff)
+                meta_conn.commit()
+                meta_row = meta_conn.execute(
+                    "SELECT duration_days, fiscal_year, fiscal_period"
+                    " FROM sec_filings WHERE accession_number='meta-2025'"
+                ).fetchone()
+            finally:
+                meta_conn.close()
+            check("F8: sec_filings metadata duration/fiscal_year/fiscal_period populated",
+                  meta_row is not None and meta_row[0] == 365
+                  and meta_row[1] == 2025 and meta_row[2] == "FY",
+                  str(tuple(meta_row) if meta_row is not None else None))
         revenue_text = " ".join(str(item.value) for item in at.markdown)
         check("Revenue deep dive: sections 1–6 เรียงตามลำดับ",
               all(label in revenue_text for label in
