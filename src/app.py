@@ -3537,6 +3537,8 @@ def compute_rsi(close: pd.Series, period: int = 14) -> pd.Series:
 @st.cache_data(ttl=900, show_spinner=False)
 def load_ohlcv(ticker: str, timeframe: str) -> pd.DataFrame | None:
     """OHLCV สำหรับกราฟราคาเท่านั้น — ไม่เขียน DB/ไม่แตะ financial engine"""
+    if os.environ.get("STOCK_APP_SKIP_YAHOO_SNAPSHOT") == "1":
+        return None
     config = PRICE_TIMEFRAMES.get(timeframe)
     if config is None:
         return None
@@ -3557,6 +3559,104 @@ def load_ohlcv(ticker: str, timeframe: str) -> pd.DataFrame | None:
     data = data[required].copy()
     data["Volume"] = data["Volume"].fillna(0.0)
     return data.dropna(subset=["Open", "High", "Low", "Close"])
+
+
+def _parse_candle_summary_fields(summary: str | None) -> dict:
+    fields: dict[str, float] = {}
+    text = str(summary or "")
+    for name in ("Open", "High", "Low", "Close"):
+        match = re.search(rf"\b{name}=([-+]?\d*\.?\d+)", text)
+        if match:
+            try:
+                fields[name] = float(match.group(1))
+            except ValueError:
+                pass
+    return fields
+
+
+def load_ohlcv_from_sqlite(ticker: str, timeframe: str = "1D") -> pd.DataFrame | None:
+    """Hydrate daily OHLCV immediately from persisted SQLite market_daily rows."""
+    ticker = str(ticker or "").upper()
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT price_date, close_price_local, close_price_usd,"
+            " volume_latest, candle_summary FROM market_daily"
+            " WHERE ticker=? ORDER BY price_date ASC",
+            (ticker,),
+        ).fetchall()
+    except Exception:
+        return None
+    finally:
+        conn.close()
+    if not rows:
+        return None
+    points: list[dict] = []
+    for raw in rows:
+        row = dict(raw)
+        date_text = str(row.get("price_date") or "").strip()
+        if not date_text:
+            continue
+        try:
+            idx = pd.to_datetime(date_text)
+        except Exception:
+            continue
+        close = _safe_float(
+            row.get("close_price_usd")
+            if row.get("close_price_usd") is not None
+            else row.get("close_price_local")
+        )
+        parsed = _parse_candle_summary_fields(row.get("candle_summary"))
+        if parsed.get("Close") is not None:
+            close = parsed["Close"]
+        if close is None:
+            continue
+        open_price = parsed.get("Open", close)
+        high_price = parsed.get("High", max(open_price, close))
+        low_price = parsed.get("Low", min(open_price, close))
+        volume = _safe_float(row.get("volume_latest")) or 0.0
+        points.append({
+            "Date": idx,
+            "Open": float(open_price),
+            "High": float(high_price),
+            "Low": float(low_price),
+            "Close": float(close),
+            "Volume": float(volume),
+        })
+    if not points:
+        return None
+    frame = pd.DataFrame(points).set_index("Date").sort_index()
+    frame = frame[["Open", "High", "Low", "Close", "Volume"]]
+    return frame
+
+
+def get_price_history_for_chart(ticker: str, timeframe: str, state=None) -> pd.DataFrame | None:
+    """SQLite OHLCV first, then one automatic Yahoo fetch per (ticker, timeframe)."""
+    ticker = str(ticker or "").upper()
+    timeframe = str(timeframe or "1D")
+    if state is None:
+        state = st.session_state
+    chart_key = f"price_history_{ticker}_{timeframe}"
+    auto_key = f"price_chart_auto_synced_{ticker}_{timeframe}"
+    data = state.get(chart_key)
+    if data is None:
+        hydrated = load_ohlcv_from_sqlite(ticker, timeframe)
+        if hydrated is not None and not hydrated.empty:
+            data = hydrated
+            state[chart_key] = hydrated
+    if not state.get(auto_key):
+        state[auto_key] = True
+        skip_network = os.environ.get("STOCK_APP_SKIP_YAHOO_SNAPSHOT") == "1"
+        if not skip_network:
+            fetched = load_ohlcv(ticker, timeframe)
+            if fetched is not None and not fetched.empty:
+                data = fetched
+                state[chart_key] = fetched
+            elif data is None or data.empty:
+                data = load_ohlcv_from_sqlite(ticker, timeframe)
+    if data is not None and not isinstance(data, pd.DataFrame):
+        data = None
+    return data
 
 
 def build_price_figure(data: pd.DataFrame | None, ticker: str, timeframe: str,
@@ -3691,33 +3791,19 @@ def render_price_chart(ticker: str) -> None:
             key=f"price_emas_{ticker}",
         )
 
-    if os.environ.get("STOCK_APP_SKIP_PRICE_CHART") == "1":
-        st.caption("โหมดทดสอบ: ข้ามการดึงข้อมูลราคา yfinance")
-        return
-
-    chart_key = f"price_history_{ticker}_{timeframe}"
-    load_chart_clicked = st.button(
-        "โหลดกราฟราคา (Yahoo)",
-        key=f"load_price_chart_{ticker}_{timeframe}",
-    )
-    data = None
-    if load_chart_clicked:
-        with st.spinner(f"กำลังดึงราคา {ticker} ({timeframe})..."):
-            data = load_ohlcv(ticker, timeframe)
-        st.session_state[chart_key] = data
-    else:
-        data = st.session_state.get(chart_key)
-    if data is None:
+    data = get_price_history_for_chart(ticker, timeframe)
+    if data is None or getattr(data, "empty", True):
         st.info(
-            "กดปุ่ม โหลดกราฟราคา (Yahoo) เพื่อดึงข้อมูล OHLCV — "
-            "ไม่มีการเรียกเครือข่ายอัตโนมัติบนหน้าโหลด"
+            "ยังไม่มีข้อมูล OHLCV ใน SQLite สำหรับกราฟราคา — "
+            "ระบบจะดึงข้อมูล Yahoo อัตโนมัติเมื่อเปิด ticker "
+            "(หรือตรวจสอบโหมดทดสอบออฟไลน์)"
         )
         return
-    if data.empty:
-        st.warning("ไม่สามารถดึงข้อมูลราคาจาก yfinance ได้ในขณะนี้ — กรุณาลองใหม่ภายหลัง")
-        return
     if len(data) < 26:
-        st.info("ข้อมูลราคายังไม่พอสำหรับ MACD (ต้องการอย่างน้อย 26 แท่ง) — กรุณาเลือก Timeframe ที่ยาวขึ้น")
+        st.info(
+            "ข้อมูลราคาใน SQLite ยังไม่พอสำหรับ MACD (ต้องการอย่างน้อย 26 แท่ง) — "
+            "ระบบจะดึงข้อมูล Yahoo อัตโนมัติเมื่อเปิด ticker หรือเลือก Timeframe ที่ยาวขึ้น"
+        )
         return
 
     ema_periods = [int(item.split()[-1]) for item in selected_emas]

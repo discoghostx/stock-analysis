@@ -895,6 +895,58 @@ def main() -> int:
     check("แหล่งข้อมูลราคา = 'แหล่งข้อมูลราคา: yahoofinance'",
           app.PRICE_SOURCE_LABEL == "แหล่งข้อมูลราคา: yahoofinance",
           app.PRICE_SOURCE_LABEL)
+    sqlite_ohlcv = app.load_ohlcv_from_sqlite("AVGO", "1D")
+    check("Price OHLCV: hydrate daily bars immediately from SQLite market_daily",
+          sqlite_ohlcv is not None and not sqlite_ohlcv.empty
+          and list(sqlite_ohlcv.columns) == ["Open", "High", "Low", "Close", "Volume"]
+          and sqlite_ohlcv[["Open", "High", "Low", "Close"]].notna().all().all()
+          and (sqlite_ohlcv["High"] >= sqlite_ohlcv["Low"]).all(),
+          str(None if sqlite_ohlcv is None else sqlite_ohlcv.tail(1).to_dict("records")))
+    original_load_ohlcv = app.load_ohlcv
+    auto_calls = []
+    fetched_price_frame = frame.copy()
+    old_skip_yahoo = os.environ.pop("STOCK_APP_SKIP_YAHOO_SNAPSHOT", None)
+    old_skip_chart = os.environ.pop("STOCK_APP_SKIP_PRICE_CHART", None)
+    try:
+        app.load_ohlcv = lambda ticker, tf: (
+            auto_calls.append((ticker, tf)) or fetched_price_frame
+        )
+        auto_state = {}
+        first_auto = app.get_price_history_for_chart("AVGO", "1D", state=auto_state)
+        first_auto_calls = list(auto_calls)
+        second_auto = app.get_price_history_for_chart("AVGO", "1D", state=auto_state)
+        calls_after_same_tf = list(auto_calls)
+        app.get_price_history_for_chart("AVGO", "1W", state=auto_state)
+        calls_after_tf_switch = list(auto_calls)
+        os.environ["STOCK_APP_SKIP_YAHOO_SNAPSHOT"] = "1"
+        skip_state = {}
+        skipped_auto = app.get_price_history_for_chart("AVGO", "1D", state=skip_state)
+        calls_after_skip = list(auto_calls)
+    finally:
+        app.load_ohlcv = original_load_ohlcv
+        if old_skip_yahoo is not None:
+            os.environ["STOCK_APP_SKIP_YAHOO_SNAPSHOT"] = old_skip_yahoo
+        else:
+            os.environ.pop("STOCK_APP_SKIP_YAHOO_SNAPSHOT", None)
+        if old_skip_chart is not None:
+            os.environ["STOCK_APP_SKIP_PRICE_CHART"] = old_skip_chart
+        else:
+            os.environ.pop("STOCK_APP_SKIP_PRICE_CHART", None)
+    check("Price chart: auto-fetch once per (ticker, timeframe) + no refetch on rerun",
+          first_auto is not None and not first_auto.empty
+          and second_auto is first_auto
+          and first_auto_calls == [("AVGO", "1D")]
+          and calls_after_same_tf == [("AVGO", "1D")]
+          and calls_after_tf_switch == [("AVGO", "1D"), ("AVGO", "1W")]
+          and bool(auto_state.get("price_chart_auto_synced_AVGO_1D"))
+          and bool(auto_state.get("price_chart_auto_synced_AVGO_1W")),
+          str((first_auto_calls, calls_after_same_tf, calls_after_tf_switch)))
+    check("Price chart: offline skip env uses SQLite hydration without network fetch",
+          len(calls_after_skip) == 2
+          and skipped_auto is not None and not skipped_auto.empty
+          and list(skipped_auto.columns) == ["Open", "High", "Low", "Close", "Volume"]
+          and bool(skip_state.get("price_chart_auto_synced_AVGO_1D")),
+          str((calls_after_skip, None if skipped_auto is None else len(skipped_auto))))
 
     # ------------------------------------------------------------ render test
     try:
@@ -1425,16 +1477,19 @@ def main() -> int:
               and "include_narrative=False" in app_source
               and "cached_ai_preview_context.clear()" in app_source,
               "context preview cache wiring missing")
-        check("Zero page-load network side effects: lazy price chart/news retained",
-              "def load_ohlcv" in app_source
-              and "if load_chart_clicked:" in app_source
-              and app_source.index("if load_chart_clicked:")
-              < app_source.index("data = load_ohlcv(ticker, timeframe)")
-              and "โหลดกราฟราคา (Yahoo)" in app_source
+        check("Yahoo price chart: SQLite hydration + auto once per (ticker, timeframe) (no button)",
+              "def load_ohlcv_from_sqlite" in app_source
+              and "def get_price_history_for_chart" in app_source
+              and "price_chart_auto_synced_{ticker}_{timeframe}" in app_source
+              and "get_price_history_for_chart(ticker, timeframe)" in app_source
+              and "โหลดกราฟราคา (Yahoo)" not in app_source
+              and "ไม่มีการเรียกเครือข่ายอัตโนมัติบนหน้าโหลด" not in app_source
+              and "load_price_chart_" not in app_source
+              and not any(item.label == "โหลดกราฟราคา (Yahoo)" for item in at.button)
               and "if refresh_news_clicked:" in app_source
               and app_source.index("if refresh_news_clicked:")
               < app_source.index("sec_rows = list(cached_sec_news(ticker) or [])[:10]"),
-              "lazy chart/news wiring missing")
+              "automatic price chart wiring missing")
         check("Yahoo market: SQLite hydration + auto one-time session fetch (no manual button)",
               "def load_market_snapshot_from_sqlite" in app_source
               and "def auto_sync_yahoo_market_data" in app_source
@@ -1446,6 +1501,20 @@ def main() -> int:
               and not any(item.label == "โหลดข้อมูลตลาด Yahoo" for item in at.button)
               and "auto_sync_yahoo_market_data(ticker, state=st.session_state)" in app_source,
               str([item.label for item in at.button][-8:]))
+        ctx_conn = sqlite3.connect(ROOT / "data" / "stock_analysis.db")
+        ctx_conn.row_factory = sqlite3.Row
+        try:
+            ctx_market = dict(ctx_conn.execute(
+                "SELECT * FROM market_daily WHERE ticker='AVGO'"
+                " ORDER BY price_date DESC LIMIT 1"
+            ).fetchone())
+        finally:
+            ctx_conn.close()
+        ctx_tech_date = ctx_market.get("tech_as_of_date") or ctx_market.get("price_date")
+        ctx_rsi_text = f"{float(ctx_market['rsi_14']):.2f}"
+        ctx_ema_text = f"{float(ctx_market['ema_200']):.2f}"
+        ctx_candle = str(ctx_market.get("candle_summary") or "")
+        ctx_yield_text = f"{float(ctx_market['yahoo_dividend_yield_pct']):.2f}%"
         check("AI tab: read-only SEC + Yahoo context expander",
               any("ดู Context ที่ส่งให้ AI (SEC + Yahoo Dividend Payload)"
                   in str(getattr(item, "label", ""))
@@ -1454,16 +1523,18 @@ def main() -> int:
                       and "Company-level EBITDA (USD)" in str(getattr(item, "value", ""))
                       and "Dividend History & Yield (Yahoo Finance — Display-Only, 10Y)"
                       in str(getattr(item, "value", ""))
-                      and "Yahoo Dividend Yield: 0.82%" in str(getattr(item, "value", ""))
+                      and f"Yahoo Dividend Yield: {ctx_yield_text}"
+                      in str(getattr(item, "value", ""))
                       and "SEC net_income_payout_pct:" in str(getattr(item, "value", ""))
                       and "Pay Date: N/A" in str(getattr(item, "value", ""))
                       and "### Technical Indicators (Yahoo Finance — Display-Only)"
                       in str(getattr(item, "value", ""))
-                      and "Technical As-Of Date: 2026-12-11" in str(getattr(item, "value", ""))
-                      and "RSI 14: 57.41" in str(getattr(item, "value", ""))
-                      and "EMA 200: 356.76" in str(getattr(item, "value", ""))
+                      and f"Technical As-Of Date: {ctx_tech_date}"
+                      in str(getattr(item, "value", ""))
+                      and f"RSI 14: {ctx_rsi_text}" in str(getattr(item, "value", ""))
+                      and f"EMA 200: {ctx_ema_text}" in str(getattr(item, "value", ""))
                       and "MACD Histogram:" in str(getattr(item, "value", ""))
-                      and "Candlestick Summary: Date=2026-12-11"
+                      and f"Candlestick Summary: {ctx_candle}"
                       in str(getattr(item, "value", ""))
                       for item in getattr(at, "code", [])),
               str([getattr(item, "label", "") for item in getattr(at, "expander", [])])[:400])
@@ -2082,6 +2153,15 @@ def main() -> int:
         check("กราฟราคาไม่ซ้ำซ้อน: หัวข้อกราฟราคาปรากฏครั้งเดียว",
               sum("กราฟราคาหุ้น" in value for value in markdown_values) == 1,
               str(sum("กราฟราคาหุ้น" in value for value in markdown_values)))
+        check("Price chart: auto section on ticker load — no manual Yahoo button/banner",
+              any("กราฟราคาหุ้น" in value for value in markdown_values)
+              and not any(item.label == "โหลดกราฟราคา (Yahoo)" for item in at.button)
+              and not any("ไม่มีการเรียกเครือข่ายอัตโนมัติบนหน้าโหลด" in str(item.value)
+                          for item in at.info)
+              and not any("โหลด" in str(getattr(item, "label", ""))
+                          and "Yahoo" in str(getattr(item, "label", ""))
+                          for item in at.button),
+              str([item.label for item in at.button][-10:]))
         check("ค่าเริ่มต้นกราฟงบการเงิน = กราฟแท่ง",
               at.selectbox[1].value == "กราฟแท่ง", str(at.selectbox[1].value))
         timeframe_radios = [item for item in at.radio if item.label == "Timeframe (TF)"]
