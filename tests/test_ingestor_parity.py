@@ -100,9 +100,9 @@ def main() -> int:
     finally:
         conn.close()
     print(f"schema contract (ingestor ↔ SQLite): {counts}")
-    check("schema: 6 ตาราง / จำนวนคอลัมน์ตรงสเปก (23/17/26/12/15/6)",
+    check("schema: 6 ตาราง / จำนวนคอลัมน์ตรงสเปก (23/17/26/12/30/6)",
           counts == {"companies": 23, "sec_filings": 17, "canonical_financials": 26,
-                     "fundamental_metrics": 12, "market_daily": 15, "macro_rates": 6},
+                     "fundamental_metrics": 12, "market_daily": 30, "macro_rates": 6},
           str(counts))
 
     reset_data()

@@ -76,7 +76,19 @@ RETRY_BASE_DELAY = 1.0                # exponential backoff 1s → 2s → 4s
 FX_MIN_YEARS = 12
 
 # adr_ratio ต้องมาจาก depositary (manual) — ค่าเหล่านี้เป็น registry ที่ Owner ระบุ
-ADR_RATIO_REGISTRY = {"TSM": 5.0, "GFS": 1.0}
+ADR_RATIO_REGISTRY = {
+    "TSM": 5.0,
+    "GFS": 1.0,
+    "ASML": 1.0,
+    "NOK": 1.0,
+    "NVO": 1.0,
+    "ARM": 1.0,
+    "SAP": 1.0,
+    "SONY": 1.0,
+    "BABA": 8.0,
+    "JD": 2.0,
+    "PDD": 4.0,
+}
 
 MACRO_CORE_SERIES = ("DGS10", "AAA", "IXIC", "GSPC", "GOLD", "VIX", "BTC")
 MACRO_TTL_DAYS = 7
@@ -2346,22 +2358,92 @@ def _fred_latest(series: str) -> tuple[date | None, float | None]:
     return None, None
 
 
+def _cnn_fear_greed_observation_date(payload) -> date | None:
+    """Parse the actual CNN observation date from the live payload."""
+    if not isinstance(payload, dict):
+        return None
+    fear = payload.get("fear_and_greed") or {}
+    candidates = [
+        fear.get("timestamp") if isinstance(fear, dict) else None,
+        fear.get("last_updated") if isinstance(fear, dict) else None,
+        fear.get("date") if isinstance(fear, dict) else None,
+        payload.get("timestamp"),
+        payload.get("last_updated"),
+    ]
+    for raw in candidates:
+        if raw is None:
+            continue
+        if isinstance(raw, (int, float)) or (
+            isinstance(raw, str) and raw.strip().replace(".", "", 1).isdigit()
+        ):
+            try:
+                stamp = float(raw)
+                if abs(stamp) > 1e11:
+                    stamp /= 1000.0
+                return datetime.fromtimestamp(stamp, timezone.utc).date()
+            except (TypeError, ValueError, OSError):
+                pass
+            continue
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                continue
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+                if parsed.tzinfo is not None:
+                    parsed = parsed.astimezone(timezone.utc)
+                return parsed.date()
+            except ValueError:
+                pass
+            try:
+                return date.fromisoformat(text[:10])
+            except ValueError:
+                pass
+    history = payload.get("fear_and_greed_historical") or {}
+    data = history.get("data") if isinstance(history, dict) else None
+    if isinstance(data, list):
+        for item in reversed(data):
+            if not isinstance(item, dict):
+                continue
+            raw = item.get("x")
+            try:
+                stamp = float(raw)
+                if abs(stamp) > 1e11:
+                    stamp /= 1000.0
+                return datetime.fromtimestamp(stamp, timezone.utc).date()
+            except (TypeError, ValueError, OSError):
+                continue
+    return None
+
+
 def _fear_greed() -> tuple[date | None, float | None]:
     try:
         _count("fear_greed")
         response = _with_retry(
             "fear_greed",
             lambda: requests.get(
-                "https://production.dataviz.cnn.io/index/fearandgreed/graphdata/2026-12-01",
+                "https://production.dataviz.cnn.io/index/fearandgreed/graphdata",
                 timeout=HTTP_TIMEOUT_SECONDS,
-                headers={"User-Agent": "Mozilla/5.0"},
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/124.0 Safari/537.36"
+                    ),
+                    "Referer": "https://edition.cnn.com/markets/fear-and-greed",
+                    "Accept": "application/json",
+                },
             ),
         )
         if response.status_code != 200:
             return None, None
         payload = response.json()
-        score = payload.get("fear_and_greed", {}).get("score")
-        return date.today(), float(score) if score is not None else None
+        score = (payload.get("fear_and_greed") or {}).get("score")
+        observation_date = _cnn_fear_greed_observation_date(payload)
+        return (
+            observation_date,
+            float(score) if score is not None else None,
+        )
     except Exception:
         return None, None
 

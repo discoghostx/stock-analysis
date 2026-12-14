@@ -1520,7 +1520,7 @@ def historical_median_multiples(conn, ticker: str, years: int = 5,
                     ebitda = op_income + da
                     if ebitda > 0:
                         ev = (market_cap + debt - cash) / ebitda
-                        if 6.0 <= ev <= 40.0:
+                        if 6.0 <= ev <= 35.0:
                             ev_values.append(ev)
     def median(values):
         if not values:

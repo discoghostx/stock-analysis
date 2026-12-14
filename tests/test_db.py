@@ -151,15 +151,25 @@ def main() -> int:
     print("=== Step 2 — Database Layer Verification ===")
     print(f"Python {sys.version.split()[0]} | SQLite {sqlite3.sqlite_version}")
 
-    # --- 1) สร้าง DB จริงจาก init_db() -------------------------------------
-    db_path = init_db()
-    ok_file = db_path == DEFAULT_DB_PATH and db_path.exists() and db_path.stat().st_size > 0
+    # --- 1) สร้าง DB ทดสอบใน tempfile เท่านั้น (ห้ามแตะ production DB) ----
+    production_path = DEFAULT_DB_PATH
+    prod_before = (
+        (production_path.stat().st_mtime_ns, production_path.stat().st_size)
+        if production_path.exists() else None
+    )
+    temp_dir = tempfile.TemporaryDirectory()
+    db_path = Path(temp_dir.name) / "stock_analysis_test.db"
+    init_db(db_path)
+    ok_file = (
+        db_path.exists() and db_path.stat().st_size > 0
+        and db_path.resolve() != production_path.resolve()
+    )
     print(f"\nDB file    : {db_path}")
-    print(f"init_db()  : {'OK — ไฟล์ถูกสร้าง' if ok_file else 'FAIL — ไม่พบไฟล์'}")
+    print(f"init_db()  : {'OK — ไฟล์ทดสอบถูกสร้างใน temp' if ok_file else 'FAIL — ไม่พบไฟล์'}")
     if not ok_file:
-        fail("init_db() ไม่ได้สร้าง data/stock_analysis.db")
+        fail("init_db() ไม่ได้สร้าง DB ทดสอบใน tempfile")
 
-    live = get_connection()
+    live = get_connection(db_path)
     try:
         live_tables = tables_of(live)
         print(f"             tables = {live_tables}")
@@ -218,7 +228,7 @@ def main() -> int:
 
         # --- 4) Idempotency: init_db() ซ้ำต้องไม่เปลี่ยน schema -------------
         before = {t: signature(columns_of(live, t)) for t in live_tables}
-        init_db()
+        init_db(db_path)
         after_tables = tables_of(live)
         after = {t: signature(columns_of(live, t)) for t in after_tables}
         if after_tables != live_tables or after != before:
@@ -467,6 +477,16 @@ def main() -> int:
                 migrated.close()
     finally:
         live.close()
+
+    prod_after = (
+        (production_path.stat().st_mtime_ns, production_path.stat().st_size)
+        if production_path.exists() else None
+    )
+    if prod_before != prod_after:
+        fail("test_db แตะ production data/stock_analysis.db")
+    else:
+        print("\nIsolation  : production data/stock_analysis.db ไม่ถูกแก้ไข OK")
+    temp_dir.cleanup()
 
     print("\n=== RESULT ===")
     if failures:
