@@ -3889,9 +3889,325 @@ def _fetch_yahoo_snapshot(ticker: str) -> dict | None:
         "target_high": _safe_float(info.get("targetHighPrice") if info else None),
         "recommendation": info.get("recommendationKey") if info else None,
         "analyst_count": _safe_int(info.get("numberOfAnalystOpinions") if info else None),
+        "forward_eps": _safe_float(info.get("forwardEps") if info else None),
+        "growth_estimate": _safe_float(info.get("earningsGrowth") if info else None),
+        "shares_outstanding": _safe_float(info.get("sharesOutstanding") if info else None),
+        "previous_close": previous,
         "latest_earnings_date": latest_earnings,
         "next_earnings_date": next_earnings,
     }
+
+
+YAHOO_SNAPSHOT_NOTE_PREFIX = "__YAHOO_SNAPSHOT_JSON__:"
+
+
+def _parse_yahoo_snapshot_note(note) -> dict:
+    if not note:
+        return {}
+    text = str(note)
+    if text.startswith(YAHOO_SNAPSHOT_NOTE_PREFIX):
+        text = text[len(YAHOO_SNAPSHOT_NOTE_PREFIX):]
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _clean_snapshot_payload(snapshot: dict | None) -> dict:
+    payload = {}
+    for key, value in (snapshot or {}).items():
+        if value is None:
+            continue
+        if isinstance(value, float) and math.isnan(value):
+            continue
+        payload[str(key)] = value
+    return payload
+
+
+def load_market_snapshot_from_sqlite(ticker: str) -> dict:
+    """Hydrate the Yahoo market display card immediately from SQLite market_daily."""
+    ticker = str(ticker or "").upper()
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM market_daily WHERE ticker=?"
+            " ORDER BY price_date DESC LIMIT 1",
+            (ticker,),
+        ).fetchone()
+        company = conn.execute(
+            "SELECT company_name, sic_description FROM companies WHERE ticker=?",
+            (ticker,),
+        ).fetchone()
+        extras = _parse_yahoo_snapshot_note(
+            dict(row).get("quality_notes") if row is not None else None
+        )
+        if row is None:
+            # Still provide non-market identity fallback so the card is not blank.
+            if company is None:
+                return {}
+            sic = dict(company).get("sic_description") or "N/A"
+            return {
+                "sector": extras.get("sector") or sic,
+                "industry": extras.get("industry") or sic,
+            }
+        data = dict(row)
+        sic = (dict(company).get("sic_description") if company is not None else None) or "N/A"
+        price = data.get("close_price_usd")
+        if price is None:
+            price = data.get("close_price_local")
+        snapshot = dict(extras)
+        snapshot.update({
+            "sector": extras.get("sector") or sic,
+            "industry": extras.get("industry") or sic,
+            "price": price,
+            "change_pct": extras.get("change_pct"),
+            "low_52w": extras.get("low_52w") if extras.get("low_52w") is not None
+                       else data.get("low_52w"),
+            "high_52w": extras.get("high_52w") if extras.get("high_52w") is not None
+                        else data.get("high_52w"),
+            "market_cap": data.get("market_cap_usd"),
+            "beta": data.get("beta"),
+            "forward_eps": (
+                data.get("forward_eps_usd") if data.get("forward_eps_usd") is not None
+                else extras.get("forward_eps")
+            ),
+            "growth_estimate": (
+                data.get("growth_estimate") if data.get("growth_estimate") is not None
+                else extras.get("growth_estimate")
+            ),
+            "dividend_rate": (
+                data.get("yahoo_dividend_rate") if data.get("yahoo_dividend_rate") is not None
+                else extras.get("dividend_rate")
+            ),
+            "dividend_yield": (
+                data.get("yahoo_dividend_yield_pct")
+                if data.get("yahoo_dividend_yield_pct") is not None
+                else extras.get("dividend_yield")
+            ),
+            "five_year_avg_yield": (
+                data.get("yahoo_five_year_avg_yield_pct")
+                if data.get("yahoo_five_year_avg_yield_pct") is not None
+                else extras.get("five_year_avg_yield")
+            ),
+            "ex_dividend_date": (
+                data.get("yahoo_ex_dividend_date")
+                if data.get("yahoo_ex_dividend_date") is not None
+                else extras.get("ex_dividend_date")
+            ),
+            "shares_outstanding": (
+                data.get("shares_outstanding")
+                if data.get("shares_outstanding") is not None
+                else extras.get("shares_outstanding")
+            ),
+            "earnings_date": data.get("earnings_date"),
+            "price_date": data.get("price_date"),
+            "fetched_at": data.get("fetched_at"),
+            "source": data.get("source"),
+            "fetch_status": data.get("fetch_status"),
+            "target_mean": extras.get("target_mean"),
+            "target_low": extras.get("target_low"),
+            "target_high": extras.get("target_high"),
+            "recommendation": extras.get("recommendation"),
+            "analyst_count": extras.get("analyst_count"),
+            "latest_earnings_date": extras.get("latest_earnings_date"),
+            "next_earnings_date": extras.get("next_earnings_date") or data.get("earnings_date"),
+            "previous_close": extras.get("previous_close"),
+        })
+        # If a 52-week range was never persisted, derive from stored daily closes
+        # only when enough history exists; never invent a range from a single row.
+        if snapshot.get("low_52w") is None or snapshot.get("high_52w") is None:
+            hist = conn.execute(
+                "SELECT close_price_usd, close_price_local FROM market_daily"
+                " WHERE ticker=? ORDER BY price_date DESC LIMIT 252",
+                (ticker,),
+            ).fetchall()
+            closes = []
+            for hist_row in hist:
+                h = dict(hist_row)
+                value = h.get("close_price_usd")
+                if value is None:
+                    value = h.get("close_price_local")
+                if value is not None:
+                    closes.append(float(value))
+            if len(closes) >= 2:
+                if snapshot.get("low_52w") is None:
+                    snapshot["low_52w"] = min(closes)
+                if snapshot.get("high_52w") is None:
+                    snapshot["high_52w"] = max(closes)
+        return snapshot
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+
+
+def _persist_yahoo_snapshot_to_market_daily(
+    ticker: str,
+    snapshot: dict | None,
+    *,
+    update_core: bool = True,
+) -> bool:
+    """Persist the automatic Yahoo snapshot into SQLite market_daily."""
+    ticker = str(ticker or "").upper()
+    snap = _clean_snapshot_payload(snapshot)
+    if not ticker or not snap:
+        return False
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT price_date, quality_notes FROM market_daily WHERE ticker=?"
+            " ORDER BY price_date DESC LIMIT 1",
+            (ticker,),
+        ).fetchone()
+        note_text = YAHOO_SNAPSHOT_NOTE_PREFIX + json.dumps(
+            snap, ensure_ascii=False, default=str
+        )
+        now_text = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        if row is None:
+            price = _safe_float(snap.get("price"))
+            if price is None:
+                return False
+            cols = [
+                "ticker", "price_date", "close_price_local", "fx_to_usd",
+                "close_price_usd", "shares_outstanding", "market_cap_usd",
+                "beta", "forward_eps_usd", "growth_estimate", "earnings_date",
+                "source", "fetch_status", "quality_notes", "fetched_at",
+                "yahoo_dividend_yield_pct", "yahoo_dividend_rate",
+                "yahoo_five_year_avg_yield_pct", "yahoo_ex_dividend_date",
+            ]
+            vals = [
+                ticker, str(snap.get("price_date") or date.today().isoformat()),
+                price, 1.0, price, _safe_float(snap.get("shares_outstanding")),
+                _safe_float(snap.get("market_cap")), _safe_float(snap.get("beta")),
+                _safe_float(snap.get("forward_eps")),
+                _safe_float(snap.get("growth_estimate")),
+                snap.get("next_earnings_date") or snap.get("earnings_date"),
+                "yfinance", "OK", note_text, now_text,
+                _safe_float(snap.get("dividend_yield")),
+                _safe_float(snap.get("dividend_rate")),
+                _safe_float(snap.get("five_year_avg_yield")),
+                snap.get("ex_dividend_date"),
+            ]
+            conn.execute(
+                f"INSERT INTO market_daily ({','.join(cols)})"
+                f" VALUES ({','.join('?' for _ in cols)})",
+                vals,
+            )
+        else:
+            existing = dict(row)
+            updates = ["quality_notes=?", "fetched_at=?"]
+            params: list = [note_text, now_text]
+            if update_core:
+                mapping = [
+                    ("price", "close_price_usd"),
+                    ("market_cap", "market_cap_usd"),
+                    ("beta", "beta"),
+                    ("forward_eps", "forward_eps_usd"),
+                    ("growth_estimate", "growth_estimate"),
+                    ("shares_outstanding", "shares_outstanding"),
+                    ("dividend_rate", "yahoo_dividend_rate"),
+                    ("dividend_yield", "yahoo_dividend_yield_pct"),
+                    ("five_year_avg_yield", "yahoo_five_year_avg_yield_pct"),
+                    ("ex_dividend_date", "yahoo_ex_dividend_date"),
+                ]
+                for snap_key, column in mapping:
+                    value = snap.get(snap_key)
+                    if snap_key in ("market_cap", "beta", "forward_eps",
+                                    "growth_estimate", "shares_outstanding"):
+                        value = _safe_float(value)
+                    if value is not None:
+                        updates.append(f"{column}=?")
+                        params.append(value)
+                        if snap_key == "price":
+                            updates.append("close_price_local=?")
+                            params.append(value)
+                next_earnings = snap.get("next_earnings_date") or snap.get("earnings_date")
+                if next_earnings is not None:
+                    updates.append("earnings_date=?")
+                    params.append(next_earnings)
+            params.extend([ticker, existing.get("price_date")])
+            conn.execute(
+                f"UPDATE market_daily SET {', '.join(updates)}"
+                " WHERE ticker=? AND price_date=?",
+                params,
+            )
+        conn.commit()
+        return True
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def _clear_market_dependent_caches() -> None:
+    for cache_func_name in (
+        "cached_default_valuation", "cached_valuation", "cached_dcf_fair_value",
+        "cached_sector_fair_value", "cached_rank", "cached_value_all",
+        "load_yahoo_dividend_snapshot", "cached_ai_preview_context",
+        "cached_ai_context",
+    ):
+        fn = globals().get(cache_func_name)
+        if fn is not None and hasattr(fn, "clear"):
+            try:
+                fn.clear()
+            except Exception:
+                pass
+
+
+def auto_sync_yahoo_market_data(ticker: str, state=None) -> dict | None:
+    """One automatic Yahoo market fetch per ticker per session, persisted to SQLite."""
+    ticker = str(ticker or "").upper()
+    if state is None:
+        state = st.session_state
+    flag_key = f"yahoo_auto_synced_{ticker}"
+    if state.get(flag_key):
+        return None
+    state[flag_key] = True
+    if os.environ.get("STOCK_APP_SKIP_YAHOO_SNAPSHOT") == "1":
+        return load_market_snapshot_from_sqlite(ticker)
+    try:
+        pipeline_market_daily([ticker])
+    except Exception:
+        pass
+    fetched = None
+    try:
+        fetched = _fetch_yahoo_snapshot(ticker)
+    except Exception:
+        fetched = None
+    if isinstance(fetched, dict):
+        _persist_yahoo_snapshot_to_market_daily(ticker, fetched, update_core=True)
+        _clear_market_dependent_caches()
+        hydrated = load_market_snapshot_from_sqlite(ticker) or {}
+        hydrated.update({k: v for k, v in fetched.items() if v is not None})
+        return hydrated
+    _clear_market_dependent_caches()
+    return load_market_snapshot_from_sqlite(ticker)
+
+
+def get_market_snapshot_for_display(ticker: str) -> dict:
+    """Immediate SQLite hydration + one automatic Yahoo fetch per ticker/session."""
+    ticker = str(ticker or "").upper()
+    snapshot = load_market_snapshot_from_sqlite(ticker) or {}
+    session_snapshot = st.session_state.get(f"yahoo_snapshot_{ticker}")
+    if isinstance(session_snapshot, dict):
+        for key, value in session_snapshot.items():
+            if value is not None and snapshot.get(key) is None:
+                snapshot[key] = value
+    synced = auto_sync_yahoo_market_data(ticker, state=st.session_state)
+    if isinstance(synced, dict) and synced:
+        snapshot.update({k: v for k, v in synced.items() if v is not None})
+        st.session_state[f"yahoo_snapshot_{ticker}"] = snapshot
+    return snapshot
+
+
+def _format_yahoo_growth_pct(value) -> str:
+    number = _safe_float(value)
+    if number is None:
+        return "N/A"
+    if abs(number) <= 5.0:
+        number *= 100.0
+    return f"{number:,.1f}%"
 
 
 def format_market_cap(value: float | None) -> str:
@@ -3964,6 +4280,41 @@ def render_market_snapshot(snapshot: dict | None) -> None:
             f"ช่วงเป้าหมาย ${snapshot.get('target_low', 0):,.2f} – "
             f"${snapshot.get('target_high', 0):,.2f}" if target is not None else None
         ),
+    )
+    detail_columns = st.columns(4)
+    forward_eps = _safe_float(
+        snapshot.get("forward_eps")
+        if snapshot.get("forward_eps") is not None
+        else snapshot.get("forward_eps_usd")
+    )
+    detail_columns[0].metric(
+        "Forward EPS (Yahoo)",
+        f"${forward_eps:,.2f}" if forward_eps is not None else "N/A",
+    )
+    growth = snapshot.get("growth_estimate")
+    if growth is None:
+        growth = snapshot.get("earnings_growth")
+    detail_columns[1].metric(
+        "Earnings Growth (Yahoo)",
+        _format_yahoo_growth_pct(growth),
+    )
+    dividend_rate = _safe_float(
+        snapshot.get("dividend_rate")
+        if snapshot.get("dividend_rate") is not None
+        else snapshot.get("yahoo_dividend_rate")
+    )
+    detail_columns[2].metric(
+        "Dividend Rate (Yahoo)",
+        f"${dividend_rate:,.2f}" if dividend_rate is not None else "N/A",
+    )
+    dividend_yield = _safe_float(
+        snapshot.get("dividend_yield")
+        if snapshot.get("dividend_yield") is not None
+        else snapshot.get("yahoo_dividend_yield_pct")
+    )
+    detail_columns[3].metric(
+        "Dividend Yield (Yahoo)",
+        f"{dividend_yield:,.2f}%" if dividend_yield is not None else "N/A",
     )
     st.caption("ข้อมูลตลาดและคาดการณ์จาก Yahoo Finance (เพื่ออ้างอิงเท่านั้น)")
 
@@ -5411,19 +5762,7 @@ def render_stock_analysis() -> None:
                 "กด Refresh SEC เพื่ออัปเดตงบการเงิน"
             )
 
-        snapshot = None
-        if os.environ.get("STOCK_APP_SKIP_YAHOO_SNAPSHOT") != "1":
-            snapshot_key = f"yahoo_snapshot_{ticker}"
-            if st.button(
-                "โหลดข้อมูลตลาด Yahoo",
-                key=f"load_yahoo_snapshot_{ticker}",
-            ):
-                loaded_snapshot = _fetch_yahoo_snapshot(ticker)
-                if loaded_snapshot is not None:
-                    st.session_state[snapshot_key] = loaded_snapshot
-                snapshot = loaded_snapshot
-            else:
-                snapshot = st.session_state.get(snapshot_key)
+        snapshot = get_market_snapshot_for_display(ticker)
         render_market_snapshot(snapshot)
         render_multiples_overview(ticker)
         render_price_chart(ticker)

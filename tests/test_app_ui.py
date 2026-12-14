@@ -912,6 +912,120 @@ def main() -> int:
                     return element.value
             return None
 
+        # ---- Auto Yahoo market hydration + one-time auto-sync (offline mocked) ----
+        hydrated_avgo = app.load_market_snapshot_from_sqlite("AVGO")
+        check("Yahoo hydration: market_daily -> snapshot card fields immediately",
+              hydrated_avgo.get("price") is not None
+              and hydrated_avgo.get("market_cap") is not None
+              and hydrated_avgo.get("beta") is not None
+              and hydrated_avgo.get("forward_eps") is not None
+              and hydrated_avgo.get("growth_estimate") is not None
+              and hydrated_avgo.get("dividend_rate") is not None
+              and hydrated_avgo.get("dividend_yield") is not None
+              and str(hydrated_avgo.get("sector") or "") != "",
+              str({k: hydrated_avgo.get(k) for k in (
+                  "price", "market_cap", "beta", "forward_eps",
+                  "growth_estimate", "dividend_rate", "dividend_yield")}))
+        with tempfile.TemporaryDirectory() as tmp_yahoo:
+            yahoo_db = Path(tmp_yahoo) / "auto_yahoo.db"
+            ingestor.init_db(yahoo_db)
+            seed_conn = ingestor.get_connection(yahoo_db)
+            try:
+                seed_conn.execute(
+                    "INSERT INTO companies(ticker, cik, company_name, security_type,"
+                    " reporting_currency) VALUES ('AVGO','0001730168','Broadcom','US','USD')"
+                )
+                seed_conn.execute(
+                    "INSERT INTO market_daily(ticker, price_date, close_price_local,"
+                    " fx_to_usd, close_price_usd, market_cap_usd, beta, forward_eps_usd,"
+                    " growth_estimate, yahoo_dividend_yield_pct, yahoo_dividend_rate,"
+                    " source, fetch_status) VALUES"
+                    " ('AVGO','2026-12-11',350.8,1.0,350.8,1600000000000,1.5,30.0,"
+                    " 0.80,0.80,2.80,'yfinance','OK')"
+                )
+                seed_conn.commit()
+            finally:
+                seed_conn.close()
+            orig_get_conn = app.get_connection
+            orig_pipeline = app.pipeline_market_daily
+            orig_fetch = app._fetch_yahoo_snapshot
+            orig_clear = app._clear_market_dependent_caches
+            old_skip_env = os.environ.pop("STOCK_APP_SKIP_YAHOO_SNAPSHOT", None)
+            calls = {"pipeline": 0, "fetch": 0}
+            mock_snapshot = {
+                "sector": "Technology", "industry": "Semiconductors",
+                "price": 355.29, "change_pct": 1.28,
+                "low_52w": 278.0, "high_52w": 495.0,
+                "market_cap": 1696023052288.0, "beta": 1.503,
+                "dividend_yield": 0.82, "dividend_rate": 2.88,
+                "five_year_avg_yield": 1.21, "ex_dividend_date": "2026-12-21",
+                "target_mean": 503.98, "target_low": 350.0, "target_high": 690.0,
+                "recommendation": "strong_buy", "analyst_count": 47,
+                "forward_eps": 30.68667, "growth_estimate": 0.846,
+                "shares_outstanding": 4773629865.0, "previous_close": 350.8,
+                "latest_earnings_date": "2026-12-09",
+                "next_earnings_date": "2027-03-03",
+            }
+            try:
+                app.get_connection = lambda: ingestor.get_connection(yahoo_db)
+                app.pipeline_market_daily = (
+                    lambda tickers: (
+                        calls.__setitem__("pipeline", calls["pipeline"] + 1)
+                        or {"rows": 1, "dividend_rows": 0, "errors": []}
+                    )
+                )
+                app._fetch_yahoo_snapshot = (
+                    lambda ticker: (
+                        calls.__setitem__("fetch", calls["fetch"] + 1)
+                        or dict(mock_snapshot)
+                    )
+                )
+                app._clear_market_dependent_caches = lambda: None
+                state = {}
+                synced = app.auto_sync_yahoo_market_data("AVGO", state=state)
+                first_calls = dict(calls)
+                second = app.auto_sync_yahoo_market_data("AVGO", state=state)
+                conn_check = ingestor.get_connection(yahoo_db)
+                try:
+                    row_check = dict(conn_check.execute(
+                        "SELECT close_price_usd, market_cap_usd, beta,"
+                        " forward_eps_usd, growth_estimate, yahoo_dividend_rate,"
+                        " yahoo_dividend_yield_pct, quality_notes"
+                        " FROM market_daily WHERE ticker='AVGO'"
+                        " ORDER BY price_date DESC LIMIT 1"
+                    ).fetchone())
+                finally:
+                    conn_check.close()
+                hydrated_after = app.load_market_snapshot_from_sqlite("AVGO")
+            finally:
+                app.get_connection = orig_get_conn
+                app.pipeline_market_daily = orig_pipeline
+                app._fetch_yahoo_snapshot = orig_fetch
+                app._clear_market_dependent_caches = orig_clear
+                if old_skip_env is not None:
+                    os.environ["STOCK_APP_SKIP_YAHOO_SNAPSHOT"] = old_skip_env
+            check("Yahoo auto-sync: runs exactly once per ticker per session (state flag)",
+                  first_calls == {"pipeline": 1, "fetch": 1}
+                  and second is None
+                  and calls == first_calls
+                  and state.get("yahoo_auto_synced_AVGO") is True,
+                  str((first_calls, calls, state)))
+            check("Yahoo auto-sync: persists snapshot into SQLite market_daily + extras",
+                  synced is not None
+                  and abs(float(row_check["close_price_usd"]) - 355.29) < 1e-6
+                  and abs(float(row_check["market_cap_usd"]) - 1696023052288.0) < 1
+                  and abs(float(row_check["beta"]) - 1.503) < 1e-9
+                  and abs(float(row_check["forward_eps_usd"]) - 30.68667) < 1e-6
+                  and abs(float(row_check["growth_estimate"]) - 0.846) < 1e-9
+                  and abs(float(row_check["yahoo_dividend_rate"]) - 2.88) < 1e-9
+                  and abs(float(row_check["yahoo_dividend_yield_pct"]) - 0.82) < 1e-9
+                  and "__YAHOO_SNAPSHOT_JSON__" in str(row_check["quality_notes"] or "")
+                  and hydrated_after.get("target_mean") == 503.98
+                  and hydrated_after.get("low_52w") == 278.0
+                  and hydrated_after.get("high_52w") == 495.0
+                  and hydrated_after.get("change_pct") == 1.28,
+                  str(row_check))
+
         at = AppTest.from_file(str(ROOT / "src" / "app.py"), default_timeout=90)
         at.run()
         check("render Market Overview: ไม่มี exception", len(at.exception) == 0, str(list(at.exception)))
@@ -1311,18 +1425,27 @@ def main() -> int:
               and "include_narrative=False" in app_source
               and "cached_ai_preview_context.clear()" in app_source,
               "context preview cache wiring missing")
-        check("Zero page-load network side effects: lazy Yahoo snapshot/chart/news",
+        check("Zero page-load network side effects: lazy price chart/news retained",
               "def load_ohlcv" in app_source
               and "if load_chart_clicked:" in app_source
               and app_source.index("if load_chart_clicked:")
               < app_source.index("data = load_ohlcv(ticker, timeframe)")
               and "โหลดกราฟราคา (Yahoo)" in app_source
-              and "if st.button(" in app_source
-              and "โหลดข้อมูลตลาด Yahoo" in app_source
               and "if refresh_news_clicked:" in app_source
               and app_source.index("if refresh_news_clicked:")
               < app_source.index("sec_rows = list(cached_sec_news(ticker) or [])[:10]"),
-              "lazy network wiring missing")
+              "lazy chart/news wiring missing")
+        check("Yahoo market: SQLite hydration + auto one-time session fetch (no manual button)",
+              "def load_market_snapshot_from_sqlite" in app_source
+              and "def auto_sync_yahoo_market_data" in app_source
+              and "yahoo_auto_synced_{ticker}" in app_source
+              and "get_market_snapshot_for_display(ticker)" in app_source
+              and "render_market_snapshot(snapshot)" in app_source
+              and "โหลดข้อมูลตลาด Yahoo" not in app_source
+              and "load_yahoo_snapshot_" not in app_source
+              and not any(item.label == "โหลดข้อมูลตลาด Yahoo" for item in at.button)
+              and "auto_sync_yahoo_market_data(ticker, state=st.session_state)" in app_source,
+              str([item.label for item in at.button][-8:]))
         check("AI tab: read-only SEC + Yahoo context expander",
               any("ดู Context ที่ส่งให้ AI (SEC + Yahoo Dividend Payload)"
                   in str(getattr(item, "label", ""))
@@ -1673,6 +1796,49 @@ def main() -> int:
               {"ราคาล่าสุด (Yahoo)", "กรอบราคา 52 สัปดาห์",
                "Market Cap / Beta", "เป้าหมายนักวิเคราะห์"} <= set(metric_labels),
               str(metric_labels))
+        db_snapshot_avgo = app.load_market_snapshot_from_sqlite("AVGO")
+        expected_price_text = (
+            f"${float(db_snapshot_avgo['price']):,.2f}"
+            if db_snapshot_avgo.get("price") is not None else "N/A"
+        )
+        expected_eps_text = (
+            f"${float(db_snapshot_avgo['forward_eps']):,.2f}"
+            if db_snapshot_avgo.get("forward_eps") is not None else "N/A"
+        )
+        expected_growth_text = app._format_yahoo_growth_pct(
+            db_snapshot_avgo.get("growth_estimate")
+        )
+        expected_rate_text = (
+            f"${float(db_snapshot_avgo['dividend_rate']):,.2f}"
+            if db_snapshot_avgo.get("dividend_rate") is not None else "N/A"
+        )
+        expected_yield_text = (
+            f"{float(db_snapshot_avgo['dividend_yield']):,.2f}%"
+            if db_snapshot_avgo.get("dividend_yield") is not None else "N/A"
+        )
+        check("Yahoo card auto-displays on ticker load from SQLite (no button, no N/A)",
+              metric_text(at, "ราคาล่าสุด (Yahoo)") == expected_price_text
+              and metric_text(at, "Market Cap / Beta")
+              == app.format_market_cap(db_snapshot_avgo.get("market_cap"))
+              and metric_text(at, "Forward EPS (Yahoo)") == expected_eps_text
+              and metric_text(at, "Earnings Growth (Yahoo)") == expected_growth_text
+              and metric_text(at, "Dividend Rate (Yahoo)") == expected_rate_text
+              and metric_text(at, "Dividend Yield (Yahoo)") == expected_yield_text
+              and metric_text(at, "ราคาล่าสุด (Yahoo)") not in (None, "N/A")
+              and metric_text(at, "Market Cap / Beta") not in (None, "N/A")
+              and metric_text(at, "Forward EPS (Yahoo)") not in (None, "N/A")
+              and metric_text(at, "Earnings Growth (Yahoo)") not in (None, "N/A")
+              and metric_text(at, "Dividend Rate (Yahoo)") not in (None, "N/A")
+              and metric_text(at, "Dividend Yield (Yahoo)") not in (None, "N/A")
+              and metric_text(at, "กรอบราคา 52 สัปดาห์") not in (None, "N/A")
+              and metric_text(at, "เป้าหมายนักวิเคราะห์") not in (None, "N/A")
+              and not any(item.label == "โหลดข้อมูลตลาด Yahoo" for item in at.button)
+              and bool(at.session_state["yahoo_auto_synced_AVGO"]),
+              str({label: metric_text(at, label) for label in (
+                  "ราคาล่าสุด (Yahoo)", "กรอบราคา 52 สัปดาห์",
+                  "Market Cap / Beta", "เป้าหมายนักวิเคราะห์",
+                  "Forward EPS (Yahoo)", "Earnings Growth (Yahoo)",
+                  "Dividend Rate (Yahoo)", "Dividend Yield (Yahoo)")}))
         check("Valuation: การ์ด Multiples + Quality ครบ",
               {"EV/EBITDA", "P/B", "P/S", "P/FCF", "Enterprise Value",
                "ROIC (%)", "ROE (%)", "D/E Ratio", "FCF Yield (%)",
