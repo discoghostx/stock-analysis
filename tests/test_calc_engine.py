@@ -1,0 +1,1244 @@
+#!/usr/bin/env python
+"""Step 5 — Valuation & Ranking engine verification (DB-only, no network).
+
+รัน:  python tests/test_calc_engine.py
+
+ใช้ข้อมูลจริงของ AVGO / TSM / GFS / JPM ที่ Step 4 บันทึกไว้ใน
+data/stock_analysis.db และทดสอบเคสขอบเขต:
+- GFS: Forward PEG = None (analyst_growth_3y NULL)
+- JPM: DCF = None (bank) แต่ P/E + Graham ยังคำนวณได้
+- Ranking ทั้ง 3 เกณฑ์ (MOS / ROIC / Forward P/E)
+
+Exit code 0 = ผ่านทั้งหมด
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+os.environ.setdefault("STOCK_APP_SKIP_PRICE_HISTORY", "1")
+
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.ingestor import _compute_technical_indicators  # noqa: E402
+from src.calc_engine import (  # noqa: E402
+    ValuationParams,
+    DCF_GROWTH_FLOOR,
+    DCF_GROWTH_CAP,
+    DCF_DISCOUNT_FLOOR,
+    DCF_DISCOUNT_CAP,
+    GRAHAM_GROWTH_FLOOR,
+    GRAHAM_GROWTH_CAP,
+    classify_mos_verdict,
+    evaluate_buy_zone,
+    classify_quality_verdict,
+    classify_multiples_verdict,
+    classify_valuation_verdict,
+    compute_enterprise_value,
+    compute_ev_to_ebitda,
+    compute_roiic,
+    build_ai_analysis_context,
+    build_price_zones,
+    calculate_dcf_fair_value,
+    dcf_relative_growth,
+    calculate_sector_fair_value,
+    historical_median_multiples,
+    build_geographic_map_data,
+    compute_segment_analysis,
+    compute_financial_income_breakdown,
+    format_capital_model,
+    format_graham_comparison,
+    format_operational_kpis,
+    get_ratio_definitions,
+    compute_pe,
+    compute_peg,
+    fcf_payout_pct,
+    graham_revised,
+    gordon_growth_value,
+    justified_pb_ratio,
+    ev_ebitda_equity_value,
+    p_ffo_equity_value,
+    average_roe_pct,
+    simulate_dcf_scales,
+    simulate_graham_scales,
+    margin_of_safety,
+    multiples_quality_score,
+    quality_score,
+    valuation_score,
+    net_income_payout_pct,
+    payout_ratios,
+    rank_stocks,
+    total_shareholder_payout_fcf_pct,
+    value_all,
+    value_stock,
+)
+from src.database import get_connection  # noqa: E402
+
+TICKERS = ("AVGO", "TSM", "GFS", "JPM")
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+failures: list[str] = []
+checks = 0
+
+
+def check(name: str, condition: bool, detail: str = "") -> None:
+    global checks
+    checks += 1
+    if condition:
+        print(f"  PASS  {name}")
+    else:
+        print(f"  FAIL  {name}" + (f"  [{detail}]" if detail else ""))
+        failures.append(name)
+
+
+def close(left, right, tol: float = 1e-6) -> bool:
+    if left is None or right is None:
+        return left is right
+    return abs(left - right) <= tol * max(1.0, abs(left), abs(right))
+
+
+def fmt(value, digits: int = 2) -> str:
+    if value is None:
+        return "—"
+    if isinstance(value, float):
+        return f"{value:,.{digits}f}"
+    return str(value)
+
+
+def main() -> int:
+    print("=== Step 5 — Valuation & Ranking engine (real DB) ===")
+    conn = get_connection()
+    try:
+        tickers = [row["ticker"] for row in conn.execute("SELECT ticker FROM companies ORDER BY ticker")]
+    finally:
+        conn.close()
+
+    print(f"companies ใน DB: {tickers}")
+    if not set(TICKERS) <= set(tickers):
+        print("FAILED — ต้องรัน tests/test_ingestor_parity.py ก่อน (ข้อมูล 4 ตัวไม่ครบ)")
+        return 1
+
+    valuations = {item.ticker: item for item in value_all()}
+    check("value_all(): คำนวณครบ 4 ตัว", all(t in valuations for t in TICKERS), str(sorted(valuations)))
+
+    # ------------------------------------------------------------- pure edge
+    check("compute_pe: EPS <= 0 → None", compute_pe(100.0, -2.0) is None and compute_pe(100.0, 0) is None)
+    check("compute_peg: growth <= 0 / NULL → None",
+          compute_peg(20.0, 0.0) is None and compute_peg(20.0, None) is None)
+    check("graham_revised: AAA yield ไม่มี → None", graham_revised(5.0, 10.0, None) is None)
+    in_zone = evaluate_buy_zone(90.0, 5.0, 100.0, None)
+    check("buy zone: close <= target → IN_BUY_ZONE",
+          in_zone["buy_zone_status"] == "IN_BUY_ZONE"
+          and in_zone["buy_zone_label"] == "เข้าโซนซื้อ"
+          and close(in_zone["distance_to_target_pct"], -10.0),
+          str(in_zone))
+    mos_zone = evaluate_buy_zone(120.0, 20.0, None, 15.0)
+    check("buy zone: DCF MoS >= min_mos → IN_BUY_ZONE",
+          mos_zone["buy_zone_status"] == "IN_BUY_ZONE"
+          and mos_zone["distance_to_target_pct"] is None, str(mos_zone))
+    not_set = evaluate_buy_zone(120.0, 20.0, None, None)
+    check("buy zone: ไม่ตั้งเป้า → NOT_SET",
+          not_set["buy_zone_status"] == "NOT_SET"
+          and not_set["buy_zone_label"] == "ยังไม่ตั้งเป้า", str(not_set))
+    watching = evaluate_buy_zone(120.0, 5.0, 100.0, 15.0)
+    check("buy zone: ยังไม่ถึงเป้า → WATCHING",
+          watching["buy_zone_status"] == "WATCHING"
+          and watching["buy_zone_label"] == "รอจังหวะย่อ"
+          and close(watching["distance_to_target_pct"], 20.0), str(watching))
+
+    # ------------------------------------------------------------- valuation
+    print("\n--- Valuation (DB → engine) ---")
+    print(f"{'ticker':6} {'price':>9} {'TTM EPS':>8} {'fwdEPS':>8} {'P/E':>7} {'fwdP/E':>7} "
+          f"{'PEG':>7} {'fwdPEG':>7} {'DCF':>10} {'Graham':>10} {'MOS%':>9}")
+    for ticker in TICKERS:
+        v = valuations[ticker]
+        print(
+            f"{ticker:6} {fmt(v.price):>9} {fmt(v.ttm_eps):>8} {fmt(v.forward_eps):>8} "
+            f"{fmt(v.trailing_pe):>7} {fmt(v.forward_pe):>7} {fmt(v.trailing_peg):>7} "
+            f"{fmt(v.forward_peg):>7} {fmt(v.dcf_value):>10} {fmt(v.graham_value):>10} "
+            f"{fmt(v.margin_of_safety):>9}"
+        )
+        if v.notes:
+            print(f"       notes: {v.notes}")
+
+    for ticker in TICKERS:
+        v = valuations[ticker]
+        check(f"{ticker}: trailing P/E > 0", v.trailing_pe is not None and v.trailing_pe > 0)
+        check(f"{ticker}: forward P/E > 0", v.forward_pe is not None and v.forward_pe > 0)
+
+    avgo = valuations["AVGO"]
+    tsm = valuations["TSM"]
+    gfs = valuations["GFS"]
+    jpm = valuations["JPM"]
+
+    # ADR basis: TSM EPS ต้องเป็น per-ADR USD (ไม่ถูกคูณ ratio ซ้ำ)
+    check("TSM: P/E = price / ttm_eps (per-ADR ไม่คูณ ratio ซ้ำ)",
+          close(tsm.trailing_pe, tsm.price / tsm.ttm_eps), f"{tsm.trailing_pe} vs {tsm.price}/{tsm.ttm_eps}")
+    check("TSM: P/E อยู่ในช่วงที่สมเหตุสมผล (> 15)", tsm.trailing_pe > 15, str(tsm.trailing_pe))
+    check("TSM: DCF คำนวณได้และเป็น per-ADR", tsm.dcf_value is not None and tsm.dcf_value > 0,
+          str(tsm.dcf_value))
+    check("TSM: DCF ใช้จำนวน ADS (≈5.19B) ไม่ใช่ ordinary shares",
+          tsm.shares is not None and 4.5e9 < tsm.shares < 6.0e9, str(tsm.shares))
+
+    # GFS edge: analyst growth NULL → Forward PEG None (ห้ามแทนค่าอื่น)
+    check("GFS: analyst_growth_3y = NULL", gfs.analyst_growth_3y is None, str(gfs.analyst_growth_3y))
+    check("GFS: Forward PEG = None (I-6)", gfs.forward_peg is None, str(gfs.forward_peg))
+    check("GFS: note = ANALYST_GROWTH_MISSING",
+          gfs.notes.get("forward_peg") == "ANALYST_GROWTH_MISSING", str(gfs.notes))
+    check("GFS: trailing PEG = None (EPS CAGR ติดลบ)",
+          gfs.trailing_peg is None and gfs.eps_cagr_3y is not None and gfs.eps_cagr_3y <= 0)
+
+    # JPM edge: bank → DCF None แต่ P/E + Graham ยังได้
+    check("JPM: DCF = None (bank)", jpm.dcf_value is None, str(jpm.dcf_value))
+    check("JPM: note = MODEL_NOT_MEANINGFUL",
+          jpm.notes.get("dcf_value") == "MODEL_NOT_MEANINGFUL", str(jpm.notes))
+    check("JPM: trailing P/E ยังคำนวณได้", jpm.trailing_pe is not None and jpm.trailing_pe > 0)
+    check("JPM: Graham ยังคำนวณได้", jpm.graham_value is not None and jpm.graham_value > 0)
+    check("JPM: primary PB + MOS (bank model)",
+          jpm.primary_valuation_model == "Justified P/B"
+          and jpm.primary_intrinsic_value is not None
+          and jpm.primary_margin_of_safety_pct is not None,
+          str((jpm.justified_pb, jpm.primary_intrinsic_value,
+               jpm.primary_margin_of_safety_pct)))
+
+    # ------------------------------------------------ multiples / quality ratios
+    check("multiples AVGO: EV + P/B + P/S + P/FCF + FCF Yield",
+          avgo.enterprise_value is not None
+          and avgo.pb_ratio is not None
+          and avgo.ps_ratio is not None
+          and avgo.p_fcf is not None
+          and avgo.fcf_yield_pct is not None,
+          str(avgo.notes))
+    check("multiples AVGO: ROIC/ROE/D/E/Dividend Yield",
+          avgo.roic_pct is not None
+          and avgo.roe_pct is not None
+          and avgo.de_ratio is not None
+          and avgo.dividend_yield_pct is not None,
+          str(avgo.notes))
+    check("multiples AVGO: D&A mapped → EBITDA/EV-EBITDA populated",
+          avgo.ebitda is not None and avgo.ebitda > 0
+          and avgo.ev_to_ebitda is not None and avgo.ev_to_ebitda > 0
+          and avgo.notes.get("ebitda") is None
+          and avgo.notes.get("ev_to_ebitda") is None,
+          str((avgo.ebitda, avgo.ev_to_ebitda, avgo.notes)))
+    check("multiples: EV/EBITDA สูตรและกรณี EBITDA <= 0",
+          close(compute_enterprise_value(1000.0, 200.0, 50.0), 1150.0)
+          and close(compute_ev_to_ebitda(1150.0, 100.0), 11.5)
+          and compute_ev_to_ebitda(1150.0, 0.0) is None)
+    check("multiples bank JPM: เฉพาะ P/B, ROE, Dividend Yield",
+          jpm.pb_ratio is not None
+          and jpm.roe_pct is not None
+          and jpm.dividend_yield_pct is not None
+          and jpm.enterprise_value is None
+          and jpm.ev_to_ebitda is None
+          and jpm.ps_ratio is None
+          and jpm.p_fcf is None
+          and jpm.fcf_yield_pct is None
+          and jpm.roic_pct is None
+          and jpm.de_ratio is None
+          and jpm.notes.get("enterprise_value") == "BANK_MODEL_NOT_APPLICABLE",
+          str(jpm.notes))
+
+    check("verdict: MOS boundaries + N/A",
+          classify_mos_verdict(30.0) == "ราคาถูกมาก (Deep Value)"
+          and classify_mos_verdict(15.0) == "ราคาถูก (Undervalued)"
+          and classify_mos_verdict(-10.0) == "ราคาเหมาะสม (Fairly Valued)"
+          and classify_mos_verdict(-30.0) == "ราคาค่อนข้างแพง (Overvalued)"
+          and classify_mos_verdict(-30.1) == "ราคาแพงมาก (Significantly Overvalued)"
+          and classify_mos_verdict(None) == "ไม่สามารถประเมินได้ (N/A)")
+
+    quality_value, quality_verdict = quality_score(20, 20, 20, 0.5)
+    check("verdict: Quality standard 100 + High Quality",
+          close(quality_value, 100.0)
+          and quality_verdict == "คุณภาพสูง (High Quality)",
+          f"{quality_value}/{quality_verdict}")
+    quality_value, quality_verdict = quality_score(
+        None, 13, None, None, net_margin_pct=30, capital_model="bank"
+    )
+    check("verdict: Quality bank ใช้ ROE + Net Margin",
+          close(quality_value, 100.0)
+          and quality_verdict == "คุณภาพสูง (High Quality)",
+          f"{quality_value}/{quality_verdict}")
+    valuation_value, valuation_verdict = valuation_score(10, 9, 7)
+    check("verdict: Valuation standard 100 + Attractive",
+          close(valuation_value, 100.0)
+          and valuation_verdict == "ราคาถูก (Attractive Valuation)",
+          f"{valuation_value}/{valuation_verdict}")
+    valuation_value, valuation_verdict = valuation_score(
+        None, None, None, pb_ratio=0.8, dividend_yield_pct=5,
+        capital_model="bank",
+    )
+    check("verdict: Valuation bank ใช้ P/B + P/E + Dividend Yield",
+          close(valuation_value, 100.0)
+          and valuation_verdict == "ราคาถูก (Attractive Valuation)",
+          f"{valuation_value}/{valuation_verdict}")
+    check("verdict: Quality/Valuation thresholds",
+          classify_quality_verdict(75.0) == "คุณภาพสูง (High Quality)"
+          and classify_quality_verdict(50.0) == "คุณภาพปานกลาง (Moderate Quality)"
+          and classify_quality_verdict(49.9) == "พื้นฐานอ่อนแอ (Weak Quality)"
+          and classify_valuation_verdict(70.0) == "ราคาถูก (Attractive Valuation)"
+          and classify_valuation_verdict(40.0) == "ราคาเหมาะสม (Fair Valuation)"
+          and classify_valuation_verdict(39.9) == "ราคาแพง (Expensive Valuation)")
+    score, verdict = multiples_quality_score(10, 9, 7, 20, 20, 0.4)
+    check("verdict: Multiples score = 100 + Top Value",
+          close(score, 100.0) and verdict == "ถูกและคุณภาพสูง (Top Value)",
+          f"{score}/{verdict}")
+    score, verdict = multiples_quality_score(40, 25, -1, 2, 3, 3)
+    check("verdict: Multiples score ต่ำ → Expensive / Weak",
+          close(score, 0.0) and verdict == "แพง หรือ พื้นฐานอ่อนแอ (Expensive / Weak)",
+          f"{score}/{verdict}")
+    score, verdict = multiples_quality_score(
+        None, None, None, None, 13, None,
+        pb_ratio=0.8, dividend_yield_pct=5, capital_model="bank",
+    )
+    check("verdict: bank score ใช้ P/B + ROE + Dividend Yield",
+          close(score, 100.0) and verdict == "ถูกและคุณภาพสูง (Top Value)",
+          f"{score}/{verdict}")
+    model_scores = {
+        "asset_light": quality_score(
+            20, 20, 20, 0.4, capital_model="asset_light",
+            gross_margin_pct=70, operating_margin_pct=30, sbc_pct_revenue=2,
+        )[0],
+        "asset_heavy": quality_score(
+            15, 15, 15, 1.0, capital_model="asset_heavy",
+            operating_margin_pct=20, capex_to_revenue_pct=5,
+            ccc_days=50, de_ratio=1.0,
+        )[0],
+        "bank": quality_score(
+            None, 15, None, None, net_margin_pct=30, capital_model="bank",
+            roa_pct=1.2, nim_pct=3.0, dividend_years=10,
+        )[0],
+        "insurance": quality_score(
+            None, 15, None, None, capital_model="insurance",
+            roa_pct=1.2, operating_margin_pct=20,
+            bvps_growth_pct=10, dividend_years=10,
+        )[0],
+        "utility": quality_score(
+            None, 10, None, None, capital_model="utility",
+            interest_coverage=5, ocf_to_debt=0.5, de_ratio=1.5,
+        )[0],
+        "reit": quality_score(
+            None, None, None, None, capital_model="reit",
+            ffo_growth_pct=10, affo_payout_pct=60,
+            net_debt_to_ebitda=2, interest_coverage=5,
+        )[0],
+        "unclassified": quality_score(
+            20, 20, 20, 0.4, capital_model="unclassified",
+        )[0],
+    }
+    check("quality score: 7 capital models",
+          all(model_scores[name] is not None for name in
+              ("asset_light", "asset_heavy", "bank", "insurance", "utility", "reit"))
+          and model_scores["unclassified"] is None,
+          str(model_scores))
+    valuation_scores = {
+        "asset_light": valuation_score(15, 9, 6, capital_model="asset_light")[0],
+        "asset_heavy": valuation_score(15, 9, 6, pb_ratio=1.2,
+                                        capital_model="asset_heavy")[0],
+        "bank": valuation_score(None, None, None, pb_ratio=.8,
+                                dividend_yield_pct=5, capital_model="bank")[0],
+        "insurance": valuation_score(None, None, None, pb_ratio=.8,
+                                     dividend_yield_pct=5, capital_model="insurance")[0],
+        "utility": valuation_score(15, 9, None, dividend_yield_pct=4,
+                                   capital_model="utility", ocf_yield_pct=6)[0],
+        "reit": valuation_score(None, None, None, dividend_yield_pct=5,
+                                capital_model="reit", p_ffo=12, p_affo=15)[0],
+        "unclassified": valuation_score(15, 9, 6, capital_model="unclassified")[0],
+    }
+    check("valuation score: 7 capital models",
+          all(value is not None for key, value in valuation_scores.items()
+              if key != "unclassified")
+          and valuation_scores["unclassified"] is None,
+          str(valuation_scores))
+
+    check("ROIIC: สูตร incremental + ΔIC <= 0",
+          close(compute_roiic(200, 100, 1000, 500), 20.0)
+          and compute_roiic(200, 100, 1000, 1000) is None)
+    check("ROIIC AVGO: 3Y/5Y คำนวณได้",
+          avgo.roiic_3y_pct is not None and avgo.roiic_5y_pct is not None,
+          f"{avgo.roiic_3y_pct}/{avgo.roiic_5y_pct}")
+    check("Real FCF = FCF - SBC + SBC % Revenue",
+          avgo.real_fcf_ttm is not None
+          and avgo.sbc_ttm is not None
+          and close(avgo.real_fcf_ttm, avgo.fcf_ttm - avgo.sbc_ttm)
+          and avgo.sbc_pct_revenue is not None,
+          str((avgo.real_fcf_ttm, avgo.sbc_ttm, avgo.sbc_pct_revenue)))
+    real_dcf = value_stock("AVGO", ValuationParams(use_real_fcf=True))
+    raw_dcf = value_stock("AVGO", ValuationParams(use_real_fcf=False))
+    check("DCF default ใช้ Real FCF และเทียบ raw ได้",
+          real_dcf.dcf_assumptions.get("fcf_source") == "REAL_FCF_SBC"
+          and close(real_dcf.dcf_assumptions.get("fcf_ttm"), avgo.real_fcf_ttm)
+          and raw_dcf.dcf_assumptions.get("fcf_source") in {"FCF", "FY_FALLBACK"}
+          and real_dcf.dcf_value != raw_dcf.dcf_value,
+          str(real_dcf.dcf_assumptions))
+    check("use_real_fcf sync Zone 2: P/FCF + FCF Yield เปลี่ยน",
+          real_dcf.p_fcf is not None and raw_dcf.p_fcf is not None
+          and real_dcf.p_fcf > raw_dcf.p_fcf
+          and real_dcf.fcf_yield_pct is not None and raw_dcf.fcf_yield_pct is not None
+          and real_dcf.fcf_yield_pct < raw_dcf.fcf_yield_pct
+          and real_dcf.fcf_margin_pct is not None and raw_dcf.fcf_margin_pct is not None
+          and real_dcf.fcf_margin_pct < raw_dcf.fcf_margin_pct,
+          str((raw_dcf.p_fcf, real_dcf.p_fcf, raw_dcf.fcf_yield_pct, real_dcf.fcf_yield_pct,
+               raw_dcf.fcf_margin_pct, real_dcf.fcf_margin_pct)))
+    nvda = value_stock("NVDA")
+    check("NVDA: FCF TTM/FY fallback + DCF ไม่เป็น None",
+          nvda.fcf_ttm is not None and nvda.dcf_value is not None,
+          str((nvda.fcf_ttm, nvda.fcf_source, nvda.dcf_value, nvda.notes)))
+    check("CCC AVGO: DSO/DIO/DPO + CCC",
+          avgo.ccc_days is not None and avgo.dso_days is not None
+          and avgo.dio_days is not None and avgo.dpo_days is not None,
+          str((avgo.dso_days, avgo.dio_days, avgo.dpo_days, avgo.ccc_days)))
+    check("CCC bank JPM = None", jpm.ccc_days is None)
+
+    check("CAGR: 3Y/5Y Revenue/OpIncome/EPS/FCF",
+          all(avgo.cagr_3y.get(key) is not None
+              for key in ("revenue", "operating_income", "eps_diluted", "fcf"))
+          and all(avgo.cagr_5y.get(key) is not None
+                  for key in ("revenue", "operating_income", "eps_diluted", "fcf")),
+          str((avgo.cagr_3y, avgo.cagr_5y)))
+    check("Split-adjusted EPS: CAGR 5Y ใช้ diluted_eps ปรับฐาน",
+          avgo.cagr_5y["eps_diluted"] is not None
+          and abs(avgo.cagr_5y["eps_diluted"] - 0.4977) < 0.01,
+          str(avgo.cagr_5y["eps_diluted"]))
+    check("verdict: DCF/Graham/Quality/Valuation fields แยกกัน",
+          avgo.dcf_verdict == classify_mos_verdict(avgo.dcf_margin_of_safety_pct)
+          and avgo.graham_verdict == classify_mos_verdict(avgo.graham_margin_of_safety_pct)
+          and avgo.quality_verdict == classify_quality_verdict(avgo.quality_score_pct)
+          and avgo.valuation_verdict == classify_valuation_verdict(avgo.valuation_score_pct)
+          and avgo.multiples_verdict == classify_multiples_verdict(avgo.multiples_quality_score_pct)
+          and avgo.graham_growth_pct is not None and avgo.graham_growth_pct <= 15.0
+          and avgo.graham_high_growth_warning is True
+          and avgo.graham_ttm_eps is not None and avgo.graham_aaa_yield is not None
+          and gfs.graham_growth_pct == 8.0,
+          str((avgo.dcf_verdict, avgo.graham_verdict, avgo.quality_verdict,
+               avgo.valuation_verdict, avgo.graham_growth_pct, gfs.graham_growth_pct)))
+
+    # ------------------------------------------------ v0.30 group models/guardrails
+    check("Guardrail DCF: growth 3–20%, WACC 8.5–13.5%, Real FCF",
+          DCF_GROWTH_FLOOR <= avgo.dcf_assumptions.get("growth", 0) <= DCF_GROWTH_CAP
+          and DCF_DISCOUNT_FLOOR <= avgo.dcf_assumptions.get("discount_rate", 0) <= DCF_DISCOUNT_CAP
+          and avgo.dcf_assumptions.get("fcf_source") == "REAL_FCF_SBC",
+          str(avgo.dcf_assumptions))
+    check("Guardrail Graham: 3–15% + warning flag",
+          GRAHAM_GROWTH_FLOOR <= avgo.graham_growth_pct <= GRAHAM_GROWTH_CAP
+          and avgo.graham_high_growth_warning is True,
+          str((avgo.graham_growth_pct, avgo.graham_high_growth_warning)))
+    check("Primary intrinsic: asset = DCF, bank = Justified P/B",
+          avgo.primary_valuation_model == "DCF (Real FCF)"
+          and close(avgo.primary_intrinsic_value, avgo.dcf_value)
+          and jpm.primary_valuation_model == "Justified P/B"
+          and jpm.justified_pb_value is not None
+          and close(jpm.primary_margin_of_safety_pct,
+                    margin_of_safety(jpm.primary_intrinsic_value, jpm.price)),
+          str((avgo.primary_valuation_model, jpm.primary_valuation_model)))
+    dcf_sim = simulate_dcf_scales(100.0, 0.0, 10.0, 8.0)
+    zones_buy = build_price_zones(None, {
+        "ticker": "TEST", "capital_model": "bank", "price": 70.0,
+        "primary_intrinsic_value": 100.0,
+        "dcf_assumptions": {"fcf_ttm": 10.0, "net_debt": 0.0, "shares": 10.0},
+    })
+    zones_fair = build_price_zones(None, {
+        "ticker": "TEST", "capital_model": "bank", "price": 100.0,
+        "primary_intrinsic_value": 100.0,
+        "primary_valuation_model": "Justified P/B",
+    })
+    zones_expensive = build_price_zones(None, {
+        "ticker": "TEST", "capital_model": "reit", "price": 130.0,
+        "primary_intrinsic_value": 100.0,
+        "primary_valuation_model": "P/Proxy-FFO",
+    })
+    check("build_price_zones: 80/110% + BUY/FAIR/EXPENSIVE",
+          close(zones_buy["buy_zone_max"], 80.0)
+          and close(zones_buy["fair_zone_max"], 110.0)
+          and zones_buy["status"] == "BUY"
+          and zones_fair["status"] == "FAIR"
+          and zones_expensive["status"] == "EXPENSIVE"
+          and "🟢" in zones_buy["message"]
+          and "🟡" in zones_fair["message"]
+          and "🔴" in zones_expensive["message"],
+          str((zones_buy, zones_fair, zones_expensive)))
+
+    dcf_ttm = calculate_dcf_fair_value("AVGO", mode="ttm")
+    dcf_norm = calculate_dcf_fair_value("AVGO", mode="normalized_3y")
+    check("calculate_dcf_fair_value: adjusted FCFF + audit params",
+          dcf_ttm["base_fcf"] == dcf_ttm["ttm_fcff"]
+          and dcf_norm["base_fcf"] is not None
+          and dcf_norm["base_fcf"] != dcf_ttm["base_fcf"]
+          and {"base_fcf", "pv_5yr_fcf", "pv_terminal_value",
+               "enterprise_value", "net_cash", "diluted_shares",
+               "fair_value_per_share", "wacc", "cost_of_equity",
+               "cost_of_debt", "tax_wacc", "tax_interest", "tax_sbc",
+               "shares_0", "fx_fcf", "capex_scope"} <= set(dcf_ttm["audit"])
+          and abs(dcf_ttm["audit"]["fair_value_per_share"]
+                  - dcf_ttm["fair_value"]) < 1e-6,
+          str((dcf_ttm, dcf_norm)))
+    edge_growth = dcf_relative_growth(18.0)
+    check("DCF relative growth: base 18% → Bear 14 / Base 18 / Bull 22",
+          edge_growth["bear_growth_pct"] == 14.0
+          and edge_growth["base_growth_pct"] == 18.0
+          and edge_growth["bull_growth_pct"] == 22.0
+          and edge_growth["bear_growth_pct"]
+          < edge_growth["base_growth_pct"]
+          < edge_growth["bull_growth_pct"],
+          str(edge_growth))
+    check("calculate_dcf_fair_value: Bear/Base/Bull + actual WACC",
+          [row["name"] for row in dcf_ttm["scenarios"]]
+          == ["Bear", "Base", "Bull"]
+          and dcf_ttm["scenarios"][1]["wacc_pct"] == dcf_ttm["wacc_pct"]
+          and dcf_ttm["scenarios"][0]["wacc_pct"]
+          > dcf_ttm["scenarios"][1]["wacc_pct"]
+          > dcf_ttm["scenarios"][2]["wacc_pct"]
+          and dcf_ttm["scenarios"][0]["growth_pct"]
+          < dcf_ttm["scenarios"][1]["growth_pct"]
+          < dcf_ttm["scenarios"][2]["growth_pct"]
+          and dcf_ttm["scenarios"][0]["fair_value"]
+          < dcf_ttm["scenarios"][1]["fair_value"]
+          < dcf_ttm["scenarios"][2]["fair_value"],
+          str(dcf_ttm["scenarios"]))
+    hist = historical_median_multiples(get_connection(), "AVGO", 5)
+    check("historical_median_multiples: keys + valid ranges",
+          {"pe_median", "ev_ebitda_median", "pe_count", "ev_ebitda_count"}
+          <= set(hist)
+          and (hist["pe_median"] is None or 10 <= hist["pe_median"] <= 40)
+          and (hist["ev_ebitda_median"] is None or 6 <= hist["ev_ebitda_median"] <= 35),
+          str(hist))
+    sector_avgo = calculate_sector_fair_value("AVGO")
+    sector_jpm = calculate_sector_fair_value("JPM")
+    check("calculate_sector_fair_value: แยกวิธีตามกลุ่ม ไม่ผสม DCF",
+          {m["method"] for m in sector_avgo["methods"]}
+          == {"EV/EBITDA", "Trailing P/E (vs Historical Median)"}
+          and sector_avgo["primary_method"] == "EV/EBITDA"
+          and {m["method"] for m in sector_jpm["methods"]}
+          == {"Justified P/B", "Gordon DDM"}
+          and sector_jpm["primary_method"] == "Justified P/B",
+          str((sector_avgo, sector_jpm)))
+    ev_avgo = next(m for m in sector_avgo["methods"] if m["method"] == "EV/EBITDA")
+    check("sector EV/EBITDA: expose existing EBITDA + D&A reference",
+          ev_avgo.get("ebitda") == avgo.ebitda
+          and ev_avgo.get("depreciation_amortization") == avgo.depreciation_amortization
+          and ev_avgo.get("multiple") is not None,
+          str(ev_avgo))
+
+    check("simulate_dcf_scales: 3 scenarios + standard axes + matrix",
+          [row["name"] for row in dcf_sim["scenarios"]] ==
+          ["Bear Case", "Base Case", "Bull Case"]
+          and dcf_sim["growth_axis_pct"] == [5.0, 8.0, 10.0, 12.0, 15.0]
+          and dcf_sim["discount_axis_pct"] == [8.0, 9.0, 10.0, 11.0, 12.0]
+          and len(dcf_sim["matrix"]) == 5
+          and all(len(row) == 5 for row in dcf_sim["matrix"]),
+          str(dcf_sim))
+    check("simulate_dcf_scales: Bear < Base < Bull",
+          dcf_sim["scenarios"][0]["intrinsic_value"]
+          < dcf_sim["scenarios"][1]["intrinsic_value"]
+          < dcf_sim["scenarios"][2]["intrinsic_value"])
+    graham_sim = simulate_graham_scales(10.0, 4.5, 50.0)
+    check("format_graham_comparison: upside/downside semantics",
+          format_graham_comparison(120.0, 100.0)
+          == "มูลค่าสูงกว่าตลาด +20.0% (Upside)"
+          and format_graham_comparison(80.0, 100.0)
+          == "มูลค่าต่ำกว่าตลาด -20.0% (ตลาดแพงกว่า)"
+          and format_graham_comparison(None, 100.0) == "N/A")
+
+    check("simulate_graham_scales: 6 growth scales + formula",
+          [row["growth_pct"] for row in graham_sim] == [0, 5, 8, 10, 12, 15]
+          and all(abs(row["ตัวคูณ P/E (8.5 + 2g)"] - (8.5 + 2 * row["growth_pct"])) < 1e-9
+                  for row in graham_sim)
+          and graham_sim[2]["Graham Intrinsic Value ($)"] is not None
+          and graham_sim[5]["สถานะเทียบราคาตลาด"] == "สูงกว่าราคาตลาด",
+          str(graham_sim))
+
+    check("Group formula: Justified P/B",
+          close(justified_pb_ratio(15.0, 10.0, 3.0), 12.0 / 7.0))
+    check("Group formula: Gordon DDM",
+          close(gordon_growth_value(5.0, 10.0, 3.0), 5.0 / 0.07))
+    check("Group formula: EV/EBITDA equity value",
+          close(ev_ebitda_equity_value(100.0, 12.0, 100.0, 10.0), 110.0))
+    check("Group formula: Proxy FFO P/FFO",
+          close(p_ffo_equity_value(100.0, 15.0, 10.0), 150.0))
+    check("Insurance: average 3Y ROE helper",
+          close(average_roe_pct({2023: {"net_income": 10, "total_equity": 100},
+                                 2024: {"net_income": 20, "total_equity": 100},
+                                 2025: {"net_income": 30, "total_equity": 100}}, 3), 20.0))
+
+    # ------------------------------------------------------- formulas check
+    expected_mos_avgo = (avgo.dcf_value - avgo.price) / avgo.dcf_value * 100.0
+    check("AVGO: MOS ตรงสูตร ((DCF − price) / DCF) × 100",
+          close(avgo.margin_of_safety, expected_mos_avgo))
+
+    expected_graham = 10.0 * (8.5 + 2 * 5.0) * 4.4 / avgo.aaa_yield
+    graham_override = value_stock("AVGO", ValuationParams(eps_override=10.0, graham_growth=5.0))
+    check("Graham: override EPS=10, g=5% ตรงสูตร revised",
+          close(graham_override.graham_value, expected_graham),
+          f"{graham_override.graham_value} vs {expected_graham}")
+    check("Graham: ใช้ AAA yield จาก macro_rates",
+          close(graham_override.aaa_yield, avgo.aaa_yield) and graham_override.aaa_yield > 0)
+
+    # --------------------------------------------------- DCF parameter tests
+    low_growth = value_stock("AVGO", ValuationParams(growth_rate=0.05, discount_rate=0.10))
+    high_growth = value_stock("AVGO", ValuationParams(growth_rate=0.15, discount_rate=0.10))
+    check("DCF: growth 15% > growth 5% (discount คงที่)",
+          high_growth.dcf_value > low_growth.dcf_value,
+          f"{low_growth.dcf_value} vs {high_growth.dcf_value}")
+
+    low_discount = value_stock("AVGO", ValuationParams(growth_rate=0.10, discount_rate=0.08))
+    high_discount = value_stock("AVGO", ValuationParams(growth_rate=0.10, discount_rate=0.15))
+    check("DCF: discount 15% < discount 8% (growth คงที่)",
+          high_discount.dcf_value < low_discount.dcf_value,
+          f"{low_discount.dcf_value} vs {high_discount.dcf_value}")
+
+    short = value_stock("AVGO", ValuationParams(growth_rate=0.10, discount_rate=0.10, years=3))
+    long = value_stock("AVGO", ValuationParams(growth_rate=0.10, discount_rate=0.10, years=10))
+    check("DCF: years=10 > years=3 (growth > terminal)", long.dcf_value > short.dcf_value,
+          f"{short.dcf_value} vs {long.dcf_value}")
+
+    check("MOS: intrinsic <= 0 → None", margin_of_safety(0.0, 100.0) is None)
+
+    # ------------------------------------------------------ payout ratios (SEC)
+    check("payout: Net Income Payout = Div / NI × 100",
+          close(net_income_payout_pct(100.0, 400.0), 25.0))
+    check("payout: Net Income <= 0 → None",
+          net_income_payout_pct(100.0, 0.0) is None
+          and net_income_payout_pct(100.0, -50.0) is None)
+    check("payout: FCF Payout = Div / FCF × 100",
+          close(fcf_payout_pct(100.0, 500.0), 20.0))
+    check("payout: FCF <= 0 → None",
+          fcf_payout_pct(100.0, 0.0) is None
+          and fcf_payout_pct(100.0, -10.0) is None)
+    check("payout: Total Shareholder / FCF = (Div + Buyback) / FCF × 100",
+          close(total_shareholder_payout_fcf_pct(100.0, 50.0, 500.0), 30.0))
+    check("payout: Total FCF <= 0 → None",
+          total_shareholder_payout_fcf_pct(100.0, 50.0, 0.0) is None)
+    bank_ratios = payout_ratios(100.0, 50.0, 400.0, 500.0, "bank")
+    check("payout: bank คำนวณ NI payout แต่ FCF เป็น None",
+          close(bank_ratios["net_income_payout_pct"], 25.0)
+          and bank_ratios["fcf_payout_pct"] is None
+          and bank_ratios["total_shareholder_payout_fcf_pct"] is None,
+          str(bank_ratios))
+
+    # --------------------------------------------------------------- ranking
+    print("\n--- Ranking ---")
+    mos_ranking = rank_stocks("margin_of_safety")
+    roic_ranking = rank_stocks("roic")
+    fpe_ranking = rank_stocks("forward_pe")
+
+    for title, ranking in (("MOS", mos_ranking), ("ROIC", roic_ranking), ("Forward P/E", fpe_ranking)):
+        print(f"{title}:")
+        for row in ranking:
+            print(f"  #{row['rank']} {row['ticker']:5} value={fmt(row['value'])} "
+                  f"na={row['na_reason'] or ''}")
+
+    company_count = len(mos_ranking)
+    check(f"Ranking MOS: ครบ {company_count} ตัว เรียง 1..{company_count}",
+          [r["rank"] for r in mos_ranking] == list(range(1, company_count + 1)))
+    mos_na = [r["ticker"] for r in mos_ranking if r["value"] is None]
+    non_null_mos = [r["value"] for r in mos_ranking if r["value"] is not None]
+    check("Ranking MOS: JPM ใช้ Primary PB และค่า None อยู่ท้ายตาราง",
+          any(row["ticker"] == "JPM" and row["value"] is not None
+              for row in mos_ranking)
+          and all(r["value"] is None for r in mos_ranking[len(non_null_mos):]),
+          str(mos_na))
+    check("Ranking MOS: ค่าที่มีอยู่เรียงจากมากไปน้อย",
+          non_null_mos == sorted(non_null_mos, reverse=True), str(non_null_mos))
+
+    non_null_roic = [r["value"] for r in roic_ranking if r["value"] is not None]
+    check("Ranking ROIC: เรียงมากไปน้อย + None ท้ายตาราง",
+          non_null_roic == sorted(non_null_roic, reverse=True)
+          and all(r["value"] is None for r in roic_ranking[len(non_null_roic):]),
+          str(non_null_roic))
+    check("Ranking ROIC: JPM = None",
+          any(r["ticker"] == "JPM" and r["value"] is None for r in roic_ranking))
+
+    non_null_fpe = [r["value"] for r in fpe_ranking if r["value"] is not None]
+    check("Ranking Forward P/E: เรียงจากน้อยไปมาก",
+          bool(non_null_fpe) and non_null_fpe == sorted(non_null_fpe),
+          str(non_null_fpe))
+    seg_conn = get_connection()
+    try:
+        segment = compute_segment_analysis(seg_conn, "AVGO")
+    finally:
+        seg_conn.close()
+    check("segment analysis: AVGO มี PRODUCT/SERVICE + SEGMENT + GEOGRAPHY",
+          bool(segment["rows"])
+          and {"PRODUCT_SERVICE", "SEGMENT", "GEOGRAPHY"} <= set(segment["dimensions"]),
+          str(segment["dimensions"]))
+    check("segment analysis: % Share ต่อ period/dimension ~100",
+          any(
+              abs(sum(row["share_pct"] for row in segment["rows"]
+                      if row["period_end"] == period
+                      and row["dimension_type"] == dimension
+                      and row["share_pct"] is not None) - 100.0) < 0.1
+              for period in segment["annual_periods"][-2:]
+              for dimension in ("PRODUCT_SERVICE", "GEOGRAPHY")
+              if any(row["period_end"] == period and row["dimension_type"] == dimension
+                     and row["share_pct"] is not None for row in segment["rows"])
+          ))
+    check("segment analysis: missing margin/EBITDA เป็น None (ไม่เดาค่า)",
+          any(row["gross_margin_pct"] is None or row["operating_margin_pct"] is None
+              or row["segment_ebitda"] is None for row in segment["rows"]),
+          "SEC may not disclose segment COGS/D&A")
+    for ticker in ("NOK", "AVGO"):
+        conn = get_connection()
+        try:
+            mix_analysis = compute_segment_analysis(conn, ticker)
+        finally:
+            conn.close()
+        mix = mix_analysis["revenue_mix"]
+        check(f"Revenue Mix {ticker}: latest FY has positive active rows",
+              bool(mix) and all(
+                  all(row["revenue"] > 0 for row in part["rows"])
+                  for part in mix.values() if part["rows"]
+              ), str(mix_analysis["latest_fy"]))
+        check(f"Revenue Mix {ticker}: pie_share_pct sums 100",
+              all(abs(sum(row["pie_share_pct"] for row in part["rows"]) - 100.0) < 0.01
+                  for part in mix.values() if part["rows"]
+                  and all(row.get("pie_share_pct") is not None for row in part["rows"])),
+              str([(dim, [row.get("pie_share_pct") for row in part["rows"]])
+                   for dim, part in mix.items()]))
+        check(f"Revenue Mix {ticker}: non-positive rows are adjustments",
+              all(row["revenue"] is None or row["revenue"] > 0
+                  for part in mix.values() for row in part["rows"])
+              and all(item["revenue"] is None or item["revenue"] <= 0
+                      or item["reason"] == "SUMMARY_ROW"
+                      for part in mix.values()
+                      for item in part["adjustments_eliminations"]),
+              str(mix_analysis["adjustments_eliminations"][:3]))
+
+    geo_map = build_geographic_map_data([
+        {"segment_name": "United States", "revenue": 100.0, "share_pct": 50.0},
+        {"segment_name": "EMEA", "revenue": 40.0, "share_pct": 20.0},
+        {"segment_name": "APAC", "revenue": 30.0, "share_pct": 15.0},
+        {"segment_name": "Other Countries", "revenue": 30.0, "share_pct": 15.0},
+    ])
+    iso3 = {row["iso3"] for row in geo_map if row["iso3"]}
+    check("geo map: country + regions (EMEA/APAC) -> ISO-3",
+          "USA" in iso3 and "GBR" in iso3 and "SGP" in iso3
+          and all(row["sec_region_label"] for row in geo_map),
+          str(sorted(iso3)))
+    check("geo map: unknown/Other preserved with iso3=None",
+          any(row["iso3"] is None and row["sec_region_label"] == "Other Countries"
+              for row in geo_map), str(geo_map[-1]))
+
+    kpi_rows = [
+        {"kpi_name": "EntityNumberOfEmployees", "segment_name": "Company-wide",
+         "unit": "Person", "period_label": "FY2021", "kpi_value": 100,
+         "source_note": "AUTO_SEC:us-gaap:EntityNumberOfEmployees"},
+        {"kpi_name": "EntityNumberOfEmployees", "segment_name": "Company-wide",
+         "unit": "Employees", "period_label": "FY2022", "kpi_value": 120,
+         "source_note": "AUTO_SEC:us-gaap:EntityNumberOfEmployees"},
+        {"kpi_name": "RevenueRemainingPerformanceObligation",
+         "segment_name": "Company-wide", "unit": "USD",
+         "period_label": "FY2022", "kpi_value": 1000,
+         "source_note": "AUTO_SEC:us-gaap:RevenueRemainingPerformanceObligation"},
+        {"kpi_name": "NumberOfReportableSegments", "segment_name": "Company-wide",
+         "unit": "segment", "period_label": "FY2022", "kpi_value": 3,
+         "source_note": "AUTO_SEC:us-gaap:NumberOfReportableSegments"},
+        {"kpi_name": "NumberOfOperatingSegments", "segment_name": "Company-wide",
+         "unit": "segment", "period_label": "FY2022", "kpi_value": 4,
+         "source_note": "AUTO_SEC:us-gaap:NumberOfOperatingSegments"},
+    ]
+    kpi_pivot = format_operational_kpis(kpi_rows)
+    check("KPI pivot: employee normalized + structural tag filtered",
+          "จำนวนพนักงาน (Employees)" in set(kpi_pivot["ตัวชี้วัด (KPI)"])
+          and "NumberOfReportableSegments" not in set(kpi_pivot["ตัวชี้วัด (KPI)"])
+          and "NumberOfOperatingSegments" not in set(kpi_pivot["ตัวชี้วัด (KPI)"])
+          and "source_note" not in kpi_pivot.columns
+          and "Revenue (latest FY)" not in kpi_pivot.columns,
+          str(kpi_pivot.to_dict("records")))
+    check("KPI pivot: RPO normalized + latest 5 FY columns + YoY",
+          "งานในมือ / Backlog (RPO)" in set(kpi_pivot["ตัวชี้วัด (KPI)"])
+          and {"FY 2021", "FY 2022"} <= set(kpi_pivot.columns)
+          and "YoY (%)" in kpi_pivot.columns,
+          str(kpi_pivot.columns.tolist()))
+
+    ordering_conn = get_connection()
+    try:
+        asml = compute_segment_analysis(ordering_conn, "ASML")
+        mufg = compute_segment_analysis(ordering_conn, "MUFG")
+    finally:
+        ordering_conn.close()
+    check("Revenue Mix sorted descending (ASML)",
+          all(
+              [row["revenue"] for row in mix_rows] ==
+              sorted([row["revenue"] for row in mix_rows], reverse=True)
+              for mix_rows in (part["rows"] for part in asml["revenue_mix"].values())
+              if mix_rows
+          ), str(asml["latest_fy"]))
+    check("Geographic Mix sorted descending + Other last (MUFG)",
+          all(
+              row.get("revenue") is not None
+              for row in mufg["geographic_mix"]
+          )
+          and all(
+              mufg["geographic_mix"][index].get("revenue", 0)
+              >= (mufg["geographic_mix"][index + 1].get("revenue", 0) or 0)
+              or any(token in str(mufg["geographic_mix"][index + 1].get("segment_name", "")).lower()
+                     for token in ("other", "unallocated", "elimination"))
+              for index in range(len(mufg["geographic_mix"]) - 1)
+          ), str([(row["segment_name"], row["revenue"]) for row in mufg["geographic_mix"]]))
+
+    usd_conn = get_connection()
+    try:
+        usd_segments = {
+            ticker: compute_segment_analysis(usd_conn, ticker)
+            for ticker in ("TSM", "ASML", "NOK", "AVGO")
+        }
+        main_revenue = {
+            ticker: usd_conn.execute(
+                "SELECT value_usd, fx_to_usd FROM canonical_financials"
+                " WHERE ticker=? AND statement_type='IS' AND line_item='revenue'"
+                " AND period_type='Y' ORDER BY period_end_date DESC LIMIT 1",
+                (ticker,),
+            ).fetchone()
+            for ticker in ("TSM", "ASML", "NOK")
+        }
+    finally:
+        usd_conn.close()
+
+    def latest_rows(analysis, dimension):
+        fy = analysis.get("latest_fy", {}).get(dimension)
+        return [
+            row for row in analysis.get("rows", [])
+            if row.get("dimension_type") == dimension
+            and row.get("period_type") == "FY"
+            and row.get("period_end") == fy
+        ]
+
+    tsm_rows = latest_rows(usd_segments["TSM"], "PRODUCT_SERVICE")
+    tsm_fx = 0.03283299859329201
+    check("segment USD: TSM TWD -> USD using period-average flow FX",
+          bool(tsm_rows)
+          and all(close(row.get("fx_to_usd"), tsm_fx, 1e-12) for row in tsm_rows)
+          and close(sum(row["revenue_usd"] for row in tsm_rows),
+                    125_062_674_473.67287, 1e-9)
+          and all(close(row["revenue_usd"], row["revenue"] * tsm_fx, 1e-9)
+                  for row in tsm_rows if row.get("revenue") is not None)
+          and close(main_revenue["TSM"]["value_usd"], 125_062_674_473.67287, 1e-9),
+          str((tsm_rows[:2], main_revenue["TSM"])))
+
+    asml_rows = latest_rows(usd_segments["ASML"], "PRODUCT_SERVICE")
+    asml_geo = latest_rows(usd_segments["ASML"], "GEOGRAPHY")
+    asml_arf = next((row for row in asml_rows
+                     if row.get("segment_name") == "Arf Immersion"), None)
+    asml_fx = 1.1301583445953487
+    check("segment USD: ASML EUR -> USD with same FX as main statements",
+          bool(asml_rows) and asml_arf is not None
+          and all(close(row.get("fx_to_usd"), asml_fx, 1e-12) for row in asml_rows)
+          and close(asml_arf.get("revenue_usd"),
+                    11_653_514_754.460478, 1e-9)
+          and close(sum(row["revenue_usd"] for row in asml_geo),
+                    36_919_221_690.399635, 1e-9)
+          and close(main_revenue["ASML"]["value_usd"],
+                    36_919_221_690.399635, 1e-9)
+          and all(row.get("segment_ebitda_usd") is None for row in asml_rows),
+          str((asml_arf, main_revenue["ASML"])))
+
+    nok_rows = latest_rows(usd_segments["NOK"], "SEGMENT")
+    nok_reportable = next((row for row in nok_rows
+                           if row.get("segment_name") == "Reportable Segments"), None)
+    nok_ni = next((row for row in nok_rows
+                   if row.get("segment_name") == "Network Infrastructure1"), None)
+    nok_fx = 1.1301583445953487
+    check("segment USD: NOK EUR -> USD + Segment Adjusted EBITDA USD",
+          bool(nok_rows) and nok_reportable is not None and nok_ni is not None
+          and all(close(row.get("fx_to_usd"), nok_fx, 1e-12) for row in nok_rows)
+          and close(nok_reportable.get("revenue_usd"),
+                    22_508_233_590.960964, 1e-9)
+          and close(main_revenue["NOK"]["value_usd"],
+                    22_477_719_315.65689, 1e-9)
+          and close(nok_ni.get("segment_ebitda"), 986_000_000, 1e-6)
+          and close(nok_ni.get("segment_ebitda_usd"),
+                    1_114_336_127.7710137, 1e-9)
+          and close(nok_ni.get("segment_ebitda_usd"),
+                    nok_ni.get("segment_ebitda") * nok_fx, 1e-9),
+          str((nok_reportable, nok_ni, main_revenue["NOK"])))
+
+    avgo_rows = latest_rows(usd_segments["AVGO"], "PRODUCT_SERVICE")
+    check("segment USD: AVGO USD ticker fx_to_usd=1.0 unchanged",
+          bool(avgo_rows)
+          and all(row.get("fx_to_usd") == 1.0 for row in avgo_rows)
+          and all(close(row.get("revenue_usd"), row.get("revenue"), 1e-9)
+                  for row in avgo_rows if row.get("revenue") is not None),
+          str(avgo_rows[:2]))
+
+    tsm_wafer = next((row for row in tsm_rows
+                      if row.get("segment_name") == "Wafer"), None)
+    tsm_total = sum(row.get("revenue") or 0 for row in tsm_rows)
+    check("segment USD: % columns remain local-currency ratios",
+          tsm_wafer is not None
+          and close(tsm_wafer.get("yoy_pct"), 30.14928883574386, 1e-9)
+          and close(tsm_wafer.get("share_pct"),
+                    tsm_wafer.get("revenue") / tsm_total * 100.0, 1e-9),
+          str(tsm_wafer))
+
+    order_conn = get_connection()
+    try:
+        raw_kpis = [dict(row) for row in order_conn.execute(
+            "SELECT * FROM segment_kpis WHERE ticker='ASML'"
+        ).fetchall()]
+    finally:
+        order_conn.close()
+    kpi_order = format_operational_kpis(raw_kpis)
+    years = [column for column in kpi_order.columns if column.startswith("FY ")]
+    check("KPI pivot: fiscal years ascending, rows sorted by segment/KPI",
+          years == sorted(years)
+          and list(kpi_order["กลุ่มธุรกิจ"]) == sorted(kpi_order["กลุ่มธุรกิจ"].tolist())
+          and list(kpi_order["ตัวชี้วัด (KPI)"]) == sorted(kpi_order["ตัวชี้วัด (KPI)"].tolist()),
+          f"years={years}")
+
+    ifrs_conn = get_connection()
+    try:
+        def latest_cf(ticker, item):
+            return ifrs_conn.execute(
+                "SELECT value_usd, source_tag FROM canonical_financials"
+                " WHERE ticker=? AND statement_type='CF' AND line_item=?"
+                " AND period_type='Y' AND value_usd IS NOT NULL"
+                " ORDER BY period_end_date DESC LIMIT 1", (ticker, item)
+            ).fetchone()
+        tsm_div = latest_cf("TSM", "dividends_paid")
+        tsm_buy = latest_cf("TSM", "buybacks")
+        asml_div = latest_cf("ASML", "dividends_paid")
+        asml_buy = latest_cf("ASML", "buybacks")
+        nok_div = latest_cf("NOK", "dividends_paid")
+        nok_buy = latest_cf("NOK", "buybacks")
+        mufg_div = latest_cf("MUFG", "dividends_paid")
+        mufg_buy = latest_cf("MUFG", "buybacks")
+    finally:
+        ifrs_conn.close()
+    check("IFRS dividends/buybacks: TSM/ASML/NOK/MUFG มีค่าปีล่าสุด",
+          all(row is not None for row in
+              (tsm_div, tsm_buy, asml_div, asml_buy, nok_div, nok_buy,
+               mufg_div, mufg_buy)),
+          str([tsm_div, asml_div, nok_div, mufg_div]))
+    check("IFRS new tags: TSM buybacks / ASML dividends",
+          tsm_buy is not None and "PaymentsToAcquireOrRedeemEntitysShares" in tsm_buy["source_tag"]
+          and asml_div is not None and asml_div["source_tag"] in
+          {"PaymentsOfOrdinaryDividends", "DividendsCommonStockCash", "DividendsPaid"},
+          str((tsm_buy, asml_div)))
+
+    fin_conn = get_connection()
+    try:
+        arcc_breakdown = compute_financial_income_breakdown(fin_conn, "ARCC")
+        jpm_breakdown = compute_financial_income_breakdown(fin_conn, "JPM")
+    finally:
+        fin_conn.close()
+    check("bank breakdown: ARCC components ไม่มี None ทั้งงวด",
+          bool(arcc_breakdown["components"])
+          and all(row.get("latest_annual") is not None
+                  for row in arcc_breakdown["components"])
+          and arcc_breakdown["nii"] is not None
+          and arcc_breakdown["nim_pct"] is not None,
+          str(arcc_breakdown.get("components")))
+    check("bank breakdown: JPM Income + Fee + NII/NIM",
+          {row["component"] for row in jpm_breakdown["components"]}
+          >= {"Interest Income", "Fee & Other Income"}
+          and jpm_breakdown["nii"] is not None
+          and jpm_breakdown["nim_pct"] is not None
+          and jpm_breakdown["provision_credit_losses"] is not None,
+          str(jpm_breakdown.get("components")))
+    check("bank breakdown: components descending by latest amount",
+          all(
+              [row["latest_annual"] or 0 for row in breakdown["components"]] ==
+              sorted([row["latest_annual"] or 0 for row in breakdown["components"]],
+                     reverse=True)
+              for breakdown in (arcc_breakdown, jpm_breakdown)
+          ), str([row["latest_annual"] for row in jpm_breakdown["components"]]))
+
+    capital_labels = {
+        "asset_light": "Asset Light", "asset_heavy": "Asset Heavy",
+        "bank": "Bank", "reit": "REIT", "utility": "Utility",
+        "insurance": "Insurance", "unclassified": "Unclassified",
+        "special_purpose_vehicle": "Special Purpose Vehicle",
+    }
+    check("format_capital_model: mapping + fallback title case",
+          all(format_capital_model(key) == label
+              for key, label in capital_labels.items())
+          and format_capital_model("") == "N/A",
+          str({key: format_capital_model(key) for key in capital_labels}))
+
+    definitions = get_ratio_definitions("bank")
+    check("ratio definitions: formula/source ครบ",
+          {"Trailing P/E", "EV/EBITDA", "ROIC (%)", "ROIIC 3Y (%)",
+           "FCF Yield (%)", "SBC % of Revenue", "Cash Conversion Cycle (วัน)",
+           "NIM (%)", "ROA (%)", "ROE (%)", "P/B", "Dividend Yield (%)"}
+          <= set(definitions)
+          and all(definitions[key].get("formula") and definitions[key].get("source")
+                  for key in definitions),
+          str(sorted(definitions)))
+
+    ctx_conn = get_connection()
+    try:
+        avgo_context = build_ai_analysis_context(
+            ctx_conn, "AVGO", include_narrative=False
+        )
+        jpm_context = build_ai_analysis_context(
+            ctx_conn, "JPM", include_narrative=False
+        )
+    finally:
+        ctx_conn.close()
+    check("AI context: 4 sections + model ratios + revenue",
+          all(heading in avgo_context for heading in
+              ("## 1) บริษัทและ Capital Model",
+               "## 2) คุณภาพและความถูกแพงตามโมเดล",
+               "## 3) โครงสร้างรายได้และมาร์จิ้น",
+               "## 4) MD&A และ Risk Factors จาก SEC"))
+          and "ROIC" in avgo_context and "Revenue Mix" in avgo_context,
+          avgo_context[:500])
+    check("AI context: bank NII/NIM + Income Composition",
+          "NII" in jpm_context and "NIM" in jpm_context
+          and "Income Composition" in jpm_context
+          and "Provision" in jpm_context,
+          jpm_context[:500])
+    context_conn = get_connection()
+    try:
+        nee_context = build_ai_analysis_context(
+            context_conn, "NEE", include_narrative=False
+        )
+        tsm_context = build_ai_analysis_context(
+            context_conn, "TSM", include_narrative=False
+        )
+    finally:
+        context_conn.close()
+    check("AI context: D&A + company-level EBITDA included",
+          "Company-level EBITDA (USD): 51.59B" in avgo_context
+          and "Depreciation & Amortization (D&A, USD): 8.78B" in avgo_context
+          and "Company-level EBITDA (USD): 15.24B" in nee_context
+          and "Depreciation & Amortization (D&A, USD): 6.58B" in nee_context,
+          str((avgo_context[:500], nee_context[:500])))
+    check("AI context: utility WACC/CapEx read-only context + disabled DCF",
+          "WACC (read-only audit): 6.37%" in nee_context
+          and "K_e (Cost of Equity): 7.82%" in nee_context
+          and "K_d (Cost of Debt): 4.31%" in nee_context
+          and "Adjusted FCFF Normalized 3Y (USD, read-only): -9.00B" in nee_context
+          and "CapEx FY latest (USD): 24.61B" in nee_context
+          and "DCF Fair Value: N/A (MODEL_NOT_MEANINGFUL" in nee_context,
+          nee_context[:1500])
+    check("AI context: segment revenue converted to USD",
+          "Wafer: 107.45B USD" in tsm_context
+          and "3,272.55B" not in tsm_context
+          and "Revenue Mix" in tsm_context,
+          tsm_context[:1500])
+    check("AI context: technical indicators section from market_daily SQLite",
+          "### Technical Indicators (Yahoo Finance — Display-Only)" in avgo_context
+          and "Technical As-Of Date: 2026-12-11" in avgo_context
+          and "Close: 350.80" in avgo_context
+          and "EMA 200: 356.76" in avgo_context
+          and "Close vs EMA 200 (%): -1.67%" in avgo_context
+          and "RSI 14: 57.41" in avgo_context
+          and "MACD Line: -1.58" in avgo_context
+          and "MACD Signal: -3.53" in avgo_context
+          and "MACD Histogram: 1.96" in avgo_context
+          and "Volume Latest: 59.56M" in avgo_context
+          and "Volume 20D Avg: 32.33M" in avgo_context
+          and "Volume Ratio: 1.84x" in avgo_context
+          and "Candlestick Summary: Date=2026-12-11" in avgo_context
+          and "Direction=Bullish" in avgo_context,
+          avgo_context[avgo_context.find("### Technical Indicators"):
+                        avgo_context.find("### Technical Indicators") + 1400])
+    check("AI context: Yahoo Dividend History section + SEC payout metrics",
+          "### Dividend History & Yield (Yahoo Finance — Display-Only, 10Y)"
+          in avgo_context
+          and "SEC dividend_years: 10" in avgo_context
+          and "SEC net_income_payout_pct: 48.18%" in avgo_context
+          and "SEC fcf_payout_pct: 41.40%" in avgo_context
+          and "Yahoo Dividend Yield: 0.82%" in avgo_context
+          and "Yahoo 5Y Avg Yield: 1.21%" in avgo_context
+          and "Yahoo Ex-Dividend Date: 2026-12-21" in avgo_context
+          and "Yahoo 10Y Cumulative DPS" in avgo_context
+          and "Pay Date: N/A" in avgo_context
+          and "display-only" in avgo_context.lower(),
+          avgo_context[avgo_context.find("### Dividend History"):
+                        avgo_context.find("### Dividend History") + 1800])
+    check("AI context: exact Fair Value dollar fields + buy-zone thresholds",
+          "DCF Fair Value: 127.26" in avgo_context
+          and "Model DCF: 125.20" in avgo_context
+          and "Relative / DDM Fair Value: 122.26" in avgo_context
+          and "Benjamin Graham Fair Value: 140.48" in avgo_context
+          and "Graham Revised: 220.76" in avgo_context
+          and "Target Buy Price / Buy Zone thresholds:" in avgo_context
+          and "Base Fair Value 127.26" in avgo_context
+          and "DCF Fair Value: N/A (MODEL_NOT_MEANINGFUL" in nee_context
+          and "Relative / DDM Fair Value: 41.44" in nee_context,
+          avgo_context[avgo_context.find("- DCF Fair Value"):
+                        avgo_context.find("- DCF Fair Value") + 1100])
+    check("AI context: multi-year financial performance table rows",
+          "### Multi-Year Financial Performance (SQLite, USD)" in avgo_context
+          and all(header in avgo_context for header in (
+              "Period End", "Revenue", "Gross Profit & Margin %",
+              "Operating Income & Margin %", "Net Income & Margin %",
+              "Diluted EPS", "Operating Cash Flow (CFO)", "Capex",
+              "Real FCF", "Total Debt", "Cash & Equivalents",
+              "Total Stockholders' Equity", "ROIC / ROE",
+          ))
+          and "| FY2025 | 2025-11-02 | 63.89B | 43.29B (67.77%) | 25.48B (39.89%) | 23.13B (36.20%) | 4.77 | 27.54B | 623.00M | 26.91B | 65.14B | 16.18B | 81.29B | 19.91% / 28.45% |" in avgo_context
+          and "| FY2024 | 2024-11-03 | 51.57B | 32.51B (63.03%) |" in avgo_context,
+          avgo_context[avgo_context.find("### Multi-Year"):
+                        avgo_context.find("### Multi-Year") + 1400])
+    news_conn = get_connection()
+    try:
+        news_context = build_ai_analysis_context(
+            news_conn, "AVGO", include_narrative=False,
+            cached_news=[
+                {"date": "2026-12-01", "title": "AVGO launches new AI ASIC",
+                 "source": "Yahoo Finance"},
+                {"date": "2026-11-30", "title": "AVGO 8-K results",
+                 "source": "SEC Form 8-K"},
+            ],
+        )
+    finally:
+        news_conn.close()
+    check("AI context: cached news injected under Latest News & Form 8-K",
+          "### Latest News & Form 8-K" in news_context
+          and "2026-12-01 | AVGO launches new AI ASIC (Yahoo Finance)"
+          in news_context
+          and "2026-11-30 | AVGO 8-K results (SEC Form 8-K)" in news_context
+          and "Cached News: N/A" in avgo_context,
+          news_context[news_context.find("### Latest News"):
+                         news_context.find("### Latest News") + 400])
+    import src.sec_text as sec_text_module
+    _orig_extract = sec_text_module.extract_filing_narrative
+    try:
+        sec_text_module.extract_filing_narrative = lambda _ticker: {
+            "form_type": "10-K", "accession_number": "0000-00-000000",
+            "period_end": "2025-12-31",
+            "mda": "M" * 20000, "risk_factors": "R" * 20000,
+        }
+        cap_conn = get_connection()
+        try:
+            capped_context = build_ai_analysis_context(
+                cap_conn, "AVGO", include_narrative=True
+            )
+        finally:
+            cap_conn.close()
+    finally:
+        sec_text_module.extract_filing_narrative = _orig_extract
+    cap_marker = "## 4) MD&A และ Risk Factors จาก SEC"
+    cap_block = (
+        capped_context.split(cap_marker, 1)[1].split("\n", 2)[2]
+        if cap_marker in capped_context else ""
+    )
+    check("AI context: SEC narrative block capped to 12,000 chars",
+          "M" * 20000 not in capped_context
+          and "R" * 20000 not in capped_context
+          and len(cap_block) <= 12000
+          and "ตัดข้อความ SEC" in cap_block,
+          str(len(cap_block)))
+
+    tech_index = pd.date_range("2025-01-01", periods=260, freq="B")
+    tech_close = pd.Series(
+        [100.0 + i * 0.5 + (i % 7) * 0.1 for i in range(260)],
+        index=tech_index,
+    )
+    tech_frame = pd.DataFrame({
+        "Open": tech_close - 0.25,
+        "High": tech_close + 1.0,
+        "Low": tech_close - 1.0,
+        "Close": tech_close,
+        "Volume": [1_000_000.0 + i * 1_000.0 for i in range(260)],
+    }, index=tech_index)
+    tech = _compute_technical_indicators(tech_frame)
+    expected_ema = tech_close.ewm(span=200, adjust=False).mean().iloc[-1]
+    expected_macd_series = (
+        tech_close.ewm(span=12, adjust=False).mean()
+        - tech_close.ewm(span=26, adjust=False).mean()
+    )
+    expected_signal = expected_macd_series.ewm(span=9, adjust=False).mean().iloc[-1]
+    expected_hist = expected_macd_series.iloc[-1] - expected_signal
+    expected_vol_avg = tech_frame["Volume"].rolling(20).mean().iloc[-1]
+    delta = tech_close.diff()
+    avg_gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]
+    avg_loss = (-delta).clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]
+    expected_rsi = 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+    check("technical indicators math: EMA200/RSI14/MACD/Volume/Candle",
+          close(tech["ema_200"], expected_ema, 1e-9)
+          and close(tech["price_vs_ema200_pct"],
+                    (tech_close.iloc[-1] - expected_ema) / expected_ema * 100.0, 1e-9)
+          and close(tech["rsi_14"], expected_rsi, 1e-9)
+          and close(tech["macd_line"], expected_macd_series.iloc[-1], 1e-9)
+          and close(tech["macd_signal"], expected_signal, 1e-9)
+          and close(tech["macd_hist"], expected_hist, 1e-9)
+          and close(tech["volume_latest"], tech_frame["Volume"].iloc[-1], 1e-9)
+          and close(tech["volume_avg_20d"], expected_vol_avg, 1e-9)
+          and close(tech["volume_ratio"],
+                    tech_frame["Volume"].iloc[-1] / expected_vol_avg, 1e-9)
+          and tech["tech_as_of_date"] == tech_index[-1].date().isoformat()
+          and "Date=" in tech["candle_summary"]
+          and "Open=" in tech["candle_summary"]
+          and "High=" in tech["candle_summary"]
+          and "Low=" in tech["candle_summary"]
+          and "Close=" in tech["candle_summary"]
+          and "1D=" in tech["candle_summary"]
+          and "5D=" in tech["candle_summary"]
+          and "Body=" in tech["candle_summary"]
+          and "UpperWick=" in tech["candle_summary"]
+          and "LowerWick=" in tech["candle_summary"]
+          and "Direction=Bullish" in tech["candle_summary"],
+          str(tech))
+    short_tech = _compute_technical_indicators(tech_frame.iloc[:100])
+    check("technical indicators: EMA200 None when <200 bars",
+          short_tech["ema_200"] is None
+          and short_tech["price_vs_ema200_pct"] is None,
+          str(short_tech))
+
+    nee = value_stock("NEE")
+    nee_norm = calculate_dcf_fair_value("NEE", mode="normalized_3y")
+    nee_ttm = calculate_dcf_fair_value("NEE", mode="ttm")
+    nee_audit = nee_norm.get("audit") or {}
+    check("NEE utility: DCF Fair Value disabled + read-only WACC/FCFF audit",
+          nee.dcf_value is None
+          and nee.notes.get("dcf_value") == "MODEL_NOT_MEANINGFUL"
+          and nee.dcf_assumptions.get("rf") is not None
+          and nee.dcf_assumptions.get("beta") is not None
+          and nee.dcf_assumptions.get("erp") is not None
+          and nee_norm.get("base_fcf") is not None
+          and nee_norm["base_fcf"] < 0
+          and close(nee_norm["base_fcf"], -8_999_871_512.887905, 1e-6)
+          and close(nee_norm.get("wacc_pct"), 6.367390457620998, 1e-5)
+          and close(nee_norm.get("ke_pct"), 7.822999897003173, 1e-5)
+          and close(nee_norm.get("kd_pct"), 4.310279809940417, 1e-5)
+          and nee_norm.get("fair_value") is None
+          and all(row.get("fair_value") is None
+                  and row.get("reason") == "MODEL_NOT_MEANINGFUL"
+                  for row in nee_norm.get("scenarios", []))
+          and nee_audit.get("base_fcf") is not None
+          and nee_audit["base_fcf"] < 0
+          and nee_audit.get("wacc") is not None
+          and nee_audit.get("ke") is not None
+          and nee_audit.get("kd") is not None
+          and nee_ttm.get("base_fcf") is not None
+          and nee_ttm["base_fcf"] < 0
+          and nee_ttm.get("fair_value") is None,
+          str((nee.dcf_value, nee.notes, nee.dcf_assumptions,
+               nee_norm.get("wacc_pct"), nee_norm.get("fair_value"), nee_audit.get("base_fcf"))))
+
+    check("Ranking: ไม่รู้จัก criterion → ValueError",
+          _raises(lambda: rank_stocks("not_a_criterion")))
+
+    print("\n=== RESULT ===")
+    if failures:
+        print(f"FAILED — {len(failures)}/{checks} checks ล้มเหลว")
+        for name in failures:
+            print(f"  - {name}")
+        return 1
+    print(f"PASS — {checks}/{checks} checks | {company_count} tickers in ranking | P/E, PEG, DCF, Graham, MOS, ranking")
+    return 0
+
+
+def _raises(func) -> bool:
+    try:
+        func()
+    except ValueError:
+        return True
+    except Exception:
+        return False
+    return False
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

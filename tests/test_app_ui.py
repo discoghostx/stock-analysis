@@ -1,0 +1,2056 @@
+#!/usr/bin/env python
+"""Step 6 — Streamlit UI smoke test (import / syntax / data-prep functions).
+
+รัน:  python tests/test_app_ui.py
+
+ไม่เปิด Streamlit server — ทดสอบเฉพาะ:
+- `src/app.py` compile ได้
+- import module ได้โดยไม่รัน UI
+- ฟังก์ชันเตรียมข้อมูล (cached) อ่าน SQL จริงและคืน shape ที่คาดหวัง
+- valuation wrapper / ranking ของ UI ใช้ calc_engine ได้
+- edge cases: GFS forward PEG = None, JPM DCF = None, FINANCIAL CF warning
+
+Exit code 0 = ผ่านทั้งหมด
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import py_compile
+import io
+import re
+import sqlite3
+import sys
+import tempfile
+import time
+import types
+from datetime import date
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from PIL import Image
+
+# AppTest ต้องไม่ยิง yfinance สำหรับกราฟราคา/ข้อมูลตลาด
+os.environ.setdefault("STOCK_APP_SKIP_PRICE_CHART", "1")
+os.environ.setdefault("STOCK_APP_SKIP_YAHOO_SNAPSHOT", "1")
+os.environ.setdefault("STOCK_APP_SKIP_PRICE_HISTORY", "1")
+os.environ.setdefault("STOCK_APP_SKIP_NEWS", "1")
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+logging.getLogger("streamlit").setLevel(logging.ERROR)
+logging.getLogger("streamlit.runtime.caching.cache_data_api").setLevel(logging.ERROR)
+
+import src.app as app  # noqa: E402
+import src.ingestor as ingestor  # noqa: E402
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+failures: list[str] = []
+checks = 0
+
+
+def check(name: str, condition: bool, detail: str = "") -> None:
+    global checks
+    checks += 1
+    if condition:
+        print(f"  PASS  {name}")
+    else:
+        print(f"  FAIL  {name}" + (f"  [{detail}]" if detail else ""))
+        failures.append(name)
+
+
+def close(left, right, tol: float = 1e-6) -> bool:
+    if left is None or right is None:
+        return left is right
+    return abs(left - right) <= tol * max(1.0, abs(left), abs(right))
+
+
+def main() -> int:
+    print("=== Step 6 — Streamlit UI smoke test ===")
+
+    # ---------------------------------------------------------------- syntax
+    try:
+        py_compile.compile(str(ROOT / "src" / "app.py"), doraise=True)
+        check("py_compile src/app.py", True)
+    except py_compile.PyCompileError as exc:
+        check("py_compile src/app.py", False, str(exc))
+
+    check("import src.app สำเร็จ", hasattr(app, "main"))
+    check("มีฟังก์ชัน cache (มี .clear)", hasattr(app.load_companies, "clear"))
+
+    # ---------------------------------------------------------------- data
+    companies = app.load_companies()
+    tickers = [row["ticker"] for row in companies]
+    print(f"companies: {tickers}")
+    check("companies: มี 4 ticker จาก Step 4",
+          {"AVGO", "TSM", "GFS", "JPM"} <= set(tickers), str(tickers))
+    check("companies: เรียงตาม ticker", tickers == sorted(tickers))
+    logo_dir = ROOT / "data" / "logos"
+    check("logos: มีไฟล์ PNG ครบ 4 ticker",
+          all((logo_dir / f"{ticker}.png").exists()
+              and (logo_dir / f"{ticker}.png").stat().st_size > 0
+              for ticker in tickers),
+          str(sorted(path.name for path in logo_dir.glob("*.png"))) if logo_dir.exists() else "missing")
+    valid_logos = [ticker for ticker in tickers if app.logo_bytes(ticker)]
+    check("logos: app.logo_bytes ใช้ไฟล์คุณภาพ >=48px (อย่างน้อย 3 ตัว)",
+          len(valid_logos) >= 3, str(valid_logos))
+
+    macro = app.load_latest_macro()
+    required = {"GSPC", "IXIC", "GOLD", "BTC", "VIX", "DGS10", "AAA", "FEAR_GREED"}
+    check("macro: 8 series หลักมีค่า", required <= set(macro), str(sorted(macro)))
+    check("macro: VIX มีค่าและมีประวัติ > 1 จุด",
+          macro.get("VIX") is not None and macro["VIX"].get("value") is not None
+          and len(app.load_macro_history("VIX")) > 1,
+          str(macro.get("VIX")))
+    check("macro: Fear & Greed มีค่า (ไม่เป็น N/A)",
+          macro.get("FEAR_GREED") is not None
+          and macro["FEAR_GREED"].get("value") is not None,
+          str(macro.get("FEAR_GREED")))
+    fear_history = app.load_macro_history("FEAR_GREED")
+    check("macro: Fear & Greed มีประวัติมากกว่า 1 จุด",
+          len(fear_history) > 1, str(len(fear_history)))
+
+    check("macro: BTC (USD) มีค่าและมี OHLC > 1 จุด",
+          macro.get("BTC") is not None and macro["BTC"].get("value") is not None
+          and len(app.load_macro_ohlc("BTC")) > 1,
+          str(macro.get("BTC")))
+    check("Macro history: แสดงเฉพาะ 6 สินทรัพย์หลัก",
+          [card[0] for card in app.MACRO_HISTORY_CARDS] ==
+          ["GSPC", "IXIC", "GOLD", "BTC", "DGS10", "AAA"],
+          str(app.MACRO_HISTORY_CARDS))
+    gspc_ohlc = app.load_macro_ohlc("GSPC")
+    gspc_fig = app.build_macro_candlestick_figure(
+        gspc_ohlc, "GSPC", [20, 50, 200], 90
+    )
+    check("Macro Plotly: Candlestick + EMA 20/50/200 + height 300",
+          gspc_fig is not None
+          and gspc_fig.data[0].type == "candlestick"
+          and sum(trace.type == "scatter" for trace in gspc_fig.data) == 3
+          and gspc_fig.layout.height == 300,
+          str([trace.type for trace in gspc_fig.data]) if gspc_fig else "None")
+    check("Macro Plotly: สีเขียว/แดง + hover dark + ทศนิยม 2",
+          gspc_fig is not None
+          and gspc_fig.data[0].increasing.line.color == "#26A69A"
+          and gspc_fig.data[0].decreasing.line.color == "#EF5350"
+          and gspc_fig.layout.hoverlabel.bgcolor == "#161B22"
+          and "%{close:,.2f}" in gspc_fig.data[0].hovertemplate)
+    check("Macro Plotly: y-range ไม่เริ่ม 0",
+          gspc_fig is not None and gspc_fig.layout.yaxis.range[0] > 0,
+          str(gspc_fig.layout.yaxis.range) if gspc_fig is not None else "None")
+    btc_fig = app.build_macro_candlestick_figure(
+        app.load_macro_ohlc("BTC"), "BTC", [20], 90
+    )
+    check("Macro Plotly: rangebreaks เฉพาะหุ้น (GSPC มี / BTC ไม่มี)",
+          bool(getattr(gspc_fig.layout.xaxis, "rangebreaks", ()))
+          and not bool(getattr(btc_fig.layout.xaxis, "rangebreaks", ()))
+          if btc_fig is not None else False)
+    check("Fear & Greed rating ตามโซน",
+          app.fear_greed_rating(24.46) == "Extreme Fear"
+          and app.fear_greed_rating(30) == "Fear"
+          and app.fear_greed_rating(50) == "Neutral"
+          and app.fear_greed_rating(60) == "Greed"
+          and app.fear_greed_rating(80) == "Extreme Greed")
+    check("VIX rating ตามโซน",
+          app.vix_rating(10) == "Low Vol"
+          and app.vix_rating(18) == "Normal"
+          and app.vix_rating(25) == "Elevated"
+          and app.vix_rating(35) == "High Fear"
+          and app.vix_rating(45) == "Panic"
+          and app.vix_rating(55) == "Panic")
+    fear_gauge = app.build_sentiment_gauge(
+        24.46, "Fear & Greed Index", app.FEAR_GREED_ZONES, 100
+    )
+    vix_gauge = app.build_sentiment_gauge(
+        55, "VIX Volatility Index", app.VIX_ZONES, 50
+    )
+    check("Gauge: Indicator + 5 zones + needle + labels",
+          fear_gauge is not None
+          and fear_gauge.data[0].type == "indicator"
+          and len(fear_gauge.data[0].gauge.steps) == 5
+          and any(shape.type == "line" for shape in fear_gauge.layout.shapes)
+          and len(fear_gauge.layout.annotations) == 5)
+    check("Gauge: VIX >50 เข็มชี้สุดขวา",
+          vix_gauge is not None
+          and any(
+              shape.type == "line" and shape.x1 <= 0.84
+              for shape in vix_gauge.layout.shapes
+          ))
+    delta_text, delta_window = app.macro_delta(
+        app.load_macro_history("VIX"), "index"
+    )
+    check("Macro delta: ทศนิยม 2 ตำแหน่ง + ช่วงวันที่",
+          delta_text is not None and re.match(r"^[+-]\d+\.\d{2}$", delta_text)
+          and delta_window is not None and "→" in delta_window,
+          f"{delta_text} | {delta_window}")
+    check("format_metric(None) = 'N/A'", app.format_metric(None) == "N/A")
+
+    history = app.load_macro_history("GSPC")
+    check("macro history: GSPC เป็น DataFrame และมี date/value",
+          not history.empty and {"observation_date", "value", "date"} <= set(history.columns),
+          str(list(history.columns)))
+
+    # ---------------------------------------------------------------- badges
+    tsm = app.load_ticker_badges("TSM")
+    jpm = app.load_ticker_badges("JPM")
+    gfs = app.load_ticker_badges("GFS")
+    check("badges TSM: ADR / TWD / ratio 5",
+          tsm["security_type"] == "ADR" and tsm["reporting_currency"] == "TWD"
+          and close(tsm["adr_ratio"], 5.0), str(tsm))
+    check("badges TSM: มี flag 6K_HTML_UNAUDITED (จาก sec_filings)",
+          "6K_HTML_UNAUDITED" in tsm["quality_flags"], str(tsm))
+    check("badges JPM: capital_model = bank", jpm["capital_model"] == "bank")
+    check("badges GFS: reporting currency USD", gfs["reporting_currency"] == "USD")
+
+    # ------------------------------------------------------------- statements
+    is_data = app.load_statement("AVGO", "IS")
+    check("IS AVGO: has_data + ตารางมีแถว", is_data["has_data"] and len(is_data["table"]) >= 5)
+    check("IS AVGO: กราฟ Revenue / Operating Income / Net Income",
+          {"Revenue", "Operating Income", "Net Income"} <= set(is_data["chart"].columns),
+          str(list(is_data["chart"].columns)))
+
+    bs_data = app.load_statement("AVGO", "BS")
+    check("BS AVGO: กราฟ Cash & ST Inv / Total Debt / Equity",
+          {"Cash & ST Inv", "Total Debt", "Stockholders' Equity"} <= set(bs_data["chart"].columns),
+          str(list(bs_data["chart"].columns)))
+
+    cf_data = app.load_statement("AVGO", "CF")
+    check("CF AVGO: กราฟ OCF / CapEx / FCF",
+          {"Operating Cash Flow", "CapEx", "Free Cash Flow"} <= set(cf_data["chart"].columns),
+          str(list(cf_data["chart"].columns)))
+    cf_annual = app.load_statement("AVGO", "CF", "annual")
+    check("CF annual: SBC / Real FCF / SBC % rows",
+          {"Stock-Based Compensation (SBC)", "Real FCF (FCF - SBC)",
+           "SBC % of Revenue"} <= set(cf_annual["table"].index),
+          str(list(cf_annual["table"].index)))
+    cf_da_row = cf_annual["table"].loc["Depreciation & Amortization"]
+    cf_tsm_row = app.load_statement("TSM", "CF", "annual")["table"].loc["Depreciation & Amortization"]
+    check("CF annual: D&A row USD Millions + missing as '-'",
+          "Depreciation & Amortization" in cf_annual["table"].index
+          and "8,775.00" in {str(value) for value in cf_da_row}
+          and "-" in {str(value) for value in cf_tsm_row},
+          str((list(cf_da_row)[-3:], list(cf_tsm_row)[:3])))
+
+    cf_jpm = app.load_statement("JPM", "CF")
+    check("CF JPM: มีคำเตือน FINANCIAL model",
+          any("FINANCIAL" in warning for warning in cf_jpm["warnings"]),
+          str(cf_jpm["warnings"]))
+
+    # vertical annual + quarterly sections (v0.8.0)
+    is_annual = app.load_statement("AVGO", "IS", "annual")
+    is_quarter = app.load_statement("AVGO", "IS", "quarterly")
+    header_pattern = re.compile(r"^\d{4}-\d{2}-\d{2} \((10-K|10-Q|20-F|6-K\*)\)$")
+    annual_value_columns = [
+        column for column in is_annual["table"].columns
+        if column not in ("3Y CAGR", "5Y CAGR")
+    ]
+    check("IS AVGO annual: หัวคอลัมน์ = วันที่ปิดงวด + ประเภทเอกสาร",
+          all(header_pattern.match(column) for column in annual_value_columns),
+          str(list(is_annual["table"].columns)))
+    check("IS AVGO annual: เอกสารเป็น 10-K",
+          all(column.endswith("(10-K)") for column in annual_value_columns),
+          str(list(is_annual["table"].columns)))
+    check("IS AVGO annual: คอลัมน์ 3Y/5Y CAGR ต่อท้าย",
+          list(is_annual["table"].columns[-2:]) == ["3Y CAGR", "5Y CAGR"]
+          and is_annual["table"]["3Y CAGR"].notna().any(),
+          str(list(is_annual["table"].columns[-2:])))
+    check("IS AVGO quarterly: มี 10-Q และไม่มี suffix (Y)/(Q)",
+          any(column.endswith("(10-Q)") for column in is_quarter["table"].columns)
+          and not any(column.endswith(("(Y)", "(Q)")) for column in is_quarter["table"].columns),
+          str(list(is_quarter["table"].columns)))
+    check("IS AVGO: annual มีอย่างน้อย 8 ปี", len(is_annual["table"].columns) >= 8,
+          str(len(is_annual["table"].columns)))
+    check("IS AVGO: annual/quarterly เป็นคนละชุดข้อมูล",
+          list(is_annual["table"].columns) != list(is_quarter["table"].columns))
+    quarter_forms = [column.rsplit("(", 1)[-1].rstrip(")") for column in is_quarter["table"].columns]
+    check("IS AVGO quarterly: เฉพาะ 10-Q / 6-K (ห้าม 10-K/20-F)",
+          bool(quarter_forms)
+          and all(form.split("*")[0] in ("10-Q", "6-K") for form in quarter_forms),
+          str(quarter_forms))
+
+    split_factors = app.load_split_factors("AVGO")
+    check("split: canonical ปรับฐานแล้วและไม่ double-adjust",
+          split_factors.get(2021, 1.0) == 1.0, str(split_factors))
+    check("split: Diluted EPS ปี 2021 ปรับฐานเป็น 1.50",
+          "2021-10-31 (10-K)" in is_annual["table"].columns
+          and is_annual["table"].loc["Diluted EPS", "2021-10-31 (10-K)"] == "1.50",
+          str(is_annual["table"].loc["Diluted EPS"] if "Diluted EPS" in is_annual["table"].index else "missing"))
+    conn = app.get_connection()
+    try:
+        q4_rows = {
+            (row["ticker"], row["line_item"], row["fiscal_year"]): row
+            for row in conn.execute(
+                "SELECT ticker, fiscal_year, line_item, value_local, quality_flags"
+                " FROM canonical_financials WHERE ticker IN ('AVGO','NVDA')"
+                " AND period_type='Q' AND de_cumulation='Q4_DERIVED'"
+                " AND line_item IN ('shares_diluted_wa','eps_diluted')"
+                " AND value_local IS NOT NULL"
+            )
+        }
+    finally:
+        conn.close()
+    check("Q4 Derived: AVGO/NVDA ไม่มี shares/EPS ติดลบ",
+          all(float(row["value_local"]) > 0 for row in q4_rows.values())
+          and len(q4_rows) >= 4,
+          str({k: v["value_local"] for k, v in q4_rows.items()}))
+    share_trend = app.load_share_trend("AVGO")
+    check("share trend: Adjusted Shares + Buybacks",
+          not share_trend.empty
+          and "Diluted Shares (Split-Adjusted)" in share_trend.columns
+          and "Share Buybacks (USD Millions)" in share_trend.columns)
+    check("TTM label: Rolling 4Q",
+          app.load_ttm_label("AVGO").startswith("อิง Rolling 4Q: Q")
+          and "–" in app.load_ttm_label("AVGO"),
+          app.load_ttm_label("AVGO"))
+    check("TTM label: FY_PROXY (TSM/ASML/NOK)",
+          app.load_ttm_label("TSM").startswith("อิงงบรายปีล่าสุด (FY Proxy):")
+          and app.load_ttm_label("ASML").startswith("อิงงบรายปีล่าสุด (FY Proxy):")
+          and app.load_ttm_label("NOK").startswith("อิงงบรายปีล่าสุด (FY Proxy):"),
+          str({t: app.load_ttm_label(t) for t in ("TSM", "ASML", "NOK")}))
+
+    check("Diluted EPS: แสดงเป็น USD/หุ้น (ไม่ถูกหาร 1,000,000)",
+          "Diluted EPS" in is_annual["table"].index
+          and any(
+              value != "-" and abs(float(value.replace(",", ""))) < 1000
+              for value in is_annual["table"].loc["Diluted EPS"]
+          ),
+          str(is_annual["table"].loc["Diluted EPS"].to_dict())
+          if "Diluted EPS" in is_annual["table"].index else "missing row")
+    value_frame = is_annual["table"].drop(columns=["3Y CAGR", "5Y CAGR"], errors="ignore")
+    check("ตัวเลขงบ: ทุกช่องเป็นทศนิยม 2 ตำแหน่งหรือ '-'",
+          all(
+              value == "-" or re.match(r"^-?\d{1,3}(,\d{3})*\.\d{2}$", str(value))
+              for value in value_frame.to_numpy().ravel()
+          ))
+
+    tsm_quarter = app.load_statement("TSM", "IS", "quarterly")
+    check("TSM: quarterly มีคอลัมน์ 6-K* จาก HTML reader",
+          tsm_quarter["has_data"]
+          and any(column.endswith("(6-K*)") for column in tsm_quarter["table"].columns),
+          str(list(tsm_quarter["table"].columns)) if tsm_quarter["has_data"] else str(tsm_quarter["warnings"]))
+
+    quarterly_all = app.load_statement("TSM", "IS", "quarterly", quarters=None)
+    quarterly_4 = app.load_statement("TSM", "IS", "quarterly", quarters=4)
+    check("ช่วงเวลารายไตรมาส: 4 ไตรมาส มีคอลัมน์ <= ทั้งหมด",
+          len(quarterly_4["table"].columns) <= min(4, len(quarterly_all["table"].columns)),
+          f"4q={len(quarterly_4['table'].columns)} all={len(quarterly_all['table'].columns)}")
+
+    check("6-K Q4 bug: ไม่มียอดสะสมทั้งปีปนในตารางรายไตรมาส (TSM 2025-12-31)",
+          "2025-12-31 (6-K*)" not in quarterly_all["table"].columns,
+          str(list(quarterly_all["table"].columns)))
+    revenue_values = [
+        float(value.replace(",", ""))
+        for value in quarterly_all["table"].loc["Revenue"]
+        if value != "-"
+    ]
+    check("6-K Q4 bug: รายได้รายไตรมาสไม่ใช่ยอดปี (ทุกค่า < 60,000 USD M)",
+          bool(revenue_values) and max(revenue_values) < 60_000,
+          str(revenue_values))
+
+    # -------------------------------------------------------------- valuation
+    default = app.cached_default_valuation("AVGO")
+    check("valuation default AVGO: คำนวณได้",
+          default is not None and default["trailing_pe"] is not None)
+    check("valuation default AVGO: trailing P/E ตรงกับ price / ttm_eps",
+          close(default["trailing_pe"], default["price"] / default["ttm_eps"]))
+
+    custom = app.cached_valuation("AVGO", 10.0, 2.5, 9.0, 5, 5.0)
+    check("valuation slider AVGO: คำนวณใหม่ได้",
+          custom is not None and custom["dcf_value"] is not None)
+    check("valuation slider AVGO: DCF ต่างจาก default (พารามิเตอร์มีผล)",
+          not close(custom["dcf_value"], default["dcf_value"]))
+    expected_mos = (custom["dcf_value"] - custom["price"]) / custom["dcf_value"] * 100
+    check("valuation slider AVGO: MOS ตรงสูตร",
+          close(custom["margin_of_safety"], expected_mos))
+
+    sensitivity = app.build_dcf_sensitivity_matrix(
+        app.cached_default_valuation("AVGO"), 10.0, 2.5, 9.0, 5
+    )
+    check("DCF sensitivity: matrix 5×5 + labels",
+          sensitivity is not None
+          and sensitivity.shape == (5, 5)
+          and list(sensitivity.index) == ["-1.0%", "-0.5%", "Base", "+0.5%", "+1.0%"]
+          and list(sensitivity.columns) == ["-4.0%", "-2.0%", "Base", "+2.0%", "+4.0%"],
+          str(sensitivity.shape if sensitivity is not None else None))
+    check("DCF sensitivity: ค่า Base ตรงกับ DCF ปัจจุบันโดยประมาณ",
+          sensitivity is not None
+          and sensitivity.loc["Base", "Base"] is not None
+          and close(sensitivity.loc["Base", "Base"], custom["dcf_value"], tol=1e-5),
+          str(sensitivity.loc["Base", "Base"] if sensitivity is not None else None))
+
+    gfs_val = app.cached_default_valuation("GFS")
+    check("valuation GFS: Forward PEG = None (analyst growth NULL)",
+          gfs_val["forward_peg"] is None)
+    jpm_val = app.cached_default_valuation("JPM")
+    check("valuation JPM: DCF = None (bank)", jpm_val["dcf_value"] is None)
+    check("valuation JPM: P/E + Graham ยังมีค่า",
+          jpm_val["trailing_pe"] is not None and jpm_val["graham_value"] is not None)
+
+    model_cards = {
+        "asset_light": [],
+        "asset_heavy": [],
+        "bank": ["NII", "NIM (%)", "ROA (%)", "Provision for Credit Losses"],
+        "insurance": ["NII", "NIM (%)", "ROA (%)", "Premiums Earned",
+                      "Policyholder Benefits & Claims"],
+        "utility": ["OCF Yield (%)", "Interest Coverage (x)", "OCF / Total Debt"],
+        "reit": ["FFO (TTM)", "AFFO (TTM)", "P/FFO", "P/AFFO", "AFFO Payout (%)",
+                 "Net Debt / EBITDA"],
+        "unclassified": [],
+    }
+    for model, expected in model_cards.items():
+        labels = [label for label, _ in app.model_metric_cards({"capital_model": model})]
+        check(f"UI: model cards {model}",
+              set(expected) <= set(labels), str(labels))
+
+    segment_analysis = app.load_segment_analysis("AVGO")
+    check("Revenue deep dive: AVGO segment rows",
+          bool(segment_analysis["rows"])
+          and {"PRODUCT_SERVICE", "SEGMENT", "GEOGRAPHY"} <= set(segment_analysis["dimensions"]),
+          str(segment_analysis["dimensions"]))
+    auto_cards = app.load_product_showcase_cards("AVGO")
+    check("Revenue deep dive: AUTO_SEC product cards",
+          bool(auto_cards) and all(card.get("source") == "AUTO_SEC" for card in auto_cards)
+          and all(card.get("linked_segment_name") for card in auto_cards),
+          str(auto_cards[:2]))
+    auto_kpis = app.load_segment_kpi_rows("AVGO")
+    check("Revenue deep dive: AUTO_SEC RPO/operational KPIs",
+          bool(auto_kpis) and any("Remaining Performance Obligation" in row["kpi_name"]
+                                  for row in auto_kpis)
+          and all(row.get("source") == "AUTO_SEC" for row in auto_kpis),
+          str(auto_kpis[:2]))
+    mix_dimension = next(
+        dim for dim in ("PRODUCT_SERVICE", "SEGMENT")
+        if segment_analysis["revenue_mix"].get(dim, {}).get("rows")
+    )
+    mix_rows = segment_analysis["revenue_mix"][mix_dimension]["rows"]
+    donut = app.build_revenue_mix_donut(mix_rows, mix_dimension)
+    trace = donut.data[0]
+    layout = donut.layout
+    check("Revenue Mix donut: hole/text inside/percent",
+          trace.hole == 0.45 and trace.textposition == "inside"
+          and trace.textinfo == "percent",
+          f"hole={trace.hole} position={trace.textposition} textinfo={trace.textinfo}")
+    check("Revenue Mix donut: uniform text + legend below + height/margin",
+          layout.uniformtext.minsize == 10 and layout.uniformtext.mode == "hide"
+          and layout.legend.orientation == "h"
+          and layout.legend.y == -0.1 and layout.legend.yanchor == "top"
+          and layout.legend.x == 0.5 and layout.legend.xanchor == "center"
+          and layout.height == 480 and layout.margin.t == 40
+          and layout.margin.b == 140 and layout.margin.l == 20
+          and layout.margin.r == 20,
+          "layout mismatch")
+    geo_latest = segment_analysis.get("latest_fy", {}).get("GEOGRAPHY")
+    geo_rows = [row for row in segment_analysis.get("geography", [])
+                if row.get("period_end") == geo_latest]
+    map_data = app.build_geographic_map_data(geo_rows)
+    choropleth = app.build_geographic_choropleth(map_data)
+    map_hover = list(choropleth.data[0].hovertext) if (
+        choropleth is not None and choropleth.data
+        and choropleth.data[0].hovertext is not None
+    ) else []
+    check("Geographic Mix: ISO-3 map + natural earth + hoverable SEC labels",
+          choropleth is not None
+          and choropleth.layout.geo.projection.type == "natural earth"
+          and bool(choropleth.data) and len(choropleth.data[0].locations) > 0
+          and len(map_hover) > 0 and all(label for label in map_hover),
+          f"choropleth labels={len(map_hover)}")
+
+    # ----------------------------------------------- saved assumptions CRUD
+    with tempfile.TemporaryDirectory() as tmp:
+        assump_db = Path(tmp) / "assumptions_ui.db"
+        app.init_db(assump_db)
+        original_get_connection = app.get_connection
+
+        def _assumption_connection():
+            conn = sqlite3.connect(assump_db)
+            conn.row_factory = sqlite3.Row
+            return conn
+
+        app.get_connection = _assumption_connection
+        try:
+            saved = app.save_ticker_assumptions("AVGO", {
+                "discount_rate": 0.09, "dcf_growth_rate": 0.12,
+                "terminal_growth": 0.025, "use_real_fcf": True,
+                "graham_growth_g": 8.0, "target_buy_price": 180.0,
+                "min_mos_pct": 15.0,
+            })
+            check("Saved assumptions: save/load",
+                  saved["ticker"] == "AVGO"
+                  and app.load_ticker_assumptions("AVGO")["use_real_fcf"] == 1
+                  and app.load_all_ticker_assumptions().get("AVGO") is not None,
+                  str(saved))
+            removed = app.reset_ticker_assumptions("AVGO")
+            check("Saved assumptions: reset/delete",
+                  removed and app.load_ticker_assumptions("AVGO") is None)
+        finally:
+            app.get_connection = original_get_connection
+
+    # ---------------------------------------------------------------- ranking
+    company_count = len(companies)
+    adr_count = sum(1 for item in companies if item["security_type"] == "ADR")
+    ranking = app.cached_rank("margin_of_safety")
+    check(f"ranking: {company_count} แถว เรียง 1..{company_count}",
+          len(ranking) == company_count
+          and [row["rank"] for row in ranking] == list(range(1, company_count + 1)),
+          str(len(ranking)))
+    frame = app.ranking_frame(ranking, "margin_of_safety")
+    check("ranking_frame: คอลัมน์ Rank/Ticker/Model + formatted model",
+          {"Rank", "Ticker", "Model"} <= set(frame.columns)
+          and frame[frame["Ticker"] == "JPM"].iloc[0]["Model"] == "Bank")
+
+    full_rows = app.ranking_full_rows("Quality (%)", "ทั้งหมด", "ทั้งหมด")
+    required_columns = {
+        "Ticker", "Capital Model", "Close Price", "Target Buy", "ห่างจากเป้า (%)",
+        "Quality (%)", "Quality Grade", "Valuation (%)", "Valuation Grade",
+        "ROIC (%)", "EV/EBITDA", "FCF Yield (%)", "Div Yield (%)", "DCF MoS (%)",
+        "DCF Verdict", "Graham Verdict", "สถานะเข้าซื้อ",
+    }
+    check("Stock Ranking: มีคอลัมน์ครบตามสเปก Phase 2",
+          bool(full_rows) and required_columns <= set(full_rows[0]), str(full_rows[:1]))
+    check(f"Stock Ranking: filter Security Type = ADR ({adr_count})",
+          len(app.ranking_full_rows("Quality (%)", "ทั้งหมด", "ADR")) == adr_count)
+    bank_count = sum(1 for item in companies if item["capital_model"] == "bank")
+    check(f"Stock Ranking: filter Capital Model = bank ({bank_count})",
+          len(app.ranking_full_rows("Quality (%)", "bank", "ทั้งหมด")) == bank_count)
+    check("Stock Ranking: ครบทุก ticker ใน DB",
+          {row["Ticker"] for row in full_rows} == {item["ticker"] for item in companies},
+          str(sorted(row["Ticker"] for row in full_rows)))
+    check("Stock Ranking: ทุกช่อง None → '-'",
+          all(
+              value not in (None, "nan", "None")
+              for row in full_rows
+              for value in row.values()
+          ))
+
+    for criterion in ("roic", "roe", "forward_pe", "trailing_pe", "trailing_peg", "forward_peg"):
+        rows = app.cached_rank(criterion)
+        check(f"ranking criterion '{criterion}': ครบ {company_count} แถว",
+              len(rows) == company_count, str(len(rows)))
+
+    # ------------------------------------------------ Yahoo snapshot (mock)
+    class FakeYahooTicker:
+        info = {
+            "sector": "Technology",
+            "industry": "Semiconductors",
+            "currentPrice": 123.45,
+            "previousClose": 120.00,
+            "fiftyTwoWeekLow": 80.0,
+            "fiftyTwoWeekHigh": 150.0,
+            "marketCap": 1_720_000_000_000,
+            "beta": 1.5,
+            "dividendYield": 0.01,
+            "targetMeanPrice": 140.0,
+            "targetLowPrice": 110.0,
+            "targetHighPrice": 175.0,
+            "recommendationKey": "buy",
+            "numberOfAnalystOpinions": 32,
+            "dividendRate": 2.36,
+            "fiveYearAvgDividendYield": 2.5,
+            "exDividendDate": pd.Timestamp("2026-12-21"),
+            "mostRecentQuarter": pd.Timestamp("2026-09-30"),
+        }
+
+        @property
+        def fast_info(self):
+            return {}
+
+        @property
+        def calendar(self):
+            return {"Earnings Date": [date(2026, 12, 20)]}
+
+        def get_earnings_dates(self, limit=8):
+            index = pd.to_datetime(["2026-09-30", "2026-12-20", "2027-01-28"])
+            return pd.DataFrame(
+                {"Reported EPS": [3.5, np.nan, np.nan],
+                 "EPS Estimate": [3.4, 4.0, 4.2]},
+                index=index,
+            )
+
+    original_ticker = app.yf.Ticker
+    app.yf.Ticker = lambda ticker: FakeYahooTicker()
+    app._fetch_yahoo_snapshot.clear()
+    try:
+        snapshot = app._fetch_yahoo_snapshot("TEST")
+    finally:
+        app.yf.Ticker = original_ticker
+        app._fetch_yahoo_snapshot.clear()
+    check("Yahoo snapshot: latest/next earnings",
+          snapshot is not None
+          and snapshot["latest_earnings_date"] == "2026-09-30"
+          and snapshot["next_earnings_date"] == "2026-12-20",
+          str(snapshot))
+    check("Yahoo snapshot: daily change + target fields",
+          snapshot is not None
+          and abs(snapshot["change_pct"] - 2.875) < 1e-9
+          and snapshot["target_mean"] == 140.0
+          and snapshot["recommendation"] == "buy"
+          and snapshot["analyst_count"] == 32
+          and snapshot["dividend_rate"] == 2.36
+          and snapshot["five_year_avg_yield"] == 2.5
+          and snapshot["ex_dividend_date"] == "2026-12-21")
+    helper_dividend_rows = [
+        {"ex_date": "2025-06-15", "fiscal_year": 2025, "amount": 1.0,
+         "currency": "USD", "price_on_ex_date": 20.0,
+         "price_date_used": "2025-06-13", "yield_on_ex_date_pct": 5.0,
+         "pay_date": None},
+        {"ex_date": "2025-03-15", "fiscal_year": 2025, "amount": 0.5,
+         "currency": "USD", "price_on_ex_date": 25.0,
+         "price_date_used": "2025-03-14", "yield_on_ex_date_pct": 2.0,
+         "pay_date": None},
+        {"ex_date": "2024-12-15", "fiscal_year": 2024, "amount": 1.0,
+         "currency": "USD", "price_on_ex_date": 10.0,
+         "price_date_used": "2024-12-13", "yield_on_ex_date_pct": 10.0,
+         "pay_date": None},
+    ]
+    annual_helper_frame = app.build_dividend_annual_summary(helper_dividend_rows)
+    payout_helper_frame = app.build_dividend_payout_frame(helper_dividend_rows)
+    check("Dividend display: annual summary + per-payout frame helpers",
+          list(annual_helper_frame.columns) == [
+              "Year", "Annual DPS", "Dividends Count",
+              "Year-End Price", "Annual Yield %"]
+          and list(annual_helper_frame["Year"]) == [2025, 2024]
+          and annual_helper_frame.iloc[0]["Annual DPS"] == "1.50"
+          and annual_helper_frame.iloc[0]["Dividends Count"] == 2
+          and annual_helper_frame.iloc[0]["Year-End Price"] == "20.00"
+          and annual_helper_frame.iloc[0]["Annual Yield %"] == "7.50%"
+          and list(payout_helper_frame.columns) == [
+              "Ex-Date", "Pay Date (N/A)", "Amount", "Currency",
+              "Price on Ex-Date", "Yield on Ex-Date (%)"]
+          and list(payout_helper_frame["Pay Date (N/A)"]) == ["N/A", "N/A", "N/A"],
+          str((annual_helper_frame.to_dict("records"),
+               payout_helper_frame.to_dict("records"))))
+    fallback_latest, fallback_next = app.extract_earnings_dates(
+        pd.DataFrame(), {"Earnings Date": [date(2027, 1, 28)]},
+        {"mostRecentQuarter": pd.Timestamp("2026-09-30")},
+    )
+    check("Yahoo earnings fallback: mostRecentQuarter + calendar",
+          fallback_latest == "2026-09-30" and fallback_next == "2027-01-28",
+          f"{fallback_latest}/{fallback_next}")
+    check("Market cap format: T/B",
+          app.format_market_cap(1_720_000_000_000) == "$1.72T"
+          and app.format_market_cap(450_200_000_000) == "$450.20B")
+    check("Earnings line format ตรงตามสเปก",
+          app.format_earnings_line(snapshot).startswith("📅 วันประกาศงบล่าสุด: 2026-09-30")
+          and "2026-12-20" in app.format_earnings_line(snapshot)
+          and "แหล่งข้อมูล: Yahoo Finance" in app.format_earnings_line(snapshot))
+
+    # ----------------------------------------------- 6-K notes + dual series
+    audited = app.latest_audited_period("TSM")
+    check("audited period TSM = 2025-12-31 (20-F)",
+          audited is not None and audited["period_end"] == "2025-12-31"
+          and audited["form"] == "20-F", str(audited))
+    sixk_note = app._sixk_note("TSM")
+    check("ข้อความ 6-K ระบุรอบสอบบัญชีล่าสุด + 6-K*",
+          "2025-12-31 (20-F)" in sixk_note and "6-K*" in sixk_note
+          and "ยังไม่ผ่านการสอบบัญชี" in sixk_note, sixk_note)
+    no_quarter = app._no_quarter_note("TSM", "งบกระแสเงินสด")
+    check("ข้อความ quarterly ว่าง: กล่องเดียว + ระบุประเภทงบ",
+          "2025-12-31 (20-F)" in no_quarter
+          and "ไม่เปิดเผยงบกระแสเงินสดรายไตรมาส" in no_quarter, no_quarter)
+
+    check("safe ratio: NULL → None", app._safe_ratio(None, 10) is None)
+    check("safe ratio: หารด้วย 0 → None", app._safe_ratio(10, 0) is None)
+    dual_is = app.load_dual_series("AVGO", "IS", "annual", 10, None)
+    check("dual IS: ลำดับ Revenue→Gross Profit→Operating Income→Net Income",
+          list(dual_is["left"].columns) ==
+          ["Revenue", "Gross Profit", "Operating Income", "Net Income"],
+          str(list(dual_is["left"].columns)))
+    check("dual IS: % Margin + Diluted EPS แยกกราฟ",
+          list(dual_is["margin"].columns) ==
+          ["Gross Margin (%)", "Operating Margin (%)", "Net Margin (%)"]
+          and list(dual_is["eps"].columns) == ["Diluted EPS (USD)"],
+          f"{list(dual_is['margin'].columns)} | {list(dual_is['eps'].columns)}")
+    check("dual IS: margin อยู่ในช่วง -100..100%",
+          dual_is["margin"].stack().dropna().between(-100, 100).all())
+    dual_bs = app.load_dual_series("AVGO", "BS", "annual", 10, None)
+    check("dual BS: ลำดับ Assets→Liabilities→Stockholders' Equity",
+          list(dual_bs["left"].columns) ==
+          ["Total Assets", "Total Liabilities", "Stockholders' Equity"],
+          str(list(dual_bs["left"].columns)))
+    check("dual BS: Cash/Debt หน่วยเงิน + Debt-to-Equity (%)",
+          list(dual_bs["cash_debt"].columns) == ["Cash & Equivalents", "Total Debt"]
+          and list(dual_bs["debt_equity"].columns) == ["Debt-to-Equity (%)"]
+          and dual_bs["cash_debt_heading"] == "USD Millions",
+          f"{list(dual_bs['cash_debt'].columns)} | {dual_bs['cash_debt_heading']}")
+    check("dual BS TSM: หัวกราฟ Cash/Debt ใช้ TWD Millions",
+          app.load_dual_series("TSM", "BS", "annual", 10, None)["cash_debt_heading"]
+          == "TWD Millions")
+    dual_cf = app.load_dual_series("AVGO", "CF", "annual", 10, None)
+    check("dual CF: OCF→CapEx→FCF + Dividends/Buybacks/FCF",
+          list(dual_cf["left"].columns) ==
+          ["Operating Cash Flow (OCF)", "CapEx", "Free Cash Flow (FCF)"]
+          and list(dual_cf["shareholder"].columns) ==
+          ["Dividends Paid", "Buybacks", "Free Cash Flow (FCF)"]
+          and {"FCF Margin (%)", "FCF Conversion (%)"} <= set(dual_cf["right"].columns)
+          and "Net Income" in dual_cf["payout"].columns,
+          f"{list(dual_cf['left'].columns)} | {list(dual_cf['shareholder'].columns)}")
+
+    # ------------------------------------------- check_sec_updates (mocked)
+    class FakeFiling:
+        def __init__(self, accession, form):
+            self.accession_no = accession
+            self.form = form
+            self.filing_date = "2026-12-01"
+
+    class FakeCompany:
+        def __init__(self, ticker):
+            self.ticker = ticker
+
+        def get_filings(self, form=None):
+            return [FakeFiling("old-acc", form), FakeFiling(f"new-{form}", form)]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "updates.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE companies (ticker TEXT, is_active INTEGER)")
+        conn.execute("CREATE TABLE sec_filings (accession_number TEXT)")
+        conn.execute("INSERT INTO companies VALUES ('FAKE', 1)")
+        conn.execute("INSERT INTO sec_filings VALUES ('old-acc')")
+        conn.commit()
+        conn.close()
+
+        original_company = ingestor.EdgarCompany
+        original_sleep = ingestor.time.sleep
+        ingestor.EdgarCompany = lambda ticker: FakeCompany(ticker)
+        ingestor.time.sleep = lambda _seconds: None
+        try:
+            result = ingestor.check_sec_updates(db_path=db_path, tickers=["FAKE"], latest_per_form=5)
+        finally:
+            ingestor.EdgarCompany = original_company
+            ingestor.time.sleep = original_sleep
+        check("check_sec_updates: ตรวจ metadata 8 รายการ",
+              result["checked"] == 8, str(result["checked"]))
+        check("check_sec_updates: พบเอกสารใหม่ 4 รายการ (ไม่นับ old)",
+              result["has_updates"] and len(result["updates"]) == 4
+              and all(item["accession"].startswith("new-") for item in result["updates"]),
+              str(result["updates"]))
+
+    # ------------------------------------- filing form_type allow/deny
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "forms.db"
+        ingestor.init_db(db_path)
+        conn = ingestor.get_connection(db_path)
+        conn.execute(
+            "INSERT INTO companies(ticker, cik, company_name, security_type, reporting_currency)"
+            " VALUES ('TSM', '0001046179', 'Taiwan Semiconductor', 'ADR', 'TWD')"
+        )
+        conn.commit()
+        filing = types.SimpleNamespace(url="https://www.sec.gov/fake")
+
+        def make_filing(form_type, accession):
+            return ingestor._FilingFacts(
+                filing=filing, accession=accession, form_type=form_type,
+                filed_date=date(2026, 1, 1), period_end=None,
+                raw_facts=[], status="parsed",
+            )
+
+        skipped = ingestor._upsert_filing(conn, "TSM", make_filing("S-1", "acc-s1"))
+        conn.commit()
+        check("form_type ที่ไม่รองรับ: ข้ามอย่างปลอดภัย",
+              skipped is None and conn.execute(
+                  "SELECT COUNT(*) FROM sec_filings WHERE accession_number='acc-s1'"
+              ).fetchone()[0] == 0)
+        allowed_id = ingestor._upsert_filing(conn, "TSM", make_filing("6-k/a", "acc-6ka"))
+        conn.commit()
+        row = conn.execute(
+            "SELECT form_type, is_amendment, period_type FROM sec_filings"
+            " WHERE accession_number='acc-6ka'"
+        ).fetchone()
+        conn.close()
+        check("form_type 6-K/A: normalize + บันทึกสำเร็จ",
+              allowed_id is not None and row is not None
+              and row[0] == "6-K/A" and row[1] == 1 and row[2] == "Q",
+              str(row))
+        check("ALLOWED_FORM_TYPES ครบ 40-F/A + 6-K/A",
+              {"40-F/A", "6-K/A"} <= ingestor.ALLOWED_FORM_TYPES)
+
+    # ------------------------------------------ macro backfill (mocked)
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "macro.db"
+        ingestor.init_db(db_path)
+        fake_points = [(date(2026, 1, 1), 1.0), (date(2026, 1, 2), 2.0)]
+        fake_ohlc = [
+            {"observation_date": "2026-01-01", "open": 1.0, "high": 1.2,
+             "low": 0.8, "close": 1.0},
+            {"observation_date": "2026-01-02", "open": 1.0, "high": 2.2,
+             "low": 1.0, "close": 2.0},
+        ]
+        original_yf = ingestor._yf_ohlc_history
+        original_fred = ingestor._fred_history
+        original_fear = ingestor._fear_greed_history
+        ingestor._yf_ohlc_history = lambda symbol, period="1y": list(fake_ohlc)
+        ingestor._fred_history = lambda series, days=365: list(fake_points)
+        ingestor._fear_greed_history = lambda days=365: list(fake_points)
+        try:
+            stats = ingestor.backfill_macro_history(db_path=db_path)
+            second = ingestor.backfill_macro_history(db_path=db_path)
+        finally:
+            ingestor._yf_ohlc_history = original_yf
+            ingestor._fred_history = original_fred
+            ingestor._fear_greed_history = original_fear
+        conn = sqlite3.connect(db_path)
+        total = conn.execute("SELECT COUNT(*) FROM macro_rates").fetchone()[0]
+        total_ohlc = conn.execute("SELECT COUNT(*) FROM macro_ohlc").fetchone()[0]
+        per_series = dict(conn.execute(
+            "SELECT series_code, COUNT(*) FROM macro_rates GROUP BY series_code"
+        ).fetchall())
+        conn.close()
+        check("macro backfill: 8 series ใน rates + 6 series OHLC",
+              stats["rows"] == 16 and total == 16
+              and stats.get("ohlc_rows") == 12 and total_ohlc == 12
+              and set(per_series) == {
+                  "DGS10", "IXIC", "GSPC", "GOLD", "BTC", "VIX", "AAA", "FEAR_GREED"
+              },
+              str(per_series))
+        check("macro backfill: รันซ้ำไม่เพิ่มข้อมูล (UPSERT)",
+              second["rows"] == 16 and total == 16, str(total))
+
+    # ------------------------------------------------ logo fallback (mocked)
+    class FakeResponse:
+        def __init__(self, status_code, content=b"", content_type="image/png", text=""):
+            self.status_code = status_code
+            self.content = content
+            self.headers = {"Content-Type": content_type}
+            self.text = text
+
+    def png_bytes(size):
+        buffer = io.BytesIO()
+        Image.new("RGBA", (size, size), (20, 40, 80, 255)).save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    def fake_get(url, **_kwargs):
+        if url == "https://example.com":
+            return FakeResponse(200, text='<html><link rel="apple-touch-icon" sizes="16x16" href="/tiny.png"></html>', content_type="text/html")
+        if url.endswith("/tiny.png"):
+            return FakeResponse(200, png_bytes(16))
+        if "google.com/s2/favicons" in url:
+            return FakeResponse(200, png_bytes(128))
+        return FakeResponse(404, content_type="text/plain")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        original_db = ingestor.DEFAULT_DB_PATH
+        original_get = ingestor.requests.get
+        ingestor.DEFAULT_DB_PATH = str(Path(tmp) / "db.sqlite")
+        ingestor.requests.get = fake_get
+        try:
+            logo_path = ingestor._download_logo("TEST", "https://example.com", force=True)
+        finally:
+            ingestor.DEFAULT_DB_PATH = original_db
+            ingestor.requests.get = original_get
+        check("logo fallback: ใช้ Google 128 เมื่อแหล่งแรกเล็ก/404",
+              bool(logo_path) and Path(logo_path).exists()
+              and min(Image.open(logo_path).size) >= 48, str(logo_path))
+
+    # ------------------------------------------- price indicators + figure
+    index = pd.date_range("2024-01-01", periods=80, freq="D")
+    price_series = pd.Series(np.linspace(100.0, 180.0, 80), index=index)
+    ema20 = app.compute_ema(price_series, 20)
+    check("EMA(20): ค่าคงเหลือครบและเป็นบวก",
+          len(ema20) == 80 and ema20.notna().sum() > 0 and ema20.iloc[-1] > 0,
+          str(ema20.tail(2).to_dict()))
+    macd_line, signal_line, histogram = app.compute_macd(price_series)
+    check("MACD(12,26,9): ผลต่าง Histogram = MACD - Signal",
+          len(macd_line) == 80
+          and np.allclose((macd_line - signal_line).dropna(), histogram.dropna()))
+    rsi = app.compute_rsi(price_series, 14)
+    check("RSI(14): อยู่ในช่วง 0–100",
+          rsi.dropna().between(0, 100).all(), str(rsi.dropna().tail(2).to_dict()))
+
+    frame = pd.DataFrame(
+        {
+            "Open": price_series.shift(1).fillna(price_series.iloc[0]),
+            "High": price_series + 1.0,
+            "Low": price_series - 1.0,
+            "Close": price_series,
+            "Volume": np.linspace(1_000_000, 2_000_000, 80),
+        },
+        index=index,
+    )
+    figure = app.build_price_figure(frame, "TEST", "1D", [20, 50])
+    trace_types = [trace.type for trace in figure.data] if figure is not None else []
+    check("Plotly 4 ชั้น: Candlestick + Volume + MACD + RSI",
+          figure is not None
+          and "candlestick" in trace_types
+          and trace_types.count("bar") >= 2
+          and trace_types.count("scatter") >= 4,
+          str(trace_types))
+    check("Plotly: ซ่อน rangeslider และมี rangebreaks วันหยุด (1D)",
+          figure is not None
+          and bool(getattr(figure.layout.xaxis.rangeslider, "visible", False)) is False
+          and len(getattr(figure.layout.xaxis, "rangebreaks", ())) >= 1)
+    check("RSI มีเส้น 70/30",
+          figure is not None
+          and {70.0, 30.0} <= {float(shape.y0) for shape in figure.layout.shapes
+                              if shape.type == "line" and shape.y0 is not None})
+    check("กราฟราคา: ข้อมูล < 26 แท่งคืน None",
+          app.build_price_figure(frame.head(10), "TEST", "1D", [20]) is None)
+    check("Timeframe ALL = interval 1d / period max",
+          app.PRICE_TIMEFRAMES.get("ALL") == {"interval": "1d", "period": "max"},
+          str(app.PRICE_TIMEFRAMES.get("ALL")))
+    check("แหล่งข้อมูลราคา = 'แหล่งข้อมูลราคา: yahoofinance'",
+          app.PRICE_SOURCE_LABEL == "แหล่งข้อมูลราคา: yahoofinance",
+          app.PRICE_SOURCE_LABEL)
+
+    # ------------------------------------------------------------ render test
+    try:
+        from streamlit.testing.v1 import AppTest
+    except ImportError:
+        AppTest = None
+
+    if AppTest is None:
+        check("AppTest พร้อมใช้งาน", False, "streamlit.testing.v1.AppTest ไม่พบ")
+    else:
+
+        def metric_text(runner, label: str):
+            for element in runner.metric:
+                if element.label == label:
+                    return element.value
+            return None
+
+        at = AppTest.from_file(str(ROOT / "src" / "app.py"), default_timeout=90)
+        at.run()
+        check("render Market Overview: ไม่มี exception", len(at.exception) == 0, str(list(at.exception)))
+        check("render Market Overview: macro cards 8 ใบ", len(at.metric) == 8, str(len(at.metric)))
+        check("Macro history: ค่าเริ่มต้น 3M + EMA 20/50/200",
+              at.selectbox[0].value == "3M"
+              and list(at.multiselect[0].value) == ["EMA 20", "EMA 50", "EMA 200"],
+              f"{at.selectbox[0].value}/{list(at.multiselect[0].value)}")
+        check("render Market Overview: มี ranking table", len(at.dataframe) >= 1)
+        check("Market Overview: มีปุ่ม Refresh Macro",
+              any("Refresh Macro" in item.label for item in at.button),
+              str([item.label for item in at.button]))
+        check("sidebar: เมนู 3 หน้าตามลำดับ",
+              list(at.sidebar.radio[0].options) ==
+              ["Market Overview", "Stock Analysis", "Stock Ranking"],
+              str(list(at.sidebar.radio[0].options)))
+
+        at.sidebar.radio[0].set_value("Stock Analysis").run()
+        check("render Stock Analysis: ไม่มี exception", len(at.exception) == 0, str(list(at.exception)))
+        check("Stock Analysis เริ่มต้น: selectbox = เลือกหุ้น",
+              at.selectbox[0].value == "เลือกหุ้น", str(at.selectbox[0].value))
+        app_source = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
+        check("แถบควบคุมบนสุด: columns vertical_alignment=bottom",
+              'st.columns([2, 2, 1, 1], vertical_alignment="bottom")' in app_source)
+        check("หัวบริษัท: Logo + ชื่อใช้ flex gap 12",
+              "display:flex;align-items:center;gap:12px;" in app_source)
+        check("แถวข้อมูล 4 ช่องใช้สัดส่วน [1.1, 1.4, 1.0, 1.3, 4.0]",
+              '[1.1, 1.4, 1.0, 1.3, 4.0], gap="small"' in app_source)
+        check("Stock Analysis เริ่มต้น: มีตัวเลือกหุ้นทั้งหมดใน DB",
+              {"เลือกหุ้น", "AVGO", "TSM", "GFS", "JPM"} <= set(at.selectbox[0].options),
+              str(list(at.selectbox[0].options)))
+        check("Stock Analysis เริ่มต้น: ยังไม่แสดง tabs/กราฟ/metrics",
+              len(at.tabs) == 0 and len(at.metric) == 0
+              and not any("กราฟราคาหุ้น" in str(item.value) for item in at.markdown),
+              f"tabs={len(at.tabs)} metrics={len(at.metric)}")
+        check("Stock Analysis เริ่มต้น: แสดงข้อความแนะนำ",
+              any("กรุณาเลือกหุ้นจากรายการด้านบน" in item.value for item in at.info),
+              str([item.value for item in at.info]))
+        refresh_button = next((item for item in at.button if item.label == "Refresh SEC"), None)
+        check("Stock Analysis เริ่มต้น: Refresh SEC enabled + confirm all checkbox",
+              refresh_button is not None
+              and not bool(getattr(refresh_button, "disabled", False))
+              and any("ยืนยัน Refresh ทุก ticker ใน companies" in str(getattr(item, "label", ""))
+                      for item in at.checkbox),
+              str((getattr(refresh_button, "disabled", None),
+                   [getattr(item, "label", "") for item in at.checkbox])))
+        calls = []
+        original_sec_pipeline = app.pipeline_registry_sec
+        original_market_pipeline = app.pipeline_market_daily
+        try:
+            def _fake_sec_pipeline(ticker, force_refresh=False):
+                calls.append(("sec", ticker, force_refresh))
+                return {"gate": "NEW", "filings": 1, "canonical_rows": 1,
+                        "metrics": 1, "errors": []}
+
+            def _fake_market_pipeline(tickers):
+                calls.append(("market", list(tickers)))
+                return {"rows": 1, "dividend_rows": 1, "errors": []}
+
+            app.pipeline_registry_sec = _fake_sec_pipeline
+            app.pipeline_market_daily = _fake_market_pipeline
+            app.ingest_ticker("AVGO", force_refresh=True)
+            ingest_calls = list(calls)
+            calls.clear()
+            app.refresh_all_tickers(["AVGO", "TSM"])
+            all_calls = list(calls)
+        finally:
+            app.pipeline_registry_sec = original_sec_pipeline
+            app.pipeline_market_daily = original_market_pipeline
+        check("Refresh unified: single ticker SEC(force=True) then Market/Dividends",
+              ingest_calls == [("sec", "AVGO", True), ("market", ["AVGO"])],
+              str(ingest_calls))
+        check("Refresh all: sequential SEC(force=True) + Market/Dividends per ticker",
+              all_calls == [
+                  ("sec", "AVGO", True), ("market", ["AVGO"]),
+                  ("sec", "TSM", True), ("market", ["TSM"]),
+              ],
+              str(all_calls))
+        app_source_refresh = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
+        check("Refresh unified: single button, no separate Yahoo/Market buttons",
+              "Refresh SEC" in app_source_refresh
+              and "Refresh Yahoo" not in app_source_refresh
+              and "Refresh Market" not in app_source_refresh
+              and "def refresh_all_tickers" in app_source_refresh
+              and "elif add_clicked or refresh_clicked:" in app_source_refresh,
+              "refresh button wiring")
+        render_refresh_source = app_source_refresh[
+            app_source_refresh.index("def render_stock_analysis"):
+        ]
+        check("Refresh: no SEC/Market network calls outside button block",
+              render_refresh_source.index("if refresh_clicked and not selected and not new_ticker:")
+              < render_refresh_source.index("elif add_clicked or refresh_clicked:")
+              < render_refresh_source.index("ingest_ticker(")
+              and render_refresh_source.count("ingest_ticker(") == 1,
+              "refresh block order")
+
+        at.selectbox[0].set_value("AVGO").run()
+        check("เลือก AVGO แล้วแสดงผลครบ", len(at.exception) == 0, str(list(at.exception)))
+        all_tab_labels = [tab.label for tab in at.tabs]
+        check("render Stock Analysis: 6 tabs + AI sub-tabs Local/DeepSeek",
+              all_tab_labels[:6] ==
+              ["Overview", "งบการเงิน", "เจาะลึกรายได้และมาร์จิ้น",
+               "Valuation Engine", "ข่าว", "AI Analysis"]
+              and "🖥️ Local AI" in all_tab_labels
+              and "☁️ DeepSeek API" in all_tab_labels,
+              str(all_tab_labels))
+        app_source = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
+        check("Tabs อยู่เหนือโลโก้หุ้น",
+              app_source.index("tab_overview, tab_financials") <
+              app_source.index("render_company_identity(ticker, badges[\"company_name\"])"),
+              "tab declaration/logo order")
+        check("Overview: เนื้อหาถึงกราฟราคาในแท็บแรก",
+              "ภาพรวมหุ้น (Overview)" in " ".join(
+                  str(item.value) for item in at.markdown)
+              and any("กราฟราคาหุ้น" in str(item.value) for item in at.markdown),
+              "overview content missing")
+        check("Tab 2: งบการเงิน + Revenue & Margin อยู่แท็บเดียวกัน",
+              any("งบกำไรขาดทุน" in str(item.value) for item in at.markdown)
+              and any("สัดส่วนโครงสร้างรายได้ล่าสุด" in str(item.value)
+                      for item in at.markdown),
+              "tab2 content missing")
+        check("News tab: SEC + external feeds controls",
+              any("เหตุการณ์สำคัญจาก SEC (Form 8-K)" in str(item.value)
+                  for item in at.markdown)
+              and any("ข่าวตลาดและบทวิเคราะห์ภายนอก" in str(item.value)
+                      for item in at.markdown),
+              "news sections missing")
+        news_source_tmp = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
+        check("News tab: manual รีเฟรชข่าว button + lazy cached feeds",
+              any(getattr(item, "label", "") == "รีเฟรชข่าว"
+                  for item in at.button)
+              and "if refresh_news_clicked:" in news_source_tmp
+              and "bundle is None" in news_source_tmp
+              and news_source_tmp.index("if refresh_news_clicked:")
+              < news_source_tmp.index(
+                  "sec_rows = list(cached_sec_news(ticker) or [])[:10]")
+              and "@st.cache_data(ttl=900, show_spinner=False)\ndef cached_sec_news"
+              in news_source_tmp
+              and "@st.cache_data(ttl=900, show_spinner=False)\ndef cached_external_news"
+              in news_source_tmp,
+              str([getattr(item, "label", "") for item in at.button]))
+        news_source = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
+        check("News tab: two-column split (external left, SEC right) + category filter",
+              "def render_news_grid" in news_source
+              and 'st.columns([1.25, 1.0], gap="large")' in news_source
+              and 'render_news_grid(external_rows, "external", columns=2)' in news_source
+              and 'news_card_html(row, "sec", compact=True)' in news_source
+              and "ประเภทเหตุการณ์สำคัญ" in news_source,
+              "news layout/category source missing")
+        check("News tab: cached external feeds + 10-item SEC cap",
+              "def cached_external_news" in news_source
+              and "external_rows = cached_external_news(ticker)" in news_source
+              and "cached_external_news.clear()" in news_source
+              and "list(cached_sec_news(ticker) or [])[:10]" in news_source
+              and "][:10]" in news_source,
+              "news latency/cap wiring missing")
+        check("News tab: ฟอนต์ ChatGPT + รูป 16:9 + fallback",
+              "Noto Sans Thai" in news_source and "Inter" in news_source
+              and "aspect-ratio: 16 / 9" in news_source
+              and "news-image-fallback" in news_source
+              and "image_url" in news_source,
+              "news font/image CSS missing")
+        sec_card = app.news_card_html({
+            "category": "ประกาศผลประกอบการ",
+            "date": "2026-01-01", "summary_th": "สรุปภาษาไทย",
+            "summary_en": "English summary", "items": "2.02",
+            "link": "https://www.sec.gov/example",
+        }, "sec")
+        external_card = app.news_card_html({
+            "title": "Headline", "title_th": "พาดหัว",
+            "publisher": "Yahoo Finance", "published": "2026-01-01",
+            "link": "https://example.com", "image_url": None,
+        }, "external")
+        check("News: 8-K card ไม่มีรูป/placeholder + สรุปไทยก่อน",
+              "news-image-wrap" not in sec_card
+              and "สรุปภาษาไทย" in sec_card
+              and sec_card.index("สรุปภาษาไทย") < sec_card.index("English summary")
+              and "news-image-fallback" in external_card,
+              sec_card[:250])
+        external_snippet_card = app.news_card_html({
+            "title": "Headline", "title_th": "พาดหัว",
+            "publisher": "Yahoo Finance", "published": "2026-12-14T10:00:00Z",
+            "summary_en": "<p>Clean <b>snippet</b> from feed</p>",
+            "link": "https://example.com/story", "image_url": None,
+            "source": "Yahoo Finance",
+        }, "external")
+        empty_snippet_card = app.news_card_html({
+            "title": "Empty snippet story", "publisher": "GN",
+            "published": "2026-12-14", "link": "https://example.com/e",
+            "image_url": None, "summary_en": "",
+        }, "external")
+        check("News external: non-AI cleaned snippet + source/time/link",
+              "Clean snippet from feed" in external_snippet_card
+              and "Yahoo Finance" in external_snippet_card
+              and "2026-12-14T10:00:00Z" in external_snippet_card
+              and 'href="https://example.com/story"' in external_snippet_card
+              and "news-summary" in external_snippet_card,
+              external_snippet_card[:300])
+        check("News external: empty snippet handled gracefully",
+              "Empty snippet story" in empty_snippet_card
+              and "GN" in empty_snippet_card
+              and 'href="https://example.com/e"' in empty_snippet_card,
+              empty_snippet_card[:300])
+        check("News external: non-AI caption + snippet helper wired",
+              "สรุปย่อจากฟีดข่าวโดยไม่ใช้ AI" in news_source
+              and "clean_external_snippet" in news_source,
+              "non-AI snippet wiring missing")
+        compact_sec = app.news_card_html({
+            "category": "ประกาศผลประกอบการ",
+            "date": "2026-01-01", "summary_th": "สรุปภาษาไทย" * 40,
+            "summary_en": "English summary" * 20, "items": "2.02",
+            "link": "https://www.sec.gov/example",
+        }, "sec", compact=True)
+        check("News: compact 8-K list row class + shortened content",
+              "news-card-compact" in compact_sec
+              and "news-image-wrap" not in compact_sec
+              and "2026-01-01 · Items 2.02" in compact_sec
+              and "…" in compact_sec,
+              compact_sec[:300])
+        expander_labels = [
+            str(getattr(item, "label", "")) for item in getattr(at, "expander", [])
+        ]
+        check("AI tab: compact per-tab connection expanders + controls",
+              any("⚙️ ตั้งค่า Local AI — LM Studio / Ollama / Bionic" in label
+                  for label in expander_labels)
+              and any("⚙️ ตั้งค่า DeepSeek API" in label for label in expander_labels)
+              and {"Local Endpoint Preset", "Local Base URL", "Local Model",
+                   "DeepSeek API Key", "DeepSeek Model"}
+              <= set(item.label for item in at.text_input)
+              | set(item.label for item in at.selectbox),
+              str((expander_labels,
+                   [item.label for item in at.text_input],
+                   [item.label for item in at.selectbox])))
+        prompt_widget = next(
+            (item for item in getattr(at, "text_area", [])
+             if item.label == "Prompt / Instruction"),
+            None,
+        )
+        check("AI tab: editable refined Stock Master AI 10-point prompt pre-filled",
+              prompt_widget is not None
+              and "Stock Master AI" in str(prompt_widget.value)
+              and "ไม่มีข้อมูลในระบบ" in str(prompt_widget.value)
+              and "Overview & Valuation Multiples + Fair Value models" in str(prompt_widget.value)
+              and "2.1 Products/Segments/Customers" in str(prompt_widget.value)
+              and "3.2 RPO" in str(prompt_widget.value)
+              and "3.3 NDR" in str(prompt_widget.value)
+              and "10-Year Dividend History" in str(prompt_widget.value)
+              and "Technical Analysis (Candlestick, Volume, EMA 200, RSI 14, MACD" in str(prompt_widget.value)
+              and "Latest News & Form 8-K Sentiment" in str(prompt_widget.value)
+              and "Portfolio Fit & Entry Strategy" in str(prompt_widget.value)
+              and "Core >10%/yr growth" in str(prompt_widget.value)
+              and "Defensive counter-cyclical staples" in str(prompt_widget.value)
+              and "Dividend >7% quality yield without value trap" in str(prompt_widget.value)
+              and "Future Stock innovative double-growth with minimal allocation" in str(prompt_widget.value)
+              and "Executive Bullet Points" in str(prompt_widget.value)
+              and "compact bullets/tables" in str(prompt_widget.value)
+              and "concise" in str(prompt_widget.value),
+              str(getattr(prompt_widget, "value", ""))[:500])
+        check("AI tab: separated Local/DeepSeek run buttons, no Quick Prompts/Side-by-Side",
+              {"วิเคราะห์ด้วย Local AI", "วิเคราะห์ด้วย DeepSeek API",
+               "คืน RAM"}
+              <= set(item.label for item in at.button)
+              and "local_button_columns = st.columns(2" in app_source
+              and "unload_local_models(base_url)" in app_source
+              and "from src.ai_engine import" in app_source
+              and not ({"รันเทียบทั้ง 2 โมเดล (Side-by-Side)",
+                        "วิเคราะห์ครบ 10 ข้อ (Stock Master AI)",
+                        "เจาะลึกปันผล & ความเสี่ยง Dividend Trap",
+                        "ประเมินจุดเข้าซื้อ & จัดพอร์ต 4 กลุ่ม"}
+                       & {item.label for item in at.button})
+              and "Quick Prompts" not in app_source
+              and "รันเทียบทั้ง 2 โมเดล" not in app_source
+              and "เจาะลึกปันผล & ความเสี่ยง Dividend Trap" not in app_source
+              and "ประเมินจุดเข้าซื้อ & จัดพอร์ต 4 กลุ่ม" not in app_source,
+              str([item.label for item in at.button]))
+        check("AI tab: dedicated per-tab Follow-up Q&A inputs + no history expander",
+              any(item.label == "ถามคำถามเจาะลึกเพิ่มเติมกับ Local AI..."
+                  for item in at.text_input)
+              and any(item.label == "ถามคำถามเจาะลึกเพิ่มเติมกับ DeepSeek API..."
+                      for item in at.text_input)
+              and not any("ประวัติผลวิเคราะห์ย้อนหลัง" in str(getattr(item, "label", ""))
+                          for item in getattr(at, "expander", []))
+              and "ประวัติผลวิเคราะห์ย้อนหลัง" not in app_source,
+              str([item.label for item in at.text_input]))
+        preset_widget = next(
+            (item for item in at.selectbox if item.label == "Local Endpoint Preset"),
+            None,
+        )
+        local_model_widget = next(
+            (item for item in at.selectbox if item.label == "Local Model"),
+            None,
+        )
+        deepseek_model_widget = next(
+            (item for item in at.selectbox if item.label == "DeepSeek Model"),
+            None,
+        )
+        check("AI tab: local model options exact IDs + default qwen",
+              local_model_widget is not None
+              and list(local_model_widget.options) == [
+                  "qwen/qwen4-35b-a3b", "google/gemma-4-26b-a4b-qat"]
+              and local_model_widget.value == "qwen/qwen4-35b-a3b",
+              str(getattr(local_model_widget, "options", None)))
+        check("AI tab: local endpoint presets include LM Studio + Ollama",
+              preset_widget is not None
+              and "LM Studio: http://localhost:1234/v1" in list(preset_widget.options)
+              and "Ollama: http://localhost:11434/v1" in list(preset_widget.options)
+              and "Custom URL" in list(preset_widget.options)
+              and any(item.label == "Local Base URL" for item in at.text_input),
+              str(getattr(preset_widget, "options", None)))
+        check("AI tab: DeepSeek Model options chat/reasoner only",
+              deepseek_model_widget is not None
+              and list(deepseek_model_widget.options) == [
+                  "deepseek-chat", "deepseek-reasoner"]
+              and "deepseek-flash" not in list(deepseek_model_widget.options),
+              str(getattr(deepseek_model_widget, "options", None)))
+        if preset_widget is not None:
+            preset_widget.set_value("Ollama: http://localhost:11434/v1").run()
+            base_url_after_preset = next(
+                item.value for item in at.text_input
+                if item.label == "Local Base URL"
+            )
+            check("AI tab: local preset updates editable Base URL",
+                  base_url_after_preset == "http://localhost:11434/v1",
+                  str(base_url_after_preset))
+            next(
+                item for item in at.selectbox
+                if item.label == "Local Endpoint Preset"
+            ).set_value("LM Studio: http://localhost:1234/v1").run()
+        ai_render_source = app_source[
+            app_source.index("def render_ai_analysis_tab"):
+            app_source.index("def render_stock_analysis")
+        ]
+        ai_engine_source = (ROOT / "src" / "ai_engine.py").read_text(encoding="utf-8")
+        check("AI tab: shared prompt/context top + 2 sub-tabs",
+              ai_render_source.index('st.text_area(')
+              < ai_render_source.index("with st.expander(\"ดู Context ที่ส่งให้ AI")
+              < ai_render_source.index(
+                  'ai_tabs = st.tabs(["🖥️ Local AI", "☁️ DeepSeek API"])')
+              and ai_render_source.index("with ai_tabs[0]:")
+              < ai_render_source.index("with ai_tabs[1]:")
+              and "run_both" not in ai_render_source
+              and "Quick Prompts" not in ai_render_source
+              and "Follow-up Q&A — Local AI" in ai_render_source
+              and "Follow-up Q&A — DeepSeek API" in ai_render_source,
+              ai_render_source[:3500])
+        check("AI tab: Local/DeepSeek buttons + expanders + streaming/fallback wiring",
+              "⚙️ ตั้งค่า Local AI — LM Studio / Ollama / Bionic" in ai_render_source
+              and "⚙️ ตั้งค่า DeepSeek API" in ai_render_source
+              and "วิเคราะห์ด้วย Local AI" in ai_render_source
+              and "วิเคราะห์ด้วย DeepSeek API" in ai_render_source
+              and "stream_local_ai_analysis" in ai_render_source
+              and "stream_deepseek_analysis" in ai_render_source
+              and "st.write_stream" in ai_render_source
+              and "stream=True" in ai_engine_source
+              and "fallback" in ai_engine_source
+              and "ค้นหาโมเดลในเครื่อง" in ai_render_source,
+              "streaming/expander wiring missing")
+        check("AI tab: progress bars + dynamic % stages wiring",
+              "st.progress(0, text=\"0%\")" in ai_render_source
+              and "_set_ai_progress" in app_source
+              and "_stream_with_progress" in ai_render_source
+              and "10" in ai_render_source
+              and "เตรียม Context ข้อมูลหุ้น" in ai_render_source
+              and "ตรวจสอบ/เปิดเซิร์ฟเวอร์ Local AI" in ai_render_source
+              and "โหลดโมเดลเข้าหน่วยความจำ" in ai_render_source
+              and "กำลังวิเคราะห์และเขียนคำตอบ 10 ข้อ" in app_source
+              and "เชื่อมต่อ DeepSeek API" in ai_render_source
+              and "วิเคราะห์เสร็จสมบูรณ์" in ai_render_source,
+              "progress wiring missing")
+        check("AI tab: lms on_status + auto-start only in button/follow-up paths",
+              "def ensure_local_lm_ready" in ai_engine_source
+              and "on_status" in ai_engine_source
+              and "def _prepare_local_lm" in app_source
+              and "on_status=_on_status" in app_source
+              and "ensure_local_lm_ready(" not in ai_render_source
+              and ai_render_source.index("if run_local:")
+              < ai_render_source.index("_prepare_local_lm(base_url, local_model")
+              and "_prepare_local_lm(local_base_url, follow_model" in ai_render_source
+              and "subprocess" in ai_engine_source,
+              "lms auto-start/model switch wiring missing")
+        check("AI tab: Local AI auto-unload in finally after main analysis & follow-up",
+              "unload_local_models(base_url)" in ai_render_source
+              and "unload_local_models(local_base_url)" in ai_render_source
+              and "finally:" in ai_render_source
+              and "คืนหน่วยความจำ RAM เรียบร้อยแล้ว" in ai_render_source
+              and ai_render_source.count("คืนหน่วยความจำ RAM เรียบร้อยแล้ว") >= 2
+              and ai_render_source.index("if run_local:")
+              < ai_render_source.index("unload_local_models(base_url)")
+              and "คืน RAM" in ai_render_source
+              and "if unload_local_clicked:" in ai_render_source,
+              "local AI auto-unload lifecycle wiring missing")
+        check("AI preview context cache keyed by ticker + db_mtime",
+              "@st.cache_data(show_spinner=False)" in app_source
+              and "def cached_ai_preview_context(ticker: str, db_mtime: int)" in app_source
+              and "cached_ai_preview_context(ticker, _db_mtime_ns())" in ai_render_source
+              and "include_narrative=False" in app_source
+              and "cached_ai_preview_context.clear()" in app_source,
+              "context preview cache wiring missing")
+        check("Zero page-load network side effects: lazy Yahoo snapshot/chart/news",
+              "def load_ohlcv" in app_source
+              and "if load_chart_clicked:" in app_source
+              and app_source.index("if load_chart_clicked:")
+              < app_source.index("data = load_ohlcv(ticker, timeframe)")
+              and "โหลดกราฟราคา (Yahoo)" in app_source
+              and "if st.button(" in app_source
+              and "โหลดข้อมูลตลาด Yahoo" in app_source
+              and "if refresh_news_clicked:" in app_source
+              and app_source.index("if refresh_news_clicked:")
+              < app_source.index("sec_rows = list(cached_sec_news(ticker) or [])[:10]"),
+              "lazy network wiring missing")
+        check("AI tab: read-only SEC + Yahoo context expander",
+              any("ดู Context ที่ส่งให้ AI (SEC + Yahoo Dividend Payload)"
+                  in str(getattr(item, "label", ""))
+                  for item in getattr(at, "expander", []))
+              and any("AI Analysis Context — AVGO" in str(getattr(item, "value", ""))
+                      and "Company-level EBITDA (USD)" in str(getattr(item, "value", ""))
+                      and "Dividend History & Yield (Yahoo Finance — Display-Only, 10Y)"
+                      in str(getattr(item, "value", ""))
+                      and "Yahoo Dividend Yield: 0.82%" in str(getattr(item, "value", ""))
+                      and "SEC net_income_payout_pct:" in str(getattr(item, "value", ""))
+                      and "Pay Date: N/A" in str(getattr(item, "value", ""))
+                      and "### Technical Indicators (Yahoo Finance — Display-Only)"
+                      in str(getattr(item, "value", ""))
+                      and "Technical As-Of Date: 2026-12-11" in str(getattr(item, "value", ""))
+                      and "RSI 14: 57.41" in str(getattr(item, "value", ""))
+                      and "EMA 200: 356.76" in str(getattr(item, "value", ""))
+                      and "MACD Histogram:" in str(getattr(item, "value", ""))
+                      and "Candlestick Summary: Date=2026-12-11"
+                      in str(getattr(item, "value", ""))
+                      for item in getattr(at, "code", [])),
+              str([getattr(item, "label", "") for item in getattr(at, "expander", [])])[:400])
+        check("AI tab: no auto LLM/lms calls on page load",
+              "if run_local:" in ai_render_source
+              and "if run_deepseek:" in ai_render_source
+              and "stream_local_ai_analysis(" in ai_render_source.split("if run_local:")[1]
+              and "stream_deepseek_analysis(" in ai_render_source.split("if run_deepseek:")[1]
+              and "if local_followup_clicked:" in ai_render_source
+              and "if deepseek_followup_clicked:" in ai_render_source
+              and "ensure_local_lm_ready(" not in ai_render_source
+              and "list_local_ai_models(base_url)" in ai_render_source,
+              "LLM/lms call outside button-gated block")
+        class _FakeProgress:
+            def __init__(self):
+                self.calls = []
+
+            def progress(self, value, text=None):
+                self.calls.append((value, text))
+
+        fake_progress = _FakeProgress()
+        streamed_chunks = list(app._stream_with_progress(
+            iter(["1. overview\n", "2. business\n", "3. operations\n",
+                  "4. financials\n", "5. dividends\n", "6. technical\n",
+                  "7. news\n", "8. risks\n", "9. portfolio\n",
+                  "10. executive\n"]),
+            fake_progress, start_pct=60, end_pct=95,
+        ))
+        progress_values = [call[0] for call in fake_progress.calls]
+        check("AI progress: dynamic % increases with numbered sections/length",
+              len(streamed_chunks) == 10
+              and len(progress_values) == 10
+              and all(a <= b for a, b in zip(progress_values, progress_values[1:]))
+              and progress_values[-1] > 0.60
+              and progress_values[-1] <= 0.95
+              and all(text and "%" in str(text) for _, text in fake_progress.calls)
+              and app._count_ai_sections(
+                  "1. a\n2. b\n3. c\n4. d\n5. e\n6. f\n7. g\n8. h\n9. i\n10. j\n"
+              ) == 10,
+              str(fake_progress.calls))
+        check("elapsed formatter: Thai seconds and minutes",
+              app._format_elapsed(14.2) == "14.2 วินาที"
+              and app._format_elapsed(84.0) == "1 นาที 24 วินาที"
+              and app._format_elapsed(0.0) == "0.0 วินาที",
+              str((app._format_elapsed(14.2), app._format_elapsed(84.0))))
+        running_bar = _FakeProgress()
+        app._set_ai_progress(
+            running_bar, 60, "เตรียม Context ข้อมูลหุ้น",
+            start_ts=time.perf_counter() - 5.0,
+        )
+        running_label = str(running_bar.calls[-1][1])
+        done_bar = _FakeProgress()
+        app._set_ai_progress(
+            done_bar, 100, start_ts=time.perf_counter(),
+            total_seconds=84.0, ram_note="คืนหน่วยความจำ RAM เรียบร้อยแล้ว",
+        )
+        done_label = str(done_bar.calls[-1][1])
+        check("progress labels: live timer on running stage + 100% total/RAM",
+              running_label.startswith("60% | ⏱️ ")
+              and running_label.endswith(" — เตรียม Context ข้อมูลหุ้น")
+              and "วินาที" in running_label
+              and done_label == (
+                  "100% | ⏱️ ใช้เวลาทั้งหมด 1 นาที 24 วินาที — "
+                  "วิเคราะห์เสร็จสมบูรณ์ · คืนหน่วยความจำ RAM เรียบร้อยแล้ว"
+              ),
+              str((running_label, done_label)))
+        check("elapsed + cached news wiring in AI tab",
+              "def _format_elapsed" in app_source
+              and "start_ts = time.perf_counter()" in ai_render_source
+              and ai_render_source.count("start_ts = time.perf_counter()") >= 3
+              and "100% | ⏱️ ใช้เวลาทั้งหมด" in app_source
+              and 'f"{safe}% | ⏱️ ' in app_source
+              and "⏱️ ใช้เวลาประมวลผล:" in app_source
+              and "_store_ai_duration(" in ai_render_source
+              and "ai_duration_" in app_source
+              and "cached_news=_session_cached_news_key(ticker)"
+              in ai_render_source
+              and "def _session_cached_news(" in app_source
+              and 'news_bundle_{ticker}' in app_source,
+              "elapsed/cached news wiring missing")
+        revenue_text = " ".join(str(item.value) for item in at.markdown)
+        check("Revenue deep dive: sections 1–6 เรียงตามลำดับ",
+              all(label in revenue_text for label in
+                  ("สัดส่วนโครงสร้างรายได้ล่าสุด",
+                   "โครงสร้างรายได้แยกตามสินค้าและบริการ",
+                   "โครงสร้างรายได้แยกตามสายธุรกิจ",
+                   "สัดส่วนรายได้แยกตามภูมิภาค",
+                   "ตารางเปรียบเทียบยอดขายและมาร์จิ้นรายกลุ่ม",
+                   "ตัวชี้วัดเชิงปริมาณรายกลุ่ม")),
+              revenue_text[:1000])
+        check("Revenue deep dive: ไม่มี dropdown มุมมองโครงสร้างรายได้",
+              not any("มุมมองโครงสร้างรายได้" in item.label for item in at.selectbox),
+              str([item.label for item in at.selectbox]))
+        check("Revenue deep dive: subheadings 5.1/5.2",
+              "5.1 แยกตามสินค้าและบริการ" in revenue_text
+              and "5.2 แยกตามสายธุรกิจ" in revenue_text,
+              revenue_text[:1200])
+        check("Revenue deep dive: ไม่มี expander/ฟอร์ม KPI ในหัวข้อ 6",
+              not any("เพิ่มตัวชี้วัดเสริม" in getattr(item, "label", "")
+                      or "Operational KPIs" in getattr(item, "label", "")
+                      for item in at.expander),
+              str([getattr(item, "label", "") for item in at.expander]))
+        check("Revenue deep dive: number/percent formatting helpers",
+              app.format_enterprise_value(4_320_000_000, "USD") == "$4.32B"
+              and app.format_enterprise_value(10_310_000_000, "EUR") == "€10.31B"
+              and app.format_percent_points(-11.86) == "-11.86%"
+              and app.format_percent_points(25.34) == "25.34%",
+              "formatting mismatch")
+        frames = [item.value for item in at.dataframe]
+        rev_table = next(
+            (frame for frame in frames
+             if "Latest Quarter Revenue" in frame.columns
+             and "Segment Adjusted EBITDA" in frame.columns), None
+        )
+        check("Revenue section 5: formatted revenue/EBITDA + 2-decimal percent",
+              rev_table is not None
+              and all(
+                  (str(value) == "N/A"
+                   or re.match(r"^\$[\d,]+\.\d{2}[BMT]$", str(value)))
+                  for column in ("Latest Quarter Revenue", "Latest FY Revenue",
+                                 "Segment Adjusted EBITDA")
+                  for value in rev_table[column]
+              )
+              and all(
+                  (str(value) == "N/A"
+                   or re.match(r"^-?\d+\.\d{2}%$", str(value)))
+                  for column in ("YoY (%)", "3Y CAGR (%)", "Share (%)",
+                                 "Gross Margin (%)", "Operating Margin (%)")
+                  for value in rev_table[column]
+              )
+              and any("หน่วยตัวเลขทางการเงิน: USD" in str(item.value)
+                      and "Period-average FX" in str(item.value)
+                      for item in at.caption),
+              str(rev_table.head(2).to_dict("records")) if rev_table is not None else "no table")
+        kpi_pivot = next(
+            (frame for frame in frames
+             if "ตัวชี้วัด (KPI)" in frame.columns and "หน่วย" in frame.columns), None
+        )
+        check("Revenue section 6: KPI pivot has no source_note/Revenue column",
+              kpi_pivot is not None and "source_note" not in kpi_pivot.columns
+              and "Revenue (latest FY)" not in kpi_pivot.columns
+              and any(column.startswith("FY ") for column in kpi_pivot.columns),
+              str(kpi_pivot.columns.tolist()) if kpi_pivot is not None else "no pivot")
+
+        def money_value(text):
+            if text is None or str(text) == "N/A":
+                return None
+            cleaned = re.sub(r"[^0-9.\-]", "", str(text).replace(",", ""))
+            if not cleaned:
+                return None
+            value = float(cleaned)
+            suffix = str(text).strip().upper()[-1]
+            if suffix == "B":
+                value *= 1_000_000_000
+            elif suffix == "M":
+                value *= 1_000_000
+            elif suffix == "T":
+                value *= 1_000_000_000_000
+            return value
+
+        def descending_with_na_last(values):
+            present = [value for value in values if value is not None]
+            return present == sorted(present, reverse=True) and all(
+                value is None for value in values[len(present):]
+            )
+
+        mix_table = next((frame for frame in frames
+                          if "Revenue Model" in frame.columns
+                          and "รายได้ปีล่าสุด" in frame.columns), None)
+        check("Revenue Mix table: descending by latest revenue",
+              mix_table is not None and descending_with_na_last([
+                  money_value(value) for value in mix_table["รายได้ปีล่าสุด"]
+              ]), str(mix_table.to_dict("records")[:2]) if mix_table is not None else "no mix table")
+        geo_frame = next((frame for frame in frames
+                          if "ภูมิภาค / ประเทศ" in frame.columns), None)
+        geo_names = list(geo_frame["ภูมิภาค / ประเทศ"]) if geo_frame is not None else []
+        geo_values = [money_value(value) for value in geo_frame["รายได้ล่าสุด"]] \
+            if geo_frame is not None else []
+        non_other_values = [
+            value for name, value in zip(geo_names, geo_values)
+            if not any(token in str(name).lower() for token in
+                       ("other", "unallocated", "elimination"))
+        ]
+        has_geo_other = any(
+            token in str(name).lower()
+            for name in geo_names
+            for token in ("other", "unallocated", "elimination")
+        )
+        geo_other_last = (not has_geo_other) or (
+            bool(geo_names) and any(
+                token in str(geo_names[-1]).lower()
+                for token in ("other", "unallocated", "elimination")
+            )
+        )
+        check("Geographic table: descending + Other last",
+              geo_frame is not None
+              and descending_with_na_last(non_other_values)
+              and geo_other_last,
+              str(geo_names))
+        section5_frames = [
+            frame for frame in frames
+            if "Latest FY Revenue" in frame.columns
+            and "Segment Adjusted EBITDA" in frame.columns
+        ]
+        section5_ok = len(section5_frames) == 2
+        for frame in section5_frames:
+            annual = [money_value(value) for value in frame["Latest FY Revenue"]]
+            quarter = [money_value(value) for value in frame["Latest Quarter Revenue"]]
+            chosen = [a if a not in (None, 0) else q for a, q in zip(annual, quarter)]
+            if not descending_with_na_last(chosen):
+                section5_ok = False
+        check("Section 5.1/5.2: descending FY revenue with fallback + N/A last",
+              section5_ok, str([list(frame["Latest FY Revenue"]) for frame in section5_frames]))
+        check("Revenue deep dive: ไม่มี expander ปรับแต่งในส่วนที่ 1",
+              not any("ปรับแต่งหมวดหมู่รายได้" in getattr(item, "label", "")
+                      for item in at.expander),
+              str([getattr(item, "label", "") for item in at.expander]))
+        check("Stock Analysis: annual/quarterly range controls อยู่ในหัวข้อ",
+              [item.label for item in at.selectbox[:8]] ==
+              ["Ticker ใน DB", "ประเภทกราฟ", "งบรายปี (Annual)", "งบรายไตรมาส (Quarterly)",
+               "งบรายปี (Annual)", "งบรายไตรมาส (Quarterly)",
+               "งบรายปี (Annual)", "งบรายไตรมาส (Quarterly)"],
+              str([item.label for item in at.selectbox[:8]]))
+        metric_labels = [item.label for item in at.metric]
+        markdown_after_valuation = [str(item.value) for item in at.markdown]
+        check("Stock Analysis: การ์ดตลาด Yahoo 4 ใบก่อนกราฟ",
+              {"ราคาล่าสุด (Yahoo)", "กรอบราคา 52 สัปดาห์",
+               "Market Cap / Beta", "เป้าหมายนักวิเคราะห์"} <= set(metric_labels),
+              str(metric_labels))
+        check("Valuation: การ์ด Multiples + Quality ครบ",
+              {"EV/EBITDA", "P/B", "P/S", "P/FCF", "Enterprise Value",
+               "ROIC (%)", "ROE (%)", "D/E Ratio", "FCF Yield (%)",
+               "Dividend Yield (%)", "ROIIC 3Y (%)", "ROIIC 5Y (%)", "FCF Margin (%)",
+               "Cash Conversion Cycle (วัน)", "SBC % of Revenue"} <= set(metric_labels),
+              str(metric_labels))
+        check("Overview: Yahoo Dividend Yield display-only + 5Y caption",
+              {"Dividend Yield (Yahoo)", "Dividend Rate (Yahoo)",
+               "Ex-Dividend Date (Yahoo)"} <= set(metric_labels)
+              and any(item.label == "Dividend Yield (Yahoo)" and item.value == "0.82%"
+                      for item in at.metric)
+              and any("5Y Avg Yield: 1.21%" in str(item.value)
+                      and "Yahoo · Display-only" in str(item.value)
+                      for item in at.caption)
+              and any("[Yahoo · Display-only]" in value
+                      for value in markdown_after_valuation)
+              and "Dividend Yield (%)" in metric_labels,
+              str([(item.label, item.value) for item in at.metric
+                   if "Dividend" in item.label or "Ex-Dividend" in item.label]))
+        check("Valuation: ไม่มี slider/ช่องกรอกสมมติฐานหลัก",
+              len(at.slider) == 0
+              and not ({"Target Buy Price ($)", "Min DCF MoS (%)"}
+                       & set(item.label for item in at.number_input))
+              and not any("Graham Growth g (%)" in item.label
+                          for item in at.number_input),
+              f"sliders={len(at.slider)} inputs={[item.label for item in at.number_input]}")
+        check("Valuation: โซนราคา 3 ระดับ + banner",
+              {"🟢 โซนน่าซื้อ", "🟡 โซนเหมาะสม",
+               "🔴 โซนแพง"} <= set(metric_labels)
+              and any("สรุป Fair Value & โซนราคาซื้อ" in value
+                      for value in markdown_after_valuation),
+              str(metric_labels))
+        check("Valuation: DCF 3 การ์ด Bear/Base/Bull + radio",
+              {"Bear (อนุรักษนิยม)", "Base (กรณีฐาน)", "Bull (กรณีดี)"}
+              <= set(metric_labels)
+              and any("ฐานกระแสเงินสด" in getattr(item, "label", "")
+                      and any("Adjusted FCFF — Normalized 3Y" in str(option)
+                              for option in getattr(item, "options", []))
+                      and any("Adjusted FCFF — TTM" in str(option)
+                              for option in getattr(item, "options", []))
+                      for item in at.radio),
+              str([(item.label, list(item.options)) for item in at.radio]))
+        caption_values = [str(item.value) for item in at.caption]
+        check("Valuation: คำอธิบายวิธีประเมินแยกตามโมเดล",
+              any("รองรับทั้งโหมด Normalized 3Y และ TTM" in value
+                  for value in caption_values)
+              and any("หากข้อมูลไม่เพียงพอจะแสดง N/A" in value
+                      for value in caption_values)
+              and any("เปรียบเทียบ P/E ปัจจุบันกับค่ามัธยฐาน P/E ในอดีต" in value
+                      for value in caption_values)
+              and any("ใช้เป็นมุมมองเปรียบเทียบเสริม" in value
+                      for value in caption_values)
+              and not any("คำอธิบายวิธีประเมินมูลค่าหุ้น (Valuation Methodology)" in value
+                          for value in list(markdown_after_valuation) + caption_values),
+              str(caption_values[:12]))
+        check("Valuation: Audit Breakdown + Sector section",
+              any("ดูวิธีคำนวณ DCF ทีละขั้นตอน" in getattr(item, "label", "")
+                  for item in at.expander)
+              and any("Sector / Relative Fair Value" in value
+                      for value in markdown_after_valuation)
+              and {"1. DCF Fair Value (Base)", "2. Sector/Relative Fair Value",
+                   "3. Graham Fair Value"} <= set(metric_labels),
+              str(metric_labels))
+        check("Valuation: Sector แสดง Historical median/Fallback",
+              any(("Historical median" in str(item.value)
+                   or "Fallback" in str(item.value))
+                  and "x" in str(item.value) for item in at.caption),
+              str([item.value for item in at.caption][:12]))
+        check("Valuation: EV/EBITDA reference EBITDA + D&A USD",
+              any("Company-level EBITDA (USD): $51.59B" in value
+                  for value in caption_values)
+              and any("D&A (depreciation_amortization, USD): $8.78B" in value
+                      for value in caption_values)
+              and not any("Segment Adjusted EBITDA" in value
+                          for value in caption_values),
+              str([value for value in caption_values
+                   if "EBITDA" in value or "D&A" in value]))
+        check("Valuation: DCF ไม่มี Custom Settings / Target / Save",
+              not any("ปรับสมมติฐาน DCF ด้วยตนเอง" in getattr(item, "label", "")
+                      for item in at.expander)
+              and not any("บันทึกค่าหุ้นนี้" in item.label or "รีเซ็ตเป็นค่าเริ่มต้น" in item.label
+                          for item in at.button),
+              str([getattr(item, "label", "") for item in at.expander]))
+        check("Valuation: Graham table 4 คอลัมน์ + summary + hide index",
+              any({"ระดับการเติบโตของกำไร", "ราคายุติธรรม ($)",
+                   "ส่วนต่างเทียบราคาตลาด", "ความคุ้มค่า"} <= set(frame.value.columns)
+                  for frame in at.dataframe)
+              and {"ราคาตลาดอ้างอิง (Close Price)",
+                   "กำไรต่อหุ้น 12 เดือน (TTM EPS)",
+                   "ดอกเบี้ยพันธบัตร AAA (Y)"} <= set(metric_labels)
+              and "hide_index=True" in app_source
+              and not any("ไม่มีตัวเลขติดลบ" in str(item.value) for item in at.caption),
+              str([list(frame.value.columns) for frame in at.dataframe][:6]))
+        graham_frame = next(
+            (frame.value for frame in at.dataframe
+             if "ระดับการเติบโตของกำไร" in frame.value.columns), None
+        )
+        graham_labels = list(graham_frame["ระดับการเติบโตของกำไร"]) if graham_frame is not None else []
+        graham_values = ([float(value) for value in graham_frame["ราคายุติธรรม ($)"]]
+                         if graham_frame is not None else [])
+        expected_graham_values = [48.73930082635463, 106.07965473971304,
+                                  140.48386708772807, 163.42000865307142,
+                                  186.35615021841477, 220.76036256642982]
+        check("Valuation: Graham EPS CAGR 3Y/5Y informational block",
+              metric_text(at, "Historical EPS CAGR (3Y)") == "21.64%"
+              and metric_text(at, "Historical EPS CAGR (5Y)") == "49.77%"
+              and any("annualized diluted EPS growth over 3 years" in str(item.value)
+                      for item in at.caption)
+              and any("annualized diluted EPS growth over 5 years" in str(item.value)
+                      for item in at.caption),
+              str((metric_text(at, "Historical EPS CAGR (3Y)"),
+                   metric_text(at, "Historical EPS CAGR (5Y)"))))
+        check("Valuation: Market Growth Reference block",
+              metric_text(at, "Yahoo Finance Earnings Growth") == "84.6%"
+              and any("Market Growth Reference" in str(item.value)
+                      for item in at.caption)
+              and not any("Market Growth Reference" in value
+                          for value in markdown_after_valuation)
+              and any("Source: market_daily.growth_estimate" in str(item.value)
+                      for item in at.caption)
+              and any("not a verified horizon Forward EPS CAGR" in str(item.value)
+                      for item in at.caption),
+              str((metric_text(at, "Yahoo Finance Earnings Growth"),
+                   [str(item.value) for item in at.caption
+                    if "growth_estimate" in str(item.value)
+                    or "Forward EPS CAGR" in str(item.value)])))
+        check("Valuation: Graham 6 growth scenarios unchanged",
+              graham_labels == ["0%", "5%", "8%", "10%", "12%", "15%"],
+              str(graham_labels))
+        check("Valuation: Graham Fair Values numerically unchanged",
+              len(graham_values) == len(expected_graham_values)
+              and all(abs(actual - expected) < 1e-4
+                      for actual, expected in zip(graham_values, expected_graham_values)),
+              str(graham_values))
+        check("Valuation: EPS CAGR + Market Growth Reference 3-column block",
+              "reference_columns = st.columns(3, gap=\"small\")" in app_source
+              and app_source.index("reference_columns = st.columns(3, gap=\"small\")")
+              < app_source.index("graham_frame = pd.DataFrame(display_rows)"),
+              "Reference metrics placement")
+        check("Valuation: top summary compact balanced layout",
+              'with st.container(key="valuation_summary_compact")' in app_source
+              and 'fair_columns = st.columns(3, gap="small", vertical_alignment="bottom")' in app_source
+              and 'zone_columns = st.columns(3, gap="small", vertical_alignment="bottom")' in app_source
+              and 'method_columns = st.columns(len(sector_methods), gap="small", vertical_alignment="top")' in app_source,
+              "top summary layout")
+        graham_table_source = app_source.split(
+            "graham_frame = pd.DataFrame(display_rows)", 1
+        )[1][:1600]
+        check("Valuation: Graham table compact proportional + aligned fair value",
+              'width="content"' in graham_table_source
+              and "use_container_width=True" not in graham_table_source
+              and 'column_config={' in graham_table_source
+              and 'width=150, alignment="right"' in graham_table_source
+              and 'width=380, alignment="left"' in graham_table_source
+              and 'width=200, alignment="center"' in graham_table_source
+              and 'width=125, alignment="center"' in graham_table_source,
+              graham_table_source[:400])
+        check("Graham comparison: upside / market expensive wording",
+              "มูลค่าสูงกว่าตลาด" in app.format_graham_comparison(120.0, 100.0)
+              and "Upside" in app.format_graham_comparison(120.0, 100.0)
+              and "มูลค่าต่ำกว่าตลาด" in app.format_graham_comparison(80.0, 100.0)
+              and "ตลาดแพงกว่า" in app.format_graham_comparison(80.0, 100.0),
+              app.format_graham_comparison(120.0, 100.0))
+        check("Valuation: matrix dark green CSS",
+              "color: #0f172a" in app_source
+              and "font-weight: 600" in app_source)
+        zone_markers = {
+            "overview": next((index for index, value in enumerate(markdown_after_valuation)
+                              if "Valuation Multiples & Quality Ratios" in value), None),
+            "zones": next((index for index, value in enumerate(markdown_after_valuation)
+                           if "สรุป Fair Value & โซนราคาซื้อ" in value), None),
+            "dcf": next((index for index, value in enumerate(markdown_after_valuation)
+                          if "1. DCF Fair Value" in value), None),
+            "graham": next((index for index, value in enumerate(markdown_after_valuation)
+                             if "3. Benjamin Graham" in value), None),
+        }
+        check("Valuation: Overview → โซนราคา → DCF → Graham",
+              None not in zone_markers.values()
+              and zone_markers["overview"] < zone_markers["zones"]
+              < zone_markers["dcf"] < zone_markers["graham"],
+              str(zone_markers))
+        success_values = [str(item.value) for item in at.success]
+        alert_values = ([str(item.value) for item in at.success]
+                         + [str(item.value) for item in at.warning]
+                         + [str(item.value) for item in at.error])
+        check("Valuation: badges Quality / Valuation / zone alert",
+              any("Quality:" in value for value in success_values)
+              and any("Valuation:" in value for value in success_values)
+              and any("โซนราคา" in value for value in alert_values),
+              str(success_values))
+        check("Valuation: SEC EDGAR badge + ไม่มี Yahoo block",
+              any("[SEC EDGAR]" in value for value in markdown_after_valuation)
+              and not any("[Yahoo Finance" in value for value in markdown_after_valuation),
+              str([value for value in markdown_after_valuation if "SEC EDGAR" in value or "Yahoo" in value]))
+        check("Valuation: ไม่มี Yahoo forward cards",
+              not ({"Forward P/E", "Forward EPS", "Forward PEG", "Growth Estimate"}
+                   & set(metric_labels)), str(metric_labels))
+        check("Overview: Formula & SEC Source expander",
+              any("ที่มาและสูตรการคำนวณตัวชี้วัด" in getattr(item, "label", "")
+                  for item in at.expander),
+              str([getattr(item, "label", "") for item in at.expander]))
+        metric_help = next(
+            (getattr(item, "help", "") for item in at.metric
+             if item.label == "Trailing P/E"), "")
+        check("Overview: ratio metric มี help tooltip สูตร",
+              "Close Price / TTM Diluted EPS" in str(metric_help),
+              str(metric_help))
+        check("Stock Analysis: ไม่แสดงวันประกาศงบจาก Yahoo ในหน้าวิเคราะห์",
+              not any("วันประกาศงบล่าสุด" in item.value for item in at.info),
+              str([item.value for item in at.info]))
+        markdown_values = [str(item.value) for item in at.markdown]
+        app_source = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
+        positions = {
+            "market": next((index for index, value in enumerate(markdown_values)
+                            if "ข้อมูลตลาดล่าสุด" in value), None),
+            "overview": next((index for index, value in enumerate(markdown_values)
+                              if "ภาพรวมหุ้น (Overview)" in value), None),
+            "price": next((index for index, value in enumerate(markdown_values)
+                           if "กราฟราคาหุ้น" in value), None),
+            "bs": next((index for index, value in enumerate(markdown_values)
+                        if "• งบดุล" in value), None),
+        }
+        check("ลำดับ: ตลาด → Overview → กราฟราคา → งบดุล",
+              None not in positions.values()
+              and positions["market"] < positions["overview"]
+              < positions["price"] < positions["bs"],
+              str(positions))
+        source_market = app_source.index("render_market_snapshot(snapshot)")
+        source_overview = app_source.index("render_multiples_overview(ticker)")
+        source_price = app_source.index("render_price_chart(ticker)")
+        check("ลำดับการเรียก: Market → Overview → Price",
+              source_market < source_overview < source_price,
+              f"{source_market}/{source_overview}/{source_price}")
+        check("Yahoo market caption ก่อน Overview",
+              any("ข้อมูลตลาดและคาดการณ์จาก Yahoo Finance" in str(item.value)
+                  for item in at.caption), str([item.value for item in at.caption][:5]))
+        app_source = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
+        check("กราฟราคาไม่ซ้ำซ้อน: render_price_chart ถูกเรียกครั้งเดียว",
+              app_source.count("render_price_chart(ticker)") == 1,
+              str(app_source.count("render_price_chart(ticker)")))
+        check("กราฟราคาไม่ซ้ำซ้อน: หัวข้อกราฟราคาปรากฏครั้งเดียว",
+              sum("กราฟราคาหุ้น" in value for value in markdown_values) == 1,
+              str(sum("กราฟราคาหุ้น" in value for value in markdown_values)))
+        check("ค่าเริ่มต้นกราฟงบการเงิน = กราฟแท่ง",
+              at.selectbox[1].value == "กราฟแท่ง", str(at.selectbox[1].value))
+        timeframe_radios = [item for item in at.radio if item.label == "Timeframe (TF)"]
+        check("Price timeframe: มี ALL และค่าเริ่มต้น 1D",
+              bool(timeframe_radios)
+              and "ALL" in list(timeframe_radios[0].options)
+              and timeframe_radios[0].value == "1D",
+              str(timeframe_radios[0].options) if timeframe_radios else "missing radio")
+        check("ค่าเริ่มต้น EMA = 20/50/200",
+              list(at.multiselect[0].value) == ["EMA 20", "EMA 50", "EMA 200"],
+              str(at.multiselect[0].value))
+        markdown_values = [str(item.value) for item in at.markdown]
+        check("กราฟงบการเงิน: หัวข้อ USD Millions",
+              any("USD Millions" in value for value in markdown_values),
+              str(markdown_values[:8]))
+        check("กราฟงบการเงิน: หัวข้อ % Ratio",
+              any("% Ratio" in value for value in markdown_values),
+              str(markdown_values[:8]))
+        check("กราฟงบการเงิน: หัวข้อ % Margin + Diluted EPS",
+              any("% Margin" in value for value in markdown_values)
+              and any("Diluted EPS" in value for value in markdown_values),
+              str([value for value in markdown_values if "Margin" in value or "EPS" in value]))
+        check("กราฟ CF: Dividends + Buybacks vs FCF",
+              any("Dividends + Buybacks vs FCF" in value for value in markdown_values),
+              str([value for value in markdown_values if "Dividends" in value]))
+        statement_frames = [item.value for item in at.dataframe]
+        annual_div_frames = [
+            frame for frame in statement_frames
+            if {"Year", "Annual DPS", "Dividends Count",
+                "Year-End Price", "Annual Yield %"} <= set(frame.columns)
+        ]
+        payout_div_frames = [
+            frame for frame in statement_frames
+            if {"Ex-Date", "Pay Date (N/A)", "Amount", "Currency",
+                "Price on Ex-Date", "Yield on Ex-Date (%)"} <= set(frame.columns)
+        ]
+        check("CF: Yahoo 10Y dividend section + annual/per-payout tables",
+              any("Dividend History — Yahoo Finance (Display-only, 10Y)" in value
+                  for value in markdown_values)
+              and any("Yahoo · Display-only" in str(item.value) for item in at.caption)
+              and any("รายการปันผลรายครั้ง (Per-Payout) — Yahoo Finance"
+                      in str(getattr(item, "label", ""))
+                      for item in at.expander)
+              and bool(annual_div_frames) and bool(payout_div_frames)
+              and all(str(value) == "N/A"
+                      for value in payout_div_frames[0]["Pay Date (N/A)"])
+              and any(str(row["Year"]) == "2026" and str(row["Dividends Count"]) == "3"
+                      for row in annual_div_frames[0].to_dict("records")),
+              str(([list(frame.columns) for frame in annual_div_frames],
+                   [list(frame.columns) for frame in payout_div_frames],
+                   [getattr(item, "label", "") for item in at.expander])))
+        check("CF: Diluted Shares Trend chart",
+              any("Diluted Shares Trend (Split-Adjusted)" in value
+                  for value in markdown_values),
+              str([value for value in markdown_values if "Diluted Shares" in value]))
+        check("ป้ายแหล่งข้อมูล SEC EDGAR + ไม่มี Yahoo dividend block",
+              any("[SEC EDGAR • งบการเงินจริง]" in value for value in markdown_values)
+              and not any("[Yahoo Finance • ข้อมูลตลาดและคาดการณ์" in value
+                           for value in markdown_values),
+              str([value for value in markdown_values if "SEC EDGAR" in value or "Yahoo Finance" in value]))
+        check("Quarterly: ป้าย Unaudited (10-Q / 6-K)",
+              any("Unaudited (10-Q / 6-K)" in item.value for item in at.caption),
+              str([item.value for item in at.caption][:8]))
+        check("กราฟงบการเงิน: ไม่มีข้อความ ซ้าย —/ขวา —",
+              not any("ซ้าย —" in value or "ขวา —" in value for value in markdown_values),
+              str([value for value in markdown_values if "ซ้าย" in value or "ขวา" in value]))
+
+        at.selectbox[2].set_value("5 ปี").run()
+        check("sync ช่วงเวลารายปีทั้ง 3 งบ",
+              [at.selectbox[index].value for index in (2, 4, 6)] == ["5 ปี"] * 3,
+              str([at.selectbox[index].value for index in (2, 4, 6)]))
+
+        at.selectbox[0].set_value("JPM").run()
+        check("เลือก JPM: ไม่มี exception", len(at.exception) == 0, str(list(at.exception)))
+        jpm_markdown = " ".join(str(item.value) for item in at.markdown)
+        jpm_caption_text = " ".join(str(item.value) for item in at.caption)
+        check("JPM: zone summary ใช้ Bank/Justified P/B",
+              "สรุป Fair Value & โซนราคาซื้อ" in jpm_markdown
+              and "Justified P/B" in (jpm_markdown + jpm_caption_text)
+              and "Capital Model: Bank" in (jpm_markdown + jpm_caption_text),
+              (jpm_markdown + jpm_caption_text)[:800])
+        check("JPM: DCF section แจ้งว่าไม่มีข้อมูล FCF พอ",
+              any("ไม่มีข้อมูล FCF" in item.value or "FCF" in item.value
+                  for item in at.info),
+              str([item.value for item in at.info]))
+        jpm_metrics = [item.label for item in at.metric]
+        check("JPM: Bank cards NII/NIM/ROA/Provision",
+              {"NII", "NIM (%)", "ROA (%)", "Provision for Credit Losses"}
+              <= set(jpm_metrics), str(jpm_metrics))
+        check("JPM: Financial statements แสดง Interest Income/NII/Provision",
+              {"Interest Income", "Interest Expense", "Net Interest Income (NII)",
+               "Provision for Credit Losses"} <= set(
+                  app.load_statement("JPM", "IS", "annual")["table"].index),
+              str(app.load_statement("JPM", "IS", "annual")["table"].index))
+
+        jpm_revenue_text = " ".join(str(item.value) for item in at.markdown)
+        check("JPM: Bank Revenue sections 1–5",
+              all(label in jpm_revenue_text for label in
+                  ("Income Composition Mix", "Bank Income Trend",
+                   "Interest Spread & Provisions", "Geographic Mix",
+                   "Income & Margin")),
+              jpm_revenue_text[:1200])
+        check("JPM: Income Composition table present",
+              any("Interest Income" in str(frame.value.values)
+                  for frame in at.dataframe)
+              and bool(app.load_financial_income_breakdown("JPM")["components"]),
+              str([list(frame.value.columns) for frame in at.dataframe][:4]))
+        check("JPM: Bank Revenue renderer ไม่มี Yahoo financial block",
+              "render_bank_revenue_margin" in app_source
+              and "Yahoo Finance" not in app_source.split("def render_bank_revenue_margin", 1)[1].split("\ndef ", 1)[0])
+
+        at.selectbox[0].set_value("TSM").run()
+        check("เลือก TSM: ไม่มี exception (Graham g default ถูก clamp)",
+              len(at.exception) == 0, str(list(at.exception)))
+        check("Stock Analysis: ไม่มีป้าย 6K_HTML_UNAUDITED ที่หัวหน้า",
+              not any("Quality flags: 6K_HTML_UNAUDITED" in item.value for item in at.warning),
+              str([item.value for item in at.warning]))
+        check("Stock Analysis: มีหมายเหตุ 6-K* ใต้ quarterly",
+              any("6-K*" in item.value and "สอบบัญชี" in item.value for item in at.info),
+              str([item.value for item in at.info]))
+        check("Stock Analysis: แสดงสถานะข้อมูล FY_PROXY เป็นภาษาไทย",
+              any("สถานะข้อมูล" in item.value for item in at.caption),
+              str([item.value for item in at.caption][:5]))
+        check("Stock Analysis: ไม่มีป้าย Quality flags FY_PROXY_TTM",
+              not any("FY_PROXY_TTM" in item.value for item in at.warning),
+              str([item.value for item in at.warning]))
+
+        at.selectbox[0].set_value("GFS").run()
+        check("Valuation: Graham EPS CAGR + Market Growth missing แสดง N/A",
+              metric_text(at, "Historical EPS CAGR (3Y)") == "-15.34%"
+              and metric_text(at, "Historical EPS CAGR (5Y)") == "N/A"
+              and metric_text(at, "Yahoo Finance Earnings Growth") == "N/A"
+              and len(at.exception) == 0,
+              str((metric_text(at, "Historical EPS CAGR (3Y)"),
+                   metric_text(at, "Historical EPS CAGR (5Y)"),
+                   metric_text(at, "Yahoo Finance Earnings Growth"), list(at.exception))))
+
+        at.selectbox[0].set_value("NEE").run()
+        nee_info = " ".join(str(item.value) for item in at.info)
+        check("Valuation: Utility banner explains FCFF DCF not applicable",
+              len(at.exception) == 0
+              and "Utilities" in nee_info
+              and "MODEL_NOT_MEANINGFUL" in nee_info
+              and "CapEx" in nee_info
+              and metric_text(at, "1. DCF Fair Value (Base)") == "N/A"
+              and any("Gordon Growth Model" in str(item.value) for item in at.caption)
+              and not any("Missing Data:" in str(item.value) for item in at.warning),
+              str((list(at.exception), nee_info[:500],
+                   [str(item.value) for item in at.warning])))
+        nee_audit_frames = []
+        for frame in at.dataframe:
+            frame_df = frame.value
+            if "รายการ" in frame_df.columns and "ค่า" in frame_df.columns:
+                if "Adjusted FCFF ฐานคำนวณ" in set(frame_df["รายการ"].astype(str)):
+                    nee_audit_frames.append(frame_df)
+        nee_audit_df = nee_audit_frames[-1] if nee_audit_frames else None
+        nee_audit_map = (
+            dict(zip(nee_audit_df["รายการ"].astype(str), nee_audit_df["ค่า"].astype(str)))
+            if nee_audit_df is not None else {}
+        )
+        check("Valuation: NEE audit shows negative FCFF + WACC/Ke/Kd",
+              str(nee_audit_map.get("Adjusted FCFF ฐานคำนวณ", "")).startswith("$-")
+              and str(nee_audit_map.get("WACC", "")) == "6.37%"
+              and str(nee_audit_map.get("K_e (Cost of Equity)", "")) == "7.82%"
+              and str(nee_audit_map.get("K_d (Cost of Debt)", "")) == "4.31%",
+              str(nee_audit_map))
+
+        foreign_section5_expectations = {
+            "TSM": ["$107.45B", "$17.61B"],
+            "ASML": ["$11.65B"],
+            "NOK": ["$1.11B", "$22.51B"],
+        }
+        for foreign_ticker, expected_cells in foreign_section5_expectations.items():
+            at.selectbox[0].set_value(foreign_ticker).run()
+            foreign_frames = [item.value for item in at.dataframe]
+            foreign_section5 = [
+                frame for frame in foreign_frames
+                if "Latest FY Revenue" in frame.columns
+                and "Segment Adjusted EBITDA" in frame.columns
+            ]
+            monetary_columns = ["Latest Quarter Revenue", "Latest FY Revenue",
+                                "Segment Adjusted EBITDA"]
+            monetary_values = []
+            pct_ok = True
+            for frame in foreign_section5:
+                fy_cols = [col for col in frame.columns if col.startswith("FY ")]
+                for column in monetary_columns + fy_cols:
+                    for value in frame[column]:
+                        text = str(value)
+                        monetary_values.append(text)
+                        if text != "N/A" and not re.match(r"^\$-?[\d,]+\.\d{2}[BMT]?$", text):
+                            pct_ok = False
+                for column in ("YoY (%)", "3Y CAGR (%)", "Share (%)",
+                               "Gross Margin (%)", "Operating Margin (%)"):
+                    for value in frame[column]:
+                        text = str(value)
+                        if text != "N/A" and not re.match(r"^-?[\d,]+\.\d{2}%$", text):
+                            pct_ok = False
+            foreign_caption = any(
+                "หน่วยตัวเลขทางการเงิน: USD" in str(item.value)
+                and "Period-average FX" in str(item.value)
+                for item in at.caption
+            )
+            foreign_kpi_ok = any(
+                "ตัวชี้วัด (KPI)" in frame.columns and "หน่วย" in frame.columns
+                and "source_note" not in frame.columns
+                and "Revenue (latest FY)" not in frame.columns
+                for frame in foreign_frames
+            )
+            check(f"Revenue section 5 USD: {foreign_ticker} monetary cells + USD caption",
+                  len(at.exception) == 0 and bool(foreign_section5)
+                  and pct_ok and foreign_caption and foreign_kpi_ok
+                  and all(any(expected in value for value in monetary_values)
+                          for expected in expected_cells),
+                  str((monetary_values[:18], foreign_caption,
+                       foreign_kpi_ok, list(at.exception))))
+
+        at.sidebar.radio[0].set_value("Stock Ranking").run()
+        check("render Stock Ranking: ไม่มี exception", len(at.exception) == 0, str(list(at.exception)))
+        check("render Stock Ranking: มีตารางทั้งหมด",
+              len(at.dataframe) >= 1
+              and {"Ticker", "Target Buy", "Quality (%)", "Valuation (%)",
+                   "DCF MoS (%)", "สถานะเข้าซื้อ"} <= set(at.dataframe[0].value.columns),
+              str(list(at.dataframe[0].value.columns)) if len(at.dataframe) else "no dataframe")
+        check("render Stock Ranking: มี filter Capital Model + sort",
+              len(at.selectbox) >= 2
+              and at.selectbox[0].label == "Capital Model"
+              and at.selectbox[1].label == "เรียงลำดับตาม",
+              str([(item.label, item.value) for item in at.selectbox[:2]]))
+
+    print("\n=== RESULT ===")
+    if failures:
+        print(f"FAILED — {len(failures)}/{checks} checks ล้มเหลว")
+        for name in failures:
+            print(f"  - {name}")
+        return 1
+    print(f"PASS — {checks}/{checks} checks | app import/syntax + cached data prep + valuation + ranking")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

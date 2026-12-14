@@ -1,0 +1,1363 @@
+"""Canonical & Normalization Layer — Step 3.
+
+แปลงข้อมูลดิบจาก SEC (รูปแบบ XBRL facts) ให้เป็น CanonicalFact ที่สะอาด
+พร้อม INSERT ลงตาราง ``canonical_financials`` (ยังไม่เขียน DB ในขั้นนี้)
+
+กฎที่ implement (AGENT_ENTRYPOINT.md + specs/01_Technical_Spec.md):
+- G1  YTD-to-Standalone   : 3M/6M/9M/12M → งวดเดี่ยว (Q1–Q4, H1/H2, FY)  §7.1
+- G2  Sign normalization  : abs() เฉพาะ capex / dividends_paid / buybacks / interest_expense
+- G3  ADR currency + ratio: IS/CF ใช้ period-average FX, BS ใช้ period-end FX
+                            reporting_currency == 'USD' → fx = 1.0 (FX_FORCED_USD)
+                            adr_ratio คูณเฉพาะ per-share (EPS, BVPS) — I-1
+- G4  6-K HTML            : ocf/fcf เป็น NULL ได้ + flag '6K_HTML_UNAUDITED' — I-8
+- G5  Non-calendar FY     : อ้าง period_end_date + duration_days; ใช้ dei focus ถ้ามี
+- G6  Capital models      : gross_profit = revenue − cogs,
+                            operating_income = pretax_income + interest_expense
+                            เฉพาะ model standard; bank/insurance/reit ห้าม derive — I-7
+- I-3 H/9M                : รองรับ ADR ที่รายงานครึ่งปี/9 เดือน
+- I-4 FY proxy TTM        : ``compute_ttm`` ใช้ FY + flag 'FY_PROXY_TTM' เมื่องบปีเดียว
+- I-5 FX basis            : average (IS/CF) / period-end (BS)
+- I-6 PEG                 : แยก trailing/forward ที่ metrics layer (module นี้ไม่คำนวณ PEG)
+
+ข้อจำกัดที่ตั้งใจ:
+- pure functions, stdlib only, no network, no DB writes
+- ไม่เดาค่า: ข้อมูลขาด → value = None + quality flag
+- ``de_cumulation`` ใช้ค่า enum ที่มีใน DB เท่านั้น (NONE/DIRECT_QUARTER/YTD_DIFF/
+  Q4_DERIVED/FY_DIRECT); ครึ่งปีที่รายงานมาตรง ๆ ใช้ 'NONE' (ไม่มี DIRECT_HALF
+  ใน schema — จะเพิ่มได้ต่อเมื่อ Owner อนุมัติแก้ schema)
+"""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from dataclasses import dataclass, replace
+from datetime import date, timedelta
+from typing import Iterable, Mapping, Sequence
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+STATEMENT_TYPES = ("IS", "BS", "CF")
+CAPITAL_MODELS = (
+    "asset_light", "asset_heavy", "bank", "insurance", "utility",
+    "reit", "unclassified", "standard",
+)
+FINANCIAL_MODELS = frozenset({"bank", "insurance"})
+# กลุ่มที่ห้าม derive gross profit/operating income (I-7 / G6)
+NO_DERIVED_MODELS = frozenset({"bank", "insurance", "reit", "utility", "unclassified"})
+
+# ช่วง duration (วัน) → period_type ตาม G5
+PERIOD_DURATION_RANGES = (
+    ("Q", 75, 105),
+    ("H", 160, 200),
+    ("9M", 250, 290),
+    ("Y", 350, 380),
+)
+
+SIGN_MAGNITUDE_ITEMS = frozenset({"capex", "dividends_paid", "buybacks", "interest_expense",
+                                   "interest_paid", "intangible_capex"})
+PER_SHARE_ITEMS = frozenset({"eps_basic", "eps_diluted", "dividends_per_share", "bvps"})
+SHARES_ITEMS = frozenset({"shares_basic_wa", "shares_diluted_wa", "shares_outstanding"})
+
+# metric gating สำหรับ FINANCIAL (I-7): ห้าม ROIC/FCF/FCF yield/EV-EBITDA/DCF/MOS
+FINANCIAL_SKIPPED_METRICS = frozenset(
+    {"roic", "fcf", "fcf_yield", "ev_ebitda", "dcf_value", "margin_of_safety"}
+)
+METRIC_NAMES = (
+    "pe_ttm",
+    "forward_pe",
+    "peg",
+    "pb",
+    "roe",
+    "roic",
+    "fcf_yield",
+    "ev_ebitda",
+    "dcf_value",
+    "graham_number",
+    "margin_of_safety",
+)
+
+Q4_DERIVED = "Q4_DERIVED"
+YTD_DIFF = "YTD_DIFF"
+DIRECT_QUARTER = "DIRECT_QUARTER"
+FY_DIRECT = "FY_DIRECT"
+NO_TRANSFORM = "NONE"
+
+_UNSET = object()
+
+
+# ---------------------------------------------------------------------------
+# Input / output models
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Company:
+    """ข้อมูล registry ที่ canonical layer ต้องใช้ (subset ของตาราง companies)"""
+
+    ticker: str
+    reporting_currency: str
+    security_type: str = "US"          # 'US' | 'ADR'
+    adr_ratio: float = 1.0             # 1 ADR = กี่ ordinary shares
+    capital_model: str = "standard"
+    fiscal_year_end: str | None = None  # 'MM-DD'
+    accounting_standard: str = "US_GAAP"
+
+    def __post_init__(self) -> None:
+        if self.adr_ratio <= 0:
+            raise ValueError(f"{self.ticker}: adr_ratio must be > 0")
+        if self.capital_model not in CAPITAL_MODELS:
+            raise ValueError(f"{self.ticker}: unknown capital_model {self.capital_model!r}")
+        if self.security_type not in ("US", "ADR"):
+            raise ValueError(f"{self.ticker}: security_type must be US/ADR")
+        if self.accounting_standard not in ("US_GAAP", "IFRS"):
+            raise ValueError(f"{self.ticker}: accounting_standard must be US_GAAP/IFRS")
+
+
+@dataclass(frozen=True)
+class RawFact:
+    """1 ตัวเลขดิบจาก SEC/XBRL (input ของ canonical layer)"""
+
+    statement_type: str                # 'IS' | 'BS' | 'CF'
+    line_item: str                     # canonical key (§6)
+    period_end_date: date
+    value: float | None
+    source_tag: str = ""
+    source_taxonomy: str = ""          # 'us-gaap' | 'ifrs-full' | 'dei' | 'custom'
+    period_start_date: date | None = None
+    duration_days: int | None = None
+    currency: str | None = None        # None = company.reporting_currency
+    form_type: str = "10-Q"            # '10-K','10-Q','20-F','6-K', ...
+    filing_id: int = 0
+    accession_number: str = ""
+    filed_date: date | None = None
+    fiscal_year: int | None = None     # dei:DocumentFiscalYearFocus
+    fiscal_period: str | None = None   # dei:DocumentFiscalPeriodFocus
+    unit_basis: str | None = None      # None = derive from line_item
+
+
+@dataclass(frozen=True)
+class FxRate:
+    """FX ของงวด — average สำหรับ IS/CF, period-end สำหรับ BS (I-5)"""
+
+    currency: str
+    period_end_date: date
+    average_to_usd: float | None = None
+    period_end_to_usd: float | None = None
+
+
+@dataclass(frozen=True)
+class CanonicalFact:
+    """แถวพร้อม INSERT ลง canonical_financials (ยกเว้น financial_id/ingested_at)"""
+
+    ticker: str
+    filing_id: int
+    statement_type: str
+    line_item: str
+    period_type: str                   # 'I' | 'Q' | 'H' | '9M' | 'Y'
+    period_end_date: date
+    period_start_date: date | None
+    duration_days: int | None
+    fiscal_year: int
+    fiscal_period: str
+    unit_basis: str                    # currency_amount | per_share | shares
+    raw_value_local: float | None
+    value_local: float | None
+    de_cumulation: str
+    fx_to_usd: float
+    value_usd: float | None
+    reporting_currency: str
+    source_taxonomy: str | None
+    source_tag: str | None
+    quality_flags: tuple[str, ...] = ()
+    notes: str | None = None
+    accounting_standard: str = "US_GAAP"
+    filed_date: date | None = None
+
+    @property
+    def quality_flag(self) -> str:
+        return self.quality_flags[0] if self.quality_flags else "OK"
+
+    def as_row(self) -> dict:
+        """dict พร้อม insert (ชื่อคอลัมน์ตรงกับ schema §5.3)"""
+        return {
+            "ticker": self.ticker,
+            "filing_id": self.filing_id,
+            "statement_type": self.statement_type,
+            "line_item": self.line_item,
+            "period_type": self.period_type,
+            "period_end_date": self.period_end_date.isoformat(),
+            "period_start_date": self.period_start_date.isoformat() if self.period_start_date else None,
+            "duration_days": self.duration_days,
+            "fiscal_year": self.fiscal_year,
+            "fiscal_period": self.fiscal_period,
+            "unit_basis": self.unit_basis,
+            "raw_value_local": self.raw_value_local,
+            "value_local": self.value_local,
+            "de_cumulation": self.de_cumulation,
+            "fx_to_usd": self.fx_to_usd,
+            "value_usd": self.value_usd,
+            "reporting_currency": self.reporting_currency,
+            "source_taxonomy": self.source_taxonomy,
+            "source_tag": self.source_tag,
+            "quality_flag": self.quality_flag,
+            "quality_flags": json.dumps(list(self.quality_flags)),
+            "notes": self.notes,
+            "accounting_standard": self.accounting_standard,
+            "filed_date": self.filed_date.isoformat() if self.filed_date else None,
+        }
+
+
+@dataclass(frozen=True)
+class Rejection:
+    """แถวที่ถูกปฏิเสธ — ห้าม insert (spec G3/G5)"""
+
+    raw: RawFact | None
+    reason: str
+    detail: str = ""
+
+
+@dataclass
+class CanonicalizationResult:
+    facts: list[CanonicalFact]
+    rejected: list[Rejection]
+
+    def rejected_reasons(self) -> list[str]:
+        return [r.reason for r in self.rejected]
+
+
+STANDARD_SPLIT_RATIOS = (2.0, 3.0, 4.0, 5.0, 10.0, 20.0)
+
+
+@dataclass(frozen=True)
+class SplitEvent:
+    fiscal_year: int | None
+    ratio: float
+    event_date: date | None = None
+    post_value: float | None = None
+
+
+def detect_split_events(
+    annual_shares: Mapping[int, float] | Sequence[tuple[int, float]],
+    tolerance: float = 0.02,
+) -> list[SplitEvent]:
+    """Detect standard stock splits from year-over-year diluted shares."""
+    if isinstance(annual_shares, Mapping):
+        pairs = sorted(annual_shares.items())
+    else:
+        pairs = sorted(annual_shares)
+    events: list[SplitEvent] = []
+    for (_, previous), (year, current) in zip(pairs, pairs[1:]):
+        if previous is None or current is None or previous <= 0 or current <= 0:
+            continue
+        ratio = current / previous
+        for standard in STANDARD_SPLIT_RATIOS:
+            if abs(ratio - standard) / standard <= tolerance:
+                events.append(SplitEvent(int(year), float(standard)))
+                break
+    return events
+
+
+def detect_split_events_from_instants(
+    instant_shares: Sequence[tuple[date, float]],
+    tolerance: float = 0.02,
+) -> list[SplitEvent]:
+    """Detect integer stock splits at the actual period-end transition.
+
+    ``instant_shares`` must be (period_end_date, shares_outstanding) snapshots,
+    not YTD/fiscal-year diluted-share averages.
+    """
+    pairs = sorted(
+        (end, value) for end, value in instant_shares
+        if end is not None and value is not None and value > 0
+    )
+    events: list[SplitEvent] = []
+    for (_, previous), (end, current) in zip(pairs, pairs[1:]):
+        ratio = current / previous
+        for standard in STANDARD_SPLIT_RATIOS:
+            if abs(ratio - standard) / standard <= tolerance:
+                events.append(
+                    SplitEvent(None, float(standard), event_date=end, post_value=current)
+                )
+                break
+    return events
+
+
+def split_factor_for_date(events: Sequence[SplitEvent], period_end: date) -> float:
+    factor = 1.0
+    for event in events:
+        if event.event_date is not None and period_end < event.event_date:
+            factor *= event.ratio
+    return factor
+
+
+def split_factor_for_year(events: Sequence[SplitEvent], fiscal_year: int) -> float:
+    factor = 1.0
+    for event in events:
+        if event.fiscal_year is not None and int(fiscal_year) < event.fiscal_year:
+            factor *= event.ratio
+    return factor
+
+
+def adjust_split_value(value: float | None, fiscal_year: int,
+                       events: Sequence[SplitEvent], kind: str) -> float | None:
+    if value is None:
+        return None
+    factor = split_factor_for_year(events, fiscal_year)
+    if factor == 1.0:
+        return value
+    return value / factor if kind == "per_share" else value * factor
+
+
+@dataclass(frozen=True)
+class TtmValue:
+    line_item: str
+    value: float | None
+    method: str                        # 'QUARTERS' | 'FY_PROXY' | 'NA'
+    period_end_date: date | None
+    flags: tuple[str, ...] = ()
+    na_reason: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Period helpers (G5)
+# ---------------------------------------------------------------------------
+
+
+def unit_basis_for(line_item: str) -> str:
+    if line_item in PER_SHARE_ITEMS:
+        return "per_share"
+    if line_item in SHARES_ITEMS:
+        return "shares"
+    return "currency_amount"
+
+
+def classify_duration(duration_days: int) -> str | None:
+    """~90d → Q, ~180d → H, ~270d → 9M, ~365d → Y (G5)"""
+    for period_type, low, high in PERIOD_DURATION_RANGES:
+        if low <= duration_days <= high:
+            return period_type
+    return None
+
+
+def _date_safe(year: int, month: int, day: int) -> date:
+    try:
+        return date(year, month, day)
+    except ValueError:                 # เช่น FYE 02-29 ในปีที่ไม่ใช่ leap year
+        return date(year, month, 28)
+
+
+def _fy_start(company: Company, fiscal_year: int) -> date:
+    if company.fiscal_year_end:
+        month, day = (int(x) for x in company.fiscal_year_end.split("-"))
+        return _date_safe(fiscal_year - 1, month, day) + timedelta(days=1)
+    return date(fiscal_year, 1, 1)     # fallback — ต้องมี flag FISCAL_YEAR_END_MISSING
+
+
+def _quarter_number(company: Company, fiscal_year: int, period_end: date) -> int:
+    days = (period_end - _fy_start(company, fiscal_year)).days
+    quarter = round((days + 1) / 91.25)
+    return max(1, min(4, quarter))
+
+
+def _fiscal_for(
+    company: Company,
+    period_end: date,
+    *,
+    period_type: str,
+    raw_fiscal_year: int | None = None,
+    raw_fiscal_period: str | None = None,
+) -> tuple[int, str, tuple[str, ...]]:
+    """คืน (fiscal_year, fiscal_period, flags) — dei focus มาก่อนการคำนวณ (G5)"""
+    if raw_fiscal_year is not None and raw_fiscal_period:
+        return raw_fiscal_year, raw_fiscal_period, ()
+
+    extra: list[str] = []
+    if company.fiscal_year_end is None:
+        fiscal_year = period_end.year
+        extra.append("FISCAL_YEAR_END_MISSING")
+        if period_type in ("Y", "I"):
+            fiscal_period = "FY"
+        else:
+            fiscal_period = period_type      # ไม่เดาเลข Q1..Q4
+        return fiscal_year, fiscal_period, tuple(extra)
+
+    month, day = (int(x) for x in company.fiscal_year_end.split("-"))
+    fy_end_this_year = _date_safe(period_end.year, month, day)
+    fiscal_year = period_end.year if period_end <= fy_end_this_year else period_end.year + 1
+    days = (period_end - _fy_start(company, fiscal_year)).days
+
+    if period_type == "Y":
+        fiscal_period = "FY"
+    elif period_type == "9M":
+        fiscal_period = "9M"
+    elif period_type == "H":
+        fiscal_period = "H1" if days < 190 else "H2"
+    elif period_type == "Q":
+        fiscal_period = f"Q{_quarter_number(company, fiscal_year, period_end)}"
+    else:  # 'I' — BS ณ วันใดวันหนึ่ง
+        if (period_end.month, period_end.day) == (month, day):
+            fiscal_period = "FY"
+        else:
+            fiscal_period = f"Q{_quarter_number(company, fiscal_year, period_end)}"
+    return fiscal_year, fiscal_period, tuple(extra)
+
+
+# ---------------------------------------------------------------------------
+# Internals
+# ---------------------------------------------------------------------------
+
+
+class _Reject(Exception):
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(detail or reason)
+        self.reason = reason
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    raw: RawFact
+    period_type: str
+    fiscal_year: int
+    fiscal_period: str
+    duration_days: int | None
+    unit_basis: str
+    flags: tuple[str, ...]
+
+
+def _prepare(company: Company, raw: RawFact) -> _Prepared:
+    if raw.statement_type not in STATEMENT_TYPES:
+        raise _Reject("PARSE_ANOMALY", f"unknown statement_type={raw.statement_type!r}")
+    if raw.line_item not in {
+        # canonical dictionary §6 (ยอมรับเฉพาะ key ที่รู้จัก)
+        # IS
+        "revenue", "cost_of_revenue", "gross_profit", "rnd", "sga", "operating_expenses",
+        "operating_income", "interest_expense", "interest_income", "interest_paid", "other_nonoperating",
+        "provision_credit_losses", "dividend_income", "fee_other_income",
+        "pik_interest", "portfolio_gains_losses",
+        "premiums_earned", "policy_claims_benefits",
+        "pretax_income", "income_tax_expense", "net_income", "net_income_common",
+        "eps_basic", "eps_diluted", "shares_basic_wa", "shares_diluted_wa",
+        "dividends_per_share", "ebitda",
+        # BS
+        "cash_and_equivalents", "short_term_investments", "accounts_receivable", "inventory",
+        "other_current_assets", "current_assets", "ppe_net", "goodwill", "intangibles",
+        "long_term_investments", "total_assets", "accounts_payable", "short_term_debt",
+        "current_liabilities", "long_term_debt", "total_liabilities", "total_equity",
+        "minority_interest", "retained_earnings", "shares_outstanding", "real_estate_assets",
+        "operating_lease_liability", "operating_lease_liability_current",
+        "operating_lease_liability_noncurrent", "finance_lease_liability",
+        "finance_lease_liability_current", "finance_lease_liability_noncurrent",
+        # CF
+        "net_income_cf", "depreciation_amortization", "stock_based_comp", "deferred_tax",
+        "working_capital_change", "ocf", "capex", "intangible_capex", "acquisitions", "investing_cash_flow",
+        "debt_issued", "debt_repaid", "dividends_paid", "buybacks", "financing_cash_flow",
+        "fx_effect", "net_change_in_cash", "fcf",
+    }:
+        raise _Reject("PARSE_ANOMALY", f"unknown line_item={raw.line_item!r}")
+
+    currency = raw.currency or company.reporting_currency
+    if currency != company.reporting_currency:
+        raise _Reject(
+            "CURRENCY_MISMATCH",
+            f"{currency!r} != reporting_currency {company.reporting_currency!r}",
+        )
+
+    unit_basis = raw.unit_basis or unit_basis_for(raw.line_item)
+    if unit_basis not in ("currency_amount", "per_share", "shares"):
+        raise _Reject("PARSE_ANOMALY", f"unknown unit_basis={unit_basis!r}")
+
+    flags: list[str] = []
+    if raw.form_type == "6-K":
+        flags.append("6K_HTML_UNAUDITED")          # I-8 (ชื่อ flag คงเดิม)
+
+    if raw.statement_type == "BS":
+        if raw.period_start_date is not None or raw.duration_days is not None:
+            raise _Reject("PARSE_ANOMALY", "BS fact must be instant (period_type='I')")
+        fiscal_year, fiscal_period, extra = _fiscal_for(
+            company,
+            raw.period_end_date,
+            period_type="I",
+            raw_fiscal_year=raw.fiscal_year,
+            raw_fiscal_period=raw.fiscal_period,
+        )
+        return _Prepared(
+            raw, "I", fiscal_year, fiscal_period, None, unit_basis,
+            tuple(dict.fromkeys(flags + list(extra))),
+        )
+
+    start = raw.period_start_date
+    duration = raw.duration_days
+    if duration is None and start is not None:
+        duration = (raw.period_end_date - start).days + 1
+    if start is None or duration is None:
+        raise _Reject("PARSE_ANOMALY", "flow fact missing period_start_date/duration_days")
+
+    period_type = classify_duration(duration)
+    if period_type is None:
+        raise _Reject("PARSE_ANOMALY", f"duration_days={duration} outside Q/H/9M/Y ranges")
+
+    fiscal_year, fiscal_period, extra = _fiscal_for(
+        company,
+        raw.period_end_date,
+        period_type=period_type,
+        raw_fiscal_year=raw.fiscal_year,
+        raw_fiscal_period=raw.fiscal_period,
+    )
+    return _Prepared(
+        raw, period_type, fiscal_year, fiscal_period, duration, unit_basis,
+        tuple(dict.fromkeys(flags + list(extra))),
+    )
+
+
+def _precedence(prepared: _Prepared) -> tuple[date, str]:
+    return (prepared.raw.filed_date or date.min, prepared.raw.accession_number or "")
+
+
+def _select_winners(prepared: Sequence[_Prepared]) -> list[_Prepared]:
+    """Restatement policy: งวดเดียวกัน → filing ที่ใหม่ที่สุดชนะ (spec §5.3)"""
+    best: dict[tuple, _Prepared] = {}
+    for item in prepared:
+        key = (
+            item.raw.statement_type,
+            item.raw.line_item,
+            item.period_type,
+            item.raw.period_end_date,
+        )
+        current = best.get(key)
+        if current is None or _precedence(item) > _precedence(current):
+            best[key] = item
+    return list(best.values())
+
+
+def _starts_fiscal_year(company: Company, prepared: _Prepared) -> bool:
+    if prepared.raw.period_start_date is None:
+        return False
+    return abs((prepared.raw.period_start_date - _fy_start(company, prepared.fiscal_year)).days) <= 10
+
+
+def _resolve_base(
+    group: Sequence[_Prepared], target: _Prepared
+) -> tuple[float | None, _Prepared | None]:
+    """หาค่าสะสมก่อนหน้าใน FY เดียวกัน: (base_value, base_fact)
+
+    ลำดับ: cumulative period ก่อนหน้าใน FY เดียวกัน (duration สั้นกว่า ~1 ไตรมาส)
+    → ถ้าไม่มี ใช้ผลรวม Q facts ที่อยู่ภายในช่วง (Q1+Q2 สำหรับ 9M)
+    """
+    target_end = target.raw.period_end_date
+    candidates = [
+        fact
+        for fact in group
+        if fact is not target
+        and fact.period_type != "I"
+        and target.duration_days is not None
+        and fact.duration_days is not None
+        and fact.duration_days < target.duration_days
+        and 60 <= (target_end - fact.raw.period_end_date).days <= 110
+    ]
+    if candidates:
+        base = max(candidates, key=lambda f: f.duration_days or 0)
+        return base.raw.value, base
+
+    quarters = [
+        fact
+        for fact in group
+        if fact.period_type == "Q"
+        and fact.raw.period_start_date is not None
+        and fact.raw.period_start_date >= target.raw.period_start_date
+        and fact.raw.period_end_date < target_end
+    ]
+    if len(quarters) >= 2 and all(q.raw.value is not None for q in quarters):
+        return sum(q.raw.value for q in quarters), None
+    return None, None
+
+
+def _sub(left: float | None, right: float | None) -> float | None:
+    if left is None or right is None:
+        return None
+    return left - right
+
+
+def _row(
+    company: Company,
+    prepared: _Prepared,
+    period_type: str,
+    period_start: date | None,
+    period_end: date,
+    value: float | None,
+    mode: str,
+    *,
+    flags: Iterable[str] = (),
+    fiscal_period: str | None = None,
+    raw_value: float | None | object = _UNSET,
+) -> CanonicalFact:
+    if period_type == "I":
+        duration = None
+        period_start = None
+    elif period_start is not None:
+        duration = (period_end - period_start).days + 1
+    else:
+        duration = prepared.duration_days
+
+    raw_value_local = prepared.raw.value if raw_value is _UNSET else raw_value  # type: ignore[assignment]
+    all_flags = tuple(dict.fromkeys((*prepared.flags, *flags)))
+    return CanonicalFact(
+        ticker=company.ticker,
+        filing_id=prepared.raw.filing_id,
+        statement_type=prepared.raw.statement_type,
+        line_item=prepared.raw.line_item,
+        period_type=period_type,
+        period_end_date=period_end,
+        period_start_date=period_start,
+        duration_days=duration,
+        fiscal_year=prepared.fiscal_year,
+        fiscal_period=fiscal_period or prepared.fiscal_period,
+        unit_basis=prepared.unit_basis,
+        raw_value_local=raw_value_local,
+        value_local=value,
+        de_cumulation=mode,
+        fx_to_usd=1.0,
+        value_usd=None,
+        reporting_currency=company.reporting_currency,
+        source_taxonomy=prepared.raw.source_taxonomy or None,
+        source_tag=prepared.raw.source_tag or None,
+        quality_flags=all_flags,
+        notes=None,
+        accounting_standard=company.accounting_standard,
+        filed_date=prepared.raw.filed_date,
+    )
+
+
+def _build_rows(
+    company: Company,
+    prepared: Sequence[_Prepared],
+    quarterly_fiscal_years: set[int],
+) -> list[CanonicalFact]:
+    grouped: dict[tuple[str, str], list[_Prepared]] = defaultdict(list)
+    for item in prepared:
+        grouped[(item.raw.statement_type, item.raw.line_item)].append(item)
+
+    rows: list[CanonicalFact] = []
+
+    for (statement_type, _line_item), facts in grouped.items():
+        if statement_type == "BS":
+            for fact in facts:
+                rows.append(
+                    _row(company, fact, "I", None, fact.raw.period_end_date, fact.raw.value, NO_TRANSFORM)
+                )
+            continue
+
+        by_fiscal_year: dict[int, list[_Prepared]] = defaultdict(list)
+        for fact in facts:
+            by_fiscal_year[fact.fiscal_year].append(fact)
+
+        for fiscal_year, group in by_fiscal_year.items():
+            quarterly = fiscal_year in quarterly_fiscal_years
+            q_facts = [f for f in group if f.period_type == "Q"]
+            h_facts = sorted(
+                (f for f in group if f.period_type == "H"),
+                key=lambda f: f.raw.period_end_date,
+            )
+            m9_facts = [f for f in group if f.period_type == "9M"]
+            y_facts = [f for f in group if f.period_type == "Y"]
+
+            q_ends: set[date] = set()
+            for fact in q_facts:
+                rows.append(
+                    _row(
+                        company, fact, "Q",
+                        fact.raw.period_start_date, fact.raw.period_end_date,
+                        fact.raw.value, DIRECT_QUARTER,
+                    )
+                )
+                q_ends.add(fact.raw.period_end_date)
+
+            if quarterly:
+                # 6M/9M ของนักรายงานรายไตรมาส = ยอดสะสม YTD → แปลงเป็น Q2/Q3
+                for fact in h_facts + m9_facts:
+                    if fact.raw.period_end_date in q_ends:
+                        continue
+                    if not _starts_fiscal_year(company, fact):
+                        # งวดเดี่ยวที่รายงานมาตรง ๆ (ไม่ใช่ YTD)
+                        rows.append(
+                            _row(
+                                company, fact, fact.period_type,
+                                fact.raw.period_start_date, fact.raw.period_end_date,
+                                fact.raw.value, NO_TRANSFORM,
+                            )
+                        )
+                        continue
+
+                    base_value, base_fact = _resolve_base(group, fact)
+                    flags: list[str] = []
+                    if base_value is None:
+                        value = None
+                        flags.append("YTD_BASE_MISSING")
+                    else:
+                        value = _sub(fact.raw.value, base_value)
+                        flags.append("YTD_DIFF_APPLIED")
+
+                    start = (
+                        base_fact.raw.period_end_date + timedelta(days=1)
+                        if base_fact is not None
+                        else fact.raw.period_start_date
+                    )
+                    rows.append(
+                        _row(
+                            company, fact, "Q", start, fact.raw.period_end_date, value, YTD_DIFF,
+                            flags=flags,
+                            fiscal_period=f"Q{_quarter_number(company, fiscal_year, fact.raw.period_end_date)}",
+                        )
+                    )
+
+                # FY + 9M → Q4 (10-K ไม่รายงาน Q4 แยก)
+                for fact in y_facts:
+                    rows.append(
+                        _row(
+                            company, fact, "Y",
+                            fact.raw.period_start_date, fact.raw.period_end_date,
+                            fact.raw.value, FY_DIRECT,
+                        )
+                    )
+                    nine = m9_facts[0] if m9_facts else None
+                    if (
+                        nine is not None
+                        and nine.raw.period_end_date < fact.raw.period_end_date
+                        and fact.raw.period_end_date not in q_ends
+                    ):
+                        value = _sub(fact.raw.value, nine.raw.value)
+                        flags = ["Q4_DERIVED"] if value is not None else ["Q4_DERIVED", "YTD_BASE_MISSING"]
+                        rows.append(
+                            _row(
+                                company, fact, "Q",
+                                nine.raw.period_end_date + timedelta(days=1),
+                                fact.raw.period_end_date, value, Q4_DERIVED,
+                                flags=flags,
+                                fiscal_period=f"Q{_quarter_number(company, fiscal_year, fact.raw.period_end_date)}",
+                            )
+                        )
+
+            else:
+                # ผู้รายงานครึ่งปี (I-3): H1 = งวดเดี่ยว, H2 = FY − H1
+                first_half = h_facts[0] if h_facts else None
+                for fact in h_facts:
+                    rows.append(
+                        _row(
+                            company, fact, "H",
+                            fact.raw.period_start_date, fact.raw.period_end_date,
+                            fact.raw.value, NO_TRANSFORM,
+                        )
+                    )
+                for fact in y_facts:
+                    rows.append(
+                        _row(
+                            company, fact, "Y",
+                            fact.raw.period_start_date, fact.raw.period_end_date,
+                            fact.raw.value, FY_DIRECT,
+                        )
+                    )
+                    if first_half is None or fact.raw.period_end_date <= first_half.raw.period_end_date:
+                        continue
+                    if any(h.raw.period_end_date == fact.raw.period_end_date for h in h_facts):
+                        continue                       # มี H2 รายงานตรง ๆ อยู่แล้ว
+                    value = _sub(fact.raw.value, first_half.raw.value)
+                    rows.append(
+                        _row(
+                            company, fact, "H",
+                            first_half.raw.period_end_date + timedelta(days=1),
+                            fact.raw.period_end_date, value, YTD_DIFF,
+                            flags=["YTD_DIFF_APPLIED"],
+                            fiscal_period="H2",
+                        )
+                    )
+
+    return rows
+
+
+def _fix_q4_shares_eps(rows: Sequence[CanonicalFact]) -> list[CanonicalFact]:
+    """Q4 cannot be derived by subtracting YTD shares/EPS.
+
+    Q4 diluted shares use the FY diluted-share average (or the latest
+    available quarter if FY shares are missing). Q4 EPS is then recomputed as
+    Q4 net income / Q4 diluted shares. This prevents negative or near-zero
+    share counts in Q4.
+    """
+    annual_shares = {
+        row.fiscal_year: row.value_local
+        for row in rows
+        if row.period_type == "Y"
+        and row.line_item == "shares_diluted_wa"
+        and row.value_local is not None
+    }
+    quarter_shares: dict[int, list[CanonicalFact]] = defaultdict(list)
+    q4_net_income: dict[int, float] = {}
+    for row in rows:
+        if row.period_type == "Q" and row.line_item == "shares_diluted_wa":
+            quarter_shares[row.fiscal_year].append(row)
+        if (
+            row.period_type == "Q"
+            and row.de_cumulation == Q4_DERIVED
+            and row.line_item == "net_income"
+            and row.value_local is not None
+        ):
+            q4_net_income[row.fiscal_year] = row.value_local
+
+    q4_shares: dict[int, float] = {}
+    adjusted: list[CanonicalFact] = []
+    for row in rows:
+        if (
+            row.period_type == "Q"
+            and row.de_cumulation == Q4_DERIVED
+            and row.line_item == "shares_diluted_wa"
+        ):
+            value = annual_shares.get(row.fiscal_year)
+            flags = list(row.quality_flags)
+            if value is None:
+                candidates = [
+                    item for item in quarter_shares.get(row.fiscal_year, [])
+                    if item.period_end_date < row.period_end_date
+                    and item.value_local is not None
+                ]
+                value = candidates[-1].value_local if candidates else None
+            if value is not None:
+                q4_shares[row.fiscal_year] = value
+                flags.append("Q4_SHARES_FY")
+            else:
+                flags.append("Q4_SHARES_UNAVAILABLE")
+            adjusted.append(replace(
+                row,
+                value_local=value,
+                quality_flags=tuple(dict.fromkeys(flags)),
+            ))
+        elif (
+            row.period_type == "Q"
+            and row.de_cumulation == Q4_DERIVED
+            and row.line_item == "eps_diluted"
+        ):
+            net_income = q4_net_income.get(row.fiscal_year)
+            shares = q4_shares.get(row.fiscal_year)
+            flags = list(row.quality_flags)
+            if net_income is not None and shares is not None and shares > 0:
+                value = net_income / shares
+                flags.append("Q4_EPS_FROM_NI")
+            else:
+                value = None
+                flags.append("Q4_EPS_UNAVAILABLE")
+            adjusted.append(replace(
+                row,
+                value_local=value,
+                quality_flags=tuple(dict.fromkeys(flags)),
+            ))
+        else:
+            adjusted.append(row)
+    return adjusted
+
+
+def _already_post_split(value: float | None, event: SplitEvent) -> bool:
+    """Restated XBRL values are sometimes already on the post-split basis."""
+    if value is None or event.post_value is None or event.post_value <= 0:
+        return False
+    return value >= event.post_value * 0.65
+
+
+def _apply_split_adjustments(rows: Sequence[CanonicalFact]) -> list[CanonicalFact]:
+    """Rebase shares/EPS using the actual period-end split boundary.
+
+    Detection prefers point-in-time ``shares_outstanding`` snapshots, because
+    they expose the real split transition (e.g. AVGO Q3/2024 and NVDA Q2/2024).
+    A restated value that is already on the post-split basis is not multiplied
+    again.
+    """
+    instant_shares = [
+        (row.period_end_date, row.value_local)
+        for row in rows
+        if row.line_item == "shares_outstanding"
+        and row.period_type == "I"
+        and row.value_local is not None
+    ]
+    events = detect_split_events_from_instants(instant_shares)
+    use_dates = bool(events)
+    if not events:
+        annual_shares = {
+            row.fiscal_year: row.value_local
+            for row in rows
+            if row.line_item == "shares_diluted_wa"
+            and row.period_type == "Y"
+            and row.value_local is not None
+        }
+        events = detect_split_events(annual_shares)
+        use_dates = False
+    if not events:
+        return list(rows)
+
+    share_lookup = {
+        (row.fiscal_year, row.period_type, row.period_end_date): row.value_local
+        for row in rows
+        if row.line_item == "shares_diluted_wa" and row.value_local is not None
+    }
+    adjusted: list[CanonicalFact] = []
+    for row in rows:
+        if row.line_item not in ("shares_diluted_wa", "eps_diluted"):
+            adjusted.append(row)
+            continue
+        if row.value_local is None:
+            adjusted.append(row)
+            continue
+        factor = 1.0
+        for event in events:
+            if use_dates:
+                if event.event_date is None or row.period_end_date >= event.event_date:
+                    continue
+            else:
+                if event.fiscal_year is None or row.fiscal_year >= event.fiscal_year:
+                    continue
+            if row.line_item == "shares_diluted_wa":
+                already_post = _already_post_split(row.value_local, event)
+            else:
+                reference = share_lookup.get(
+                    (row.fiscal_year, row.period_type, row.period_end_date)
+                )
+                already_post = _already_post_split(reference, event)
+            if not already_post:
+                factor *= event.ratio
+        if factor == 1.0:
+            adjusted.append(row)
+            continue
+        value = (row.value_local * factor if row.line_item == "shares_diluted_wa"
+                 else row.value_local / factor)
+        adjusted.append(
+            replace(
+                row,
+                value_local=value,
+                quality_flags=tuple(dict.fromkeys((*row.quality_flags, "SPLIT_ADJUSTED"))),
+            )
+        )
+    return adjusted
+
+
+def _normalize_signs(rows: Sequence[CanonicalFact]) -> list[CanonicalFact]:
+    """G2: capex / dividends_paid / buybacks / interest_expense เก็บเป็นค่าบวก"""
+    normalized: list[CanonicalFact] = []
+    for row in rows:
+        if (
+            row.line_item in SIGN_MAGNITUDE_ITEMS
+            and row.value_local is not None
+            and row.value_local < 0
+        ):
+            row = replace(row, value_local=abs(row.value_local), notes="abs_applied")
+        normalized.append(row)
+    return normalized
+
+
+def _period_key(row: CanonicalFact) -> tuple:
+    return (row.statement_type, row.period_type, row.period_end_date, row.fiscal_year, row.fiscal_period)
+
+
+def _derive_free_cash_flow(rows: Sequence[CanonicalFact]) -> list[CanonicalFact]:
+    """fcf = ocf − capex (derived; 6-K ที่ ocf NULL → fcf NULL + flag เดิม)"""
+    groups: dict[tuple, dict[str, CanonicalFact]] = defaultdict(dict)
+    for row in rows:
+        if row.statement_type != "CF" or row.period_type == "I":
+            continue
+        groups[(row.period_type, row.period_end_date, row.fiscal_year, row.fiscal_period)][row.line_item] = row
+
+    derived: list[CanonicalFact] = []
+    for items in groups.values():
+        if "fcf" in items:
+            continue
+        ocf = items.get("ocf")
+        if ocf is None:
+            continue
+        is_6k = "6K_HTML_UNAUDITED" in ocf.quality_flags
+        capex = items.get("capex")
+        if ocf.value_local is None:
+            if not is_6k:
+                continue
+            value = None
+            note = "derived: 6-K ocf unavailable -> NULL"
+        elif capex is None or capex.value_local is None:
+            continue
+        else:
+            value = ocf.value_local - capex.value_local
+            note = "derived: ocf - capex"
+        derived.append(
+            replace(
+                ocf,
+                line_item="fcf",
+                raw_value_local=None,
+                value_local=value,
+                source_tag=None,
+                source_taxonomy=None,
+                notes=note,
+            )
+        )
+    return list(rows) + derived
+
+
+def _apply_fallbacks(rows: Sequence[CanonicalFact], capital_model: str) -> list[CanonicalFact]:
+    """G6: fallback เฉพาะ standard; bank/insurance/reit ห้าม derive (I-7)"""
+    if capital_model in NO_DERIVED_MODELS:
+        return list(rows)
+
+    groups: dict[tuple, dict[str, CanonicalFact]] = defaultdict(dict)
+    for row in rows:
+        if row.statement_type != "IS" or row.period_type == "I":
+            continue
+        groups[(row.period_type, row.period_end_date, row.fiscal_year, row.fiscal_period)][row.line_item] = row
+
+    derived: list[CanonicalFact] = []
+    replaced: set[tuple] = set()
+
+    for key, items in groups.items():
+        revenue = items.get("revenue")
+        cost = items.get("cost_of_revenue")
+        gross = items.get("gross_profit")
+        if (
+            (gross is None or gross.value_local is None)
+            and revenue is not None and cost is not None
+            and revenue.value_local is not None and cost.value_local is not None
+        ):
+            value = revenue.value_local - cost.value_local
+            base = gross or revenue
+            derived.append(
+                replace(
+                    base,
+                    line_item="gross_profit",
+                    raw_value_local=None,
+                    value_local=value,
+                    source_tag=None,
+                    source_taxonomy=None,
+                    quality_flags=tuple(dict.fromkeys((*base.quality_flags, "FALLBACK_DERIVED"))),
+                    notes="derived: revenue - cost_of_revenue",
+                )
+            )
+            replaced.add((key, "gross_profit"))
+
+        operating = items.get("operating_income")
+        pretax = items.get("pretax_income")
+        interest = items.get("interest_expense")
+        if (
+            (operating is None or operating.value_local is None)
+            and pretax is not None and interest is not None
+            and pretax.value_local is not None and interest.value_local is not None
+        ):
+            value = pretax.value_local + interest.value_local
+            base = operating or pretax
+            derived.append(
+                replace(
+                    base,
+                    line_item="operating_income",
+                    raw_value_local=None,
+                    value_local=value,
+                    source_tag=None,
+                    source_taxonomy=None,
+                    quality_flags=tuple(dict.fromkeys((*base.quality_flags, "FALLBACK_DERIVED"))),
+                    notes="derived: pretax_income + interest_expense",
+                )
+            )
+            replaced.add((key, "operating_income"))
+
+    def _group_key(row: CanonicalFact) -> tuple:
+        return (row.period_type, row.period_end_date, row.fiscal_year, row.fiscal_period)
+
+    kept = [
+        row for row in rows if (_group_key(row), row.line_item) not in replaced
+    ]
+    return kept + derived
+
+
+LEASE_COMPONENT_ITEMS = {
+    "operating_lease_liability": (
+        "operating_lease_liability_current",
+        "operating_lease_liability_noncurrent",
+    ),
+    "finance_lease_liability": (
+        "finance_lease_liability_current",
+        "finance_lease_liability_noncurrent",
+    ),
+}
+
+
+def _derive_lease_liabilities(rows: Sequence[CanonicalFact]) -> list[CanonicalFact]:
+    """Derive Current + Noncurrent lease totals when a direct total is absent."""
+    groups: dict[tuple, dict[str, CanonicalFact]] = defaultdict(dict)
+    for row in rows:
+        if row.statement_type != "BS" or row.period_type != "I":
+            continue
+        groups[(row.ticker, row.period_end_date, row.fiscal_year, row.fiscal_period)][row.line_item] = row
+    derived: list[CanonicalFact] = []
+    for items in groups.values():
+        for total_item, (current_item, noncurrent_item) in LEASE_COMPONENT_ITEMS.items():
+            if total_item in items:
+                continue
+            current = items.get(current_item)
+            noncurrent = items.get(noncurrent_item)
+            if current is None or noncurrent is None:
+                continue
+            if current.value_local is None or noncurrent.value_local is None:
+                continue
+            base = current
+            derived.append(
+                replace(
+                    base,
+                    line_item=total_item,
+                    raw_value_local=None,
+                    value_local=current.value_local + noncurrent.value_local,
+                    source_tag=None,
+                    source_taxonomy=None,
+                    quality_flags=tuple(dict.fromkeys(
+                        (*base.quality_flags, "LEASE_TOTAL_DERIVED")
+                    )),
+                    notes=f"derived: {current_item} + {noncurrent_item}",
+                )
+            )
+    return list(rows) + derived
+
+
+def _convert_currency(
+    company: Company,
+    rows: Sequence[CanonicalFact],
+    fx_rates: Sequence[FxRate],
+) -> tuple[list[CanonicalFact], list[Rejection]]:
+    fx_map = {(rate.currency, rate.period_end_date): rate for rate in fx_rates}
+    facts: list[CanonicalFact] = []
+    rejected: list[Rejection] = []
+
+    for row in rows:
+        flags = list(row.quality_flags)
+        if row.unit_basis == "shares":
+            fx_to_usd = 1.0
+            value_usd = row.value_local
+        elif company.reporting_currency == "USD":
+            fx_to_usd = 1.0
+            value_usd = row.value_local
+            if "FX_FORCED_USD" not in flags:
+                flags.append("FX_FORCED_USD")
+        else:
+            rate = fx_map.get((company.reporting_currency, row.period_end_date))
+            if rate is None:
+                rejected.append(
+                    Rejection(
+                        None,
+                        "FX_MISSING",
+                        f"{row.ticker} {row.line_item} {row.period_end_date.isoformat()}",
+                    )
+                )
+                continue
+            fx_to_usd = (
+                rate.average_to_usd
+                if row.statement_type in ("IS", "CF")
+                else rate.period_end_to_usd
+            )
+            if fx_to_usd is None:
+                rejected.append(
+                    Rejection(
+                        None,
+                        "FX_MISSING",
+                        f"{row.ticker} {row.line_item} {row.period_end_date.isoformat()}",
+                    )
+                )
+                continue
+            factor = fx_to_usd * (company.adr_ratio if row.unit_basis == "per_share" else 1.0)
+            value_usd = row.value_local * factor if row.value_local is not None else None
+
+        facts.append(
+            replace(
+                row,
+                fx_to_usd=fx_to_usd,
+                value_usd=value_usd,
+                quality_flags=tuple(dict.fromkeys(flags)),
+            )
+        )
+    return facts, rejected
+
+
+# ---------------------------------------------------------------------------
+# Public helpers (I-1)
+# ---------------------------------------------------------------------------
+
+
+def convert_amount_usd(value_local: float | None, fx_to_usd: float) -> float | None:
+    """ยอดรวมบริษัท: แปลงสกุลเงินเท่านั้น — ห้ามคูณ adr_ratio (I-1)"""
+    return None if value_local is None else value_local * fx_to_usd
+
+
+def convert_per_share_usd(
+    value_local: float | None, fx_to_usd: float, adr_ratio: float
+) -> float | None:
+    """ค่าต่อหุ้น (EPS/BVPS): แปลงสกุลเงิน × adr_ratio (I-1)"""
+    if value_local is None:
+        return None
+    return value_local * fx_to_usd * adr_ratio
+
+
+def metric_applicability(capital_model: str) -> dict[str, bool]:
+    """Metric gating for the seven Phase 3 capital-model groups."""
+    if capital_model not in CAPITAL_MODELS:
+        raise ValueError(f"unknown capital_model={capital_model!r}")
+    skipped: set[str] = set()
+    if capital_model in {"bank", "insurance"}:
+        skipped |= FINANCIAL_SKIPPED_METRICS
+    elif capital_model == "utility":
+        skipped |= {"fcf", "fcf_yield", "dcf_value", "margin_of_safety"}
+    elif capital_model == "reit":
+        skipped |= FINANCIAL_SKIPPED_METRICS | {"peg", "graham_number", "pe_ttm"}
+    elif capital_model == "unclassified":
+        skipped |= set(METRIC_NAMES)
+    return {name: name not in skipped for name in METRIC_NAMES}
+
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
+
+
+def canonicalize(
+    company: Company,
+    raw_facts: Sequence[RawFact],
+    fx_rates: Sequence[FxRate] = (),
+) -> CanonicalizationResult:
+    """แปลง raw facts → CanonicalFact ตาม G1–G6
+
+    - แถวที่ผิดกฎ (PARSE_ANOMALY / CURRENCY_MISMATCH / FX_MISSING) → ``rejected``
+    - ไม่เขียน DB, ไม่เรียก network
+    """
+    prepared: list[_Prepared] = []
+    rejected: list[Rejection] = []
+    for raw in raw_facts:
+        try:
+            prepared.append(_prepare(company, raw))
+        except _Reject as exc:
+            rejected.append(Rejection(raw, exc.reason, exc.detail))
+
+    winners = _select_winners(prepared)
+    quarterly_fiscal_years = {item.fiscal_year for item in winners if item.period_type == "Q"}
+
+    rows = _build_rows(company, winners, quarterly_fiscal_years)
+    rows = _fix_q4_shares_eps(rows)
+    rows = _normalize_signs(rows)
+    rows = _derive_free_cash_flow(rows)
+    rows = _apply_fallbacks(rows, company.capital_model)
+    rows = _derive_lease_liabilities(rows)
+    rows = _apply_split_adjustments(rows)
+
+    facts, fx_rejections = _convert_currency(company, rows, fx_rates)
+    rejected.extend(fx_rejections)
+
+    facts.sort(
+        key=lambda f: (
+            f.ticker,
+            f.statement_type,
+            f.period_end_date,
+            f.period_type,
+            f.line_item,
+        )
+    )
+    return CanonicalizationResult(facts=facts, rejected=rejected)
+
+
+# ---------------------------------------------------------------------------
+# TTM (I-4)
+# ---------------------------------------------------------------------------
+
+
+def _contiguous(window: Sequence[CanonicalFact]) -> bool:
+    for previous, current in zip(window, window[1:]):
+        if previous.period_end_date is None or current.period_start_date is None:
+            return False
+        gap = (current.period_start_date - previous.period_end_date).days
+        if not (1 <= gap <= 10):
+            return False
+    return True
+
+
+def compute_ttm(facts: Sequence[CanonicalFact]) -> dict[str, TtmValue]:
+    """TTM ต่อ line_item: 4 ไตรมาสต่อเนื่อง → QUARTERS; ไม่ครบ → FY + FY_PROXY_TTM"""
+    flow = [
+        fact
+        for fact in facts
+        if fact.statement_type in ("IS", "CF") and fact.period_type in ("Q", "H", "9M", "Y")
+    ]
+    grouped: dict[str, list[CanonicalFact]] = defaultdict(list)
+    for fact in flow:
+        grouped[fact.line_item].append(fact)
+
+    anchor = max(
+        (fact.period_end_date for fact in flow if fact.period_type == "Q"),
+        default=None,
+    )
+
+    result: dict[str, TtmValue] = {}
+    for line_item, rows in grouped.items():
+        quarters = sorted(
+            (r for r in rows if r.period_type == "Q"), key=lambda r: r.period_end_date
+        )
+        window: list[CanonicalFact] = []
+        if anchor is not None:
+            window = [r for r in quarters if r.period_end_date <= anchor][-4:]
+
+        if (
+            len(window) == 4
+            and window[-1].period_end_date == anchor
+            and _contiguous(window)
+        ):
+            if any(r.value_local is None for r in window):
+                result[line_item] = TtmValue(
+                    line_item, None, "NA", anchor, (), "MISSING_QUARTER"
+                )
+                continue
+            result[line_item] = TtmValue(
+                line_item,
+                sum(r.value_local for r in window if r.value_local is not None),
+                "QUARTERS",
+                anchor,
+            )
+            continue
+
+        annual = sorted(
+            (r for r in rows if r.period_type == "Y"), key=lambda r: r.period_end_date
+        )
+        if annual:
+            latest = annual[-1]
+            if latest.value_local is None:
+                result[line_item] = TtmValue(
+                    line_item, None, "NA", latest.period_end_date, ("FY_PROXY_TTM",), "MISSING_VALUE"
+                )
+            else:
+                result[line_item] = TtmValue(
+                    line_item, latest.value_local, "FY_PROXY", latest.period_end_date, ("FY_PROXY_TTM",)
+                )
+            continue
+
+        reason = "MISSING_QUARTER" if window else "NO_DATA"
+        result[line_item] = TtmValue(line_item, None, "NA", anchor, (), reason)
+
+    return result
+
+
+__all__ = [
+    "Company",
+    "RawFact",
+    "FxRate",
+    "CanonicalFact",
+    "CanonicalizationResult",
+    "Rejection",
+    "TtmValue",
+    "SplitEvent",
+    "STANDARD_SPLIT_RATIOS",
+    "detect_split_events",
+    "split_factor_for_year",
+    "adjust_split_value",
+    "canonicalize",
+    "compute_ttm",
+    "classify_duration",
+    "unit_basis_for",
+    "convert_amount_usd",
+    "convert_per_share_usd",
+    "metric_applicability",
+    "FINANCIAL_MODELS",
+    "SIGN_MAGNITUDE_ITEMS",
+]
