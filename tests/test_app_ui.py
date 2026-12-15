@@ -6462,38 +6462,61 @@ def main() -> int:
           and flow_snapshot == {"price": 123.45}
           and flow_stats.get("gate") == "NEW"
           and flow_market.get("rows") == 1
-          and flow_state.get("ticker_select") == "NEWT"
-          and flow_state.get("ui_ticker") == "NEWT"
-          and flow_state.get("pending_ticker") == "NEWT"
-          and flow_state.get("stock_analysis_active_tab") == "Overview"
-          and flow_state.get("stock_view_force_overview") is True
+          and "_pending_ticker_select" in flow_state
+          and flow_state.get("_pending_ticker_select") == "NEWT"
+          and flow_state.get("_pending_stock_tab") == "Overview"
+          and "ticker_select" not in flow_state
+          and "ui_ticker" not in flow_state
           and flow_events.count("cache_data_clear") >= 2
           and flow_events.count("load_companies_clear") >= 2,
           str((flow_events, flow_state)))
     activate_state = {}
     activated = app.activate_loaded_ticker("newt", state=activate_state)
-    check("Add/Load ticker: activate_loaded_ticker selects ticker + forces Overview tab",
+    check("Add/Load ticker: activate uses pending handoff without assigning ticker_select",
           activated == "NEWT"
-          and activate_state.get("ticker_select") == "NEWT"
-          and activate_state.get("ui_ticker") == "NEWT"
-          and activate_state.get("pending_ticker") == "NEWT"
-          and activate_state.get("stock_analysis_active_tab") == "Overview"
-          and activate_state.get("stock_view_force_overview") is True,
+          and activate_state.get("_pending_ticker_select") == "NEWT"
+          and activate_state.get("_pending_stock_tab") == "Overview"
+          and "ticker_select" not in activate_state
+          and "ui_ticker" not in activate_state
+          and "pending_ticker" not in activate_state
+          and "stock_analysis_active_tab" not in activate_state
+          and "stock_view_force_overview" not in activate_state,
           str(activate_state))
     _render_stock_src = app_source[
         app_source.index("def render_stock_analysis"):
     ]
-    check("Add/Load handler: perform helper + rerun + tabs default/key Overview reset",
+    _pending_sel_index = _render_stock_src.index(
+        'st.session_state.pop("_pending_ticker_select", None)'
+    )
+    _ticker_select_index = _render_stock_src.index('"Ticker ใน DB"')
+    _pending_tab_index = _render_stock_src.index(
+        'st.session_state.pop("_pending_stock_tab", None)'
+    )
+    _tabs_index = _render_stock_src.index("st.tabs(")
+    check("Add/Load handler: perform helper + rerun + pending handoff before selectbox/tabs",
           "perform_add_or_load_ticker(target)" in _render_stock_src
           and "st.rerun()" in _render_stock_src[
               _render_stock_src.index("perform_add_or_load_ticker(target)"):
           ]
+          and _pending_sel_index < _ticker_select_index < _tabs_index
+          and _pending_tab_index < _tabs_index
+          and 'st.session_state["ticker_select"] = pending_ticker' in _render_stock_src
+          and 'st.session_state[STOCK_ACTIVE_TAB_KEY] = str(pending_stock_tab)' in _render_stock_src
           and "STOCK_ANALYSIS_TAB_LABELS" in _render_stock_src
           and 'default="Overview"' in _render_stock_src
           and "key=STOCK_ACTIVE_TAB_KEY" in _render_stock_src
-          and 'on_change="rerun"' in _render_stock_src
-          and 'st.session_state.pop("stock_view_force_overview", False)' in _render_stock_src,
-          _render_stock_src[:600])
+          and 'on_change="rerun"' in _render_stock_src,
+          _render_stock_src[:900])
+    _activate_src = app_source[
+        app_source.index("def activate_loaded_ticker("):
+        app_source.index("def perform_add_or_load_ticker(")
+    ]
+    check("activate_loaded_ticker source stages pending keys only (no ticker_select mutation)",
+          '_pending_ticker_select"] = normalized' in _activate_src
+          and '_pending_stock_tab"] = "Overview"' in _activate_src
+          and 'target_state["ticker_select"]' not in _activate_src
+          and 'target_state["ui_ticker"]' not in _activate_src,
+          _activate_src)
     app.load_companies.clear()
     try:
         with tempfile.TemporaryDirectory() as tmp:

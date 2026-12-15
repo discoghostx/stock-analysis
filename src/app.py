@@ -1646,14 +1646,11 @@ def invalidate_ticker_caches() -> None:
 
 
 def activate_loaded_ticker(ticker: str, state=None) -> str:
-    """Set newly loaded ticker active in selector + reset stock tab to Overview."""
+    """Stage newly loaded ticker + Overview tab for the next pre-widget run."""
     normalized = str(ticker or "").strip().upper()
     target_state = st.session_state if state is None else state
-    target_state["ticker_select"] = normalized
-    target_state["ui_ticker"] = normalized
-    target_state["pending_ticker"] = normalized
-    target_state[STOCK_ACTIVE_TAB_KEY] = "Overview"
-    target_state["stock_view_force_overview"] = True
+    target_state["_pending_ticker_select"] = normalized
+    target_state["_pending_stock_tab"] = "Overview"
     return normalized
 
 
@@ -10029,11 +10026,17 @@ def render_stock_analysis() -> None:
     # ?ticker=<SYMBOL> navigation from clickable Stock Ranking links.
     consume_ticker_query_param(options)
 
-    # หลังเพิ่ม ticker ใหม่: ตั้งค่าช่องเลือกก่อน widget ถูกสร้าง
-    pending_ticker = st.session_state.pop("pending_ticker", None)
-    if pending_ticker:
+    # Pending handoff ก่อน instantiate selectbox/tabs: หลีกเลี่ยง
+    # StreamlitWidgetAlreadyInstantiatedError หลังเพิ่ม ticker ใหม่.
+    pending_select = st.session_state.pop("_pending_ticker_select", None)
+    legacy_pending = st.session_state.pop("pending_ticker", None)
+    pending_ticker = str(pending_select or legacy_pending or "").strip().upper()
+    if pending_ticker and pending_ticker in options:
         st.session_state["ticker_select"] = pending_ticker
         st.session_state["ui_ticker"] = pending_ticker
+    pending_stock_tab = st.session_state.pop("_pending_stock_tab", None)
+    if pending_stock_tab:
+        st.session_state[STOCK_ACTIVE_TAB_KEY] = str(pending_stock_tab)
 
     select_options = ["เลือกหุ้น"] + options
     if "ui_ticker" in st.session_state and st.session_state["ui_ticker"] in options:
@@ -10081,8 +10084,6 @@ def render_stock_analysis() -> None:
                 f"dividend rows={market.get('dividend_rows', 0)}"
                 + (f" · yahoo display={'OK' if yahoo_snapshot else 'fallback'}")
             )
-            st.session_state["ui_ticker"] = target
-            st.session_state["pending_ticker"] = target
             st.rerun()
 
     if not selected:
@@ -10127,8 +10128,6 @@ def render_stock_analysis() -> None:
         st.session_state["pending_ticker"] = ticker
         st.rerun()
 
-    if st.session_state.pop("stock_view_force_overview", False):
-        st.session_state[STOCK_ACTIVE_TAB_KEY] = "Overview"
     (tab_overview, tab_financials, tab_revenue, tab_valuation,
      tab_news, tab_ai, tab_export_pdf) = st.tabs(
         STOCK_ANALYSIS_TAB_LABELS,
