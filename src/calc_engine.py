@@ -2089,13 +2089,68 @@ def compute_fcff(
 
 
 def compute_cash_flow_supplementals(conn, ticker: str) -> list[dict]:
-    """Compute Cash Flow supplemental metrics per CF period from canonical rows."""
+    """Compute Cash Flow supplemental metrics per CF period from canonical rows.
+
+    Duplicate period/filing rows are coalesced: newest filing
+    (filed_date/accession_number) wins for each line item, while non-null
+    values only present in older filings are retained.
+    """
     ticker = str(ticker or "").upper()
     placeholders = ",".join("?" for _ in CASH_FLOW_SUPPLEMENTAL_ITEMS)
+    columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(canonical_financials)")
+    }
+    tables = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    has_filing_id = "filing_id" in columns
+    has_filed_date = "filed_date" in columns
+    extra_select = [
+        "c.filing_id" if has_filing_id else "NULL AS filing_id",
+        "c.filed_date" if has_filed_date else "NULL AS filed_date",
+        "NULL AS filing_filed_date",
+        "NULL AS accession_number",
+    ]
+    join_sql = ""
+    if has_filing_id and "sec_filings" in tables:
+        filing_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(sec_filings)")
+        }
+        if "filing_id" in filing_columns:
+            join_sql = " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+            if "filed_date" in filing_columns:
+                if has_filed_date:
+                    extra_select[2] = (
+                        "COALESCE(f.filed_date, c.filed_date)"
+                        " AS filing_filed_date"
+                    )
+                else:
+                    extra_select[2] = (
+                        "f.filed_date AS filing_filed_date"
+                    )
+            if "accession_number" in filing_columns:
+                extra_select[3] = "f.accession_number"
+    query = (
+        "SELECT c.period_start_date, c.period_end_date, c.fiscal_year,"
+        " c.fiscal_period, c.statement_type, c.line_item, c.period_type,"
+        " c.value_usd, " + ", ".join(extra_select) + ""
+        " FROM canonical_financials c" + join_sql +
+        " WHERE c.ticker=? AND c.value_usd IS NOT NULL"
+        " AND ((c.statement_type='CF' AND c.period_type IN ('Q','H','9M','Y'))"
+        "   OR (c.statement_type='IS' AND c.period_type IN ('Q','H','9M','Y'))"
+        "   OR (c.statement_type='BS' AND c.period_type='I'))"
+        f" AND c.line_item IN ({placeholders})"
+    )
     try:
         raw_rows = conn.execute(
-            "SELECT period_start_date, period_end_date, fiscal_year, fiscal_period,"
-            " statement_type, line_item, period_type, value_usd"
+            query, (ticker, *CASH_FLOW_SUPPLEMENTAL_ITEMS)
+        ).fetchall()
+    except sqlite3.OperationalError:
+        raw_rows = conn.execute(
+            "SELECT period_start_date, period_end_date, fiscal_year,"
+            " fiscal_period, statement_type, line_item, period_type, value_usd"
             " FROM canonical_financials WHERE ticker=? AND value_usd IS NOT NULL"
             " AND ((statement_type='CF' AND period_type IN ('Q','H','9M','Y'))"
             "   OR (statement_type='IS' AND period_type IN ('Q','H','9M','Y'))"
@@ -2103,19 +2158,23 @@ def compute_cash_flow_supplementals(conn, ticker: str) -> list[dict]:
             f" AND line_item IN ({placeholders})",
             (ticker, *CASH_FLOW_SUPPLEMENTAL_ITEMS),
         ).fetchall()
-    except sqlite3.OperationalError:
-        raw_rows = conn.execute(
-            "SELECT NULL AS period_start_date, period_end_date, fiscal_year,"
-            " fiscal_period, statement_type, line_item, period_type, value_usd"
-            " FROM canonical_financials WHERE ticker=? AND value_usd IS NOT NULL"
-            f" AND line_item IN ({placeholders})",
-            (ticker, *CASH_FLOW_SUPPLEMENTAL_ITEMS),
-        ).fetchall()
-    cf_groups: dict[tuple, dict] = {}
-    is_groups: dict[tuple, dict] = {}
+
+    def _sort_key(row: dict) -> tuple:
+        filed = str(
+            row.get("filing_filed_date") or row.get("filed_date") or ""
+        ).strip()
+        accession = str(row.get("accession_number") or "").strip()
+        filing_id = row.get("filing_id")
+        try:
+            filing_id_int = int(filing_id) if filing_id not in (None, "") else 0
+        except (TypeError, ValueError):
+            filing_id_int = 0
+        return (filed, accession, filing_id_int)
+
+    rows = sorted((dict(raw) for raw in raw_rows), key=_sort_key)
+    groups: dict[str, dict[tuple, dict]] = {"CF": {}, "IS": {}}
     bs_cash: dict[str, float] = {}
-    for raw in raw_rows:
-        row = dict(raw)
+    for row in rows:
         statement = str(row.get("statement_type") or "")
         item = str(row.get("line_item") or "")
         value = _f(row.get("value_usd"))
@@ -2129,41 +2188,37 @@ def compute_cash_flow_supplementals(conn, ticker: str) -> list[dict]:
             continue
         if statement not in ("CF", "IS"):
             continue
-        key = (
-            str(row.get("period_type") or ""),
-            period_end,
-            row.get("period_start_date"),
-            row.get("fiscal_year"),
-            row.get("fiscal_period"),
-        )
-        target = cf_groups if statement == "CF" else is_groups
-        bucket = target.setdefault(key, {
-            "period_type": row.get("period_type"),
+        period_type = str(row.get("period_type") or "").upper()
+        key = (period_type, period_end)
+        bucket = groups[statement].setdefault(key, {
+            "period_type": period_type,
             "period_end_date": period_end,
-            "period_start_date": str(row.get("period_start_date") or "")[:10] or None,
-            "fiscal_year": row.get("fiscal_year"),
-            "fiscal_period": row.get("fiscal_period"),
+            "period_start_date": None,
+            "fiscal_year": None,
+            "fiscal_period": None,
             "values": {},
         })
-        if bucket.get("period_start_date") is None and row.get("period_start_date"):
-            bucket["period_start_date"] = str(row.get("period_start_date"))[:10]
+        if row.get("period_start_date"):
+            bucket["period_start_date"] = str(row["period_start_date"])[:10]
+        if row.get("fiscal_year") is not None:
+            try:
+                bucket["fiscal_year"] = int(row["fiscal_year"])
+            except (TypeError, ValueError):
+                pass
+        if row.get("fiscal_period"):
+            bucket["fiscal_period"] = row["fiscal_period"]
+        # Sorted oldest -> newest: latest filing's non-null value wins for
+        # the same item, while older-only items remain available (coalesced).
         bucket["values"][item] = value
     bs_dates = sorted(bs_cash)
     output: list[dict] = []
     period_order = {"Y": 1, "Q": 0, "H": 0, "9M": 0}
-    for key in sorted(cf_groups, key=lambda k: (
-        str(k[1]), period_order.get(str(k[0]), 0), str(k[0])
+    for key in sorted(groups["CF"], key=lambda item: (
+        item[1], period_order.get(item[0], 0), item[0]
     )):
-        group = cf_groups[key]
+        group = groups["CF"][key]
         vals = group["values"]
-        is_values = (is_groups.get(key) or {}).get("values") or {}
-        if not is_values:
-            # match IS by same period_end/fiscal metadata (period_start ignored)
-            for is_key, is_group in is_groups.items():
-                if (is_key[1] == key[1] and is_key[4] == key[4]
-                        and is_key[3] == key[3]):
-                    is_values = is_group["values"]
-                    break
+        is_values = (groups["IS"].get(key) or {}).get("values") or {}
         period_end = group["period_end_date"]
         period_start = group.get("period_start_date")
         ending_cash = vals.get("ending_cash")
@@ -2176,7 +2231,6 @@ def compute_cash_flow_supplementals(conn, ticker: str) -> list[dict]:
                 if period_start and bs_date < period_start:
                     candidate_date = bs_date
                 elif not period_start and bs_date < period_end:
-                    # only use if directly adjacent / prior CF period fallback
                     candidate_date = bs_date
             if candidate_date:
                 beginning_cash = bs_cash.get(candidate_date)

@@ -16,6 +16,7 @@ import math
 import os
 from decimal import Decimal, ROUND_HALF_UP
 import re
+import sqlite3
 import sys
 import time
 from collections import Counter
@@ -567,6 +568,59 @@ def load_ttm_label(ticker: str) -> str:
     return f"อิง Rolling 4Q: {labels[0]} – {labels[-1]}"
 
 
+def _filing_sort_key(row: dict) -> tuple:
+    """Oldest -> newest filing order using filed_date, accession_number, filing_id."""
+    filed = str(
+        row.get("filing_filed_date") or row.get("filed_date") or ""
+    ).strip()
+    accession = str(row.get("accession_number") or "").strip()
+    filing_id = row.get("filing_id")
+    try:
+        filing_id_int = int(filing_id) if filing_id not in (None, "") else 0
+    except (TypeError, ValueError):
+        filing_id_int = 0
+    return (filed, accession, filing_id_int)
+
+
+def _coalesce_duplicate_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Coalesce duplicate column headers, preferring later non-null values."""
+    if df is None or not isinstance(df, pd.DataFrame):
+        return df
+    if not df.columns.duplicated().any():
+        return df
+    coalesced: dict = {}
+    order: list = []
+    for position, column in enumerate(df.columns):
+        series = df.iloc[:, position]
+        if column not in coalesced:
+            coalesced[column] = series.copy()
+            order.append(column)
+            continue
+        previous = coalesced[column]
+
+        def _missing(value) -> bool:
+            if value is None:
+                return True
+            if isinstance(value, float) and math.isnan(value):
+                return True
+            if isinstance(value, str) and value.strip() in ("", "-", "N/A"):
+                return True
+            try:
+                return bool(pd.isna(value))
+            except (TypeError, ValueError):
+                return False
+
+        merged_values = [
+            prev_value if _missing(new_value) else new_value
+            for new_value, prev_value in zip(series.tolist(), previous.tolist())
+        ]
+        coalesced[column] = pd.Series(merged_values, index=df.index)
+    return pd.DataFrame(
+        {column: coalesced[column] for column in order},
+        index=df.index,
+    )
+
+
 @st.cache_data(show_spinner=False)
 def load_statement(ticker: str, statement_type: str, view: str = "annual",
                    years: int | None = None, quarters: int | None = None) -> dict:
@@ -584,15 +638,30 @@ def load_statement(ticker: str, statement_type: str, view: str = "annual",
     try:
         company = conn.execute(
             "SELECT capital_model FROM companies WHERE ticker=?", (ticker,)).fetchone()
-        rows = conn.execute(
-            "SELECT c.period_end_date, c.period_type, c.line_item, c.value_usd,"
-            " c.duration_days, c.quality_flags, c.unit_basis, c.fiscal_period,"
-            " c.fiscal_year, f.form_type"
-            " FROM canonical_financials c"
-            " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
-            " WHERE c.ticker=? AND c.statement_type=? AND c.value_usd IS NOT NULL",
-            (ticker, statement_type),
-        ).fetchall()
+        try:
+            rows = conn.execute(
+                "SELECT c.period_end_date, c.period_type, c.line_item, c.value_usd,"
+                " c.duration_days, c.quality_flags, c.unit_basis, c.fiscal_period,"
+                " c.fiscal_year, f.form_type, c.filing_id, c.filed_date,"
+                " COALESCE(f.filed_date, c.filed_date) AS filing_filed_date,"
+                " f.accession_number"
+                " FROM canonical_financials c"
+                " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+                " WHERE c.ticker=? AND c.statement_type=? AND c.value_usd IS NOT NULL",
+                (ticker, statement_type),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = conn.execute(
+                "SELECT c.period_end_date, c.period_type, c.line_item, c.value_usd,"
+                " c.duration_days, c.quality_flags, c.unit_basis, c.fiscal_period,"
+                " c.fiscal_year, f.form_type, NULL AS filing_id,"
+                " NULL AS filed_date, NULL AS filing_filed_date,"
+                " NULL AS accession_number"
+                " FROM canonical_financials c"
+                " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+                " WHERE c.ticker=? AND c.statement_type=? AND c.value_usd IS NOT NULL",
+                (ticker, statement_type),
+            ).fetchall()
         duration_rows = conn.execute(
             "SELECT period_end_date, duration_days FROM canonical_financials"
             " WHERE ticker=? AND statement_type IN ('IS','CF') AND period_type!='I'"
@@ -662,6 +731,9 @@ def load_statement(ticker: str, statement_type: str, view: str = "annual",
                 "value_usd": value_usd,
                 "unit_basis": row["unit_basis"] or "currency_amount",
                 "fiscal_year": fiscal_year,
+                "filing_id": row["filing_id"],
+                "filed_date": row["filing_filed_date"] or row["filed_date"],
+                "accession_number": row["accession_number"],
             }
         )
 
@@ -735,6 +807,14 @@ def load_statement(ticker: str, statement_type: str, view: str = "annual",
             else record["value_usd"] / 1_000_000.0
         )
 
+    # Coalesce records that map to the same formatted header + line item:
+    # newest filing (filed_date/accession_number) wins, older non-null values
+    # fill items missing from the newest filing.
+    deduped_records: dict[tuple, dict] = {}
+    for record in sorted(records, key=_filing_sort_key):
+        deduped_records[(record["column"], record["item"])] = record
+    records = list(deduped_records.values())
+
     frame = pd.DataFrame(records)
     table = frame.pivot_table(index="label", columns="column", values="display", aggfunc="first")
     ordered_labels = [label for key, label in
@@ -743,6 +823,7 @@ def load_statement(ticker: str, statement_type: str, view: str = "annual",
     table = table.reindex(ordered_labels)
     table = table[sorted(table.columns, key=lambda column: column.split(" ")[0])]
     table = table.fillna("-")
+    table = _coalesce_duplicate_columns(table)
     table.index.name = "Line Item"
 
     if view == "annual":
@@ -2041,7 +2122,9 @@ def render_statement_section(data: dict, empty_message: str,
         return
 
     st.caption(UNIT_NOTE)
-    st.dataframe(data["table"].reset_index(), hide_index=True)
+    df = _coalesce_duplicate_columns(data["table"].reset_index())
+    df = df.loc[:, ~df.columns.duplicated(keep="last")]
+    st.dataframe(df, hide_index=True)
 
 
 def render_dual_charts(ticker: str, statement_type: str, view: str,
@@ -2193,20 +2276,36 @@ def load_net_income_bridge(ticker: str, view: str = "annual",
     )
     conn = get_connection()
     try:
-        rows = conn.execute(
-            "SELECT c.period_end_date, c.line_item, c.value_usd, c.duration_days,"
-            " c.fiscal_year, c.fiscal_period, f.form_type"
-            " FROM canonical_financials c"
-            " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
-            " WHERE c.ticker=? AND c.statement_type='IS'"
-            f" AND c.line_item IN ({placeholders}) AND c.value_usd IS NOT NULL",
-            (ticker, *query_keys),
-        ).fetchall()
+        try:
+            rows = conn.execute(
+                "SELECT c.period_end_date, c.line_item, c.value_usd, c.duration_days,"
+                " c.fiscal_year, c.fiscal_period, f.form_type, c.filing_id,"
+                " c.filed_date,"
+                " COALESCE(f.filed_date, c.filed_date) AS filing_filed_date,"
+                " f.accession_number"
+                " FROM canonical_financials c"
+                " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+                " WHERE c.ticker=? AND c.statement_type='IS'"
+                f" AND c.line_item IN ({placeholders}) AND c.value_usd IS NOT NULL",
+                (ticker, *query_keys),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = conn.execute(
+                "SELECT c.period_end_date, c.line_item, c.value_usd, c.duration_days,"
+                " c.fiscal_year, c.fiscal_period, f.form_type, NULL AS filing_id,"
+                " NULL AS filed_date, NULL AS filing_filed_date,"
+                " NULL AS accession_number"
+                " FROM canonical_financials c"
+                " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+                " WHERE c.ticker=? AND c.statement_type='IS'"
+                f" AND c.line_item IN ({placeholders}) AND c.value_usd IS NOT NULL",
+                (ticker, *query_keys),
+            ).fetchall()
     finally:
         conn.close()
     records = []
     period_forms: dict[str, list[str]] = {}
-    for raw in rows:
+    for raw in sorted((dict(item) for item in rows), key=_filing_sort_key):
         row = dict(raw)
         period_end = str(row.get("period_end_date") or "")
         if not period_end:
@@ -2239,6 +2338,9 @@ def load_net_income_bridge(ticker: str, view: str = "annual",
             "date": period_end,
             "item": item_name,
             "value_usd": float(row["value_usd"]),
+            "filing_id": row.get("filing_id"),
+            "filed_date": row.get("filing_filed_date") or row.get("filed_date"),
+            "accession_number": row.get("accession_number"),
         })
     all_periods = sorted(str(period) for period in period_forms)
     if not all_periods:
@@ -2258,10 +2360,11 @@ def load_net_income_bridge(ticker: str, view: str = "annual",
             form = str(Counter(forms).most_common(1)[0][0])
         period_labels[period] = f"{period} ({form})"
     dates = sorted(period_labels)
-    lookup = {
-        (record["item"], record["date"]): record["value_usd"]
-        for record in records
-    }
+    lookup = {}
+    for record in sorted(records, key=_filing_sort_key):
+        # Newest filing wins for each item/period; older non-null values are
+        # retained for items missing from the newest filing.
+        lookup[(record["item"], record["date"])] = record["value_usd"]
     table_rows = {}
     for item_key, label in GAAP_NET_INCOME_BRIDGE_ITEMS:
         row_values = []
@@ -2274,6 +2377,7 @@ def load_net_income_bridge(ticker: str, view: str = "annual",
         table_rows[label] = row_values
     table = pd.DataFrame.from_dict(table_rows, orient="index",
                                    columns=[period_labels[d] for d in dates])
+    table = _coalesce_duplicate_columns(table)
     table.index.name = "Line Item"
     return {"has_data": True, "table": table, "view": view}
 
@@ -2293,7 +2397,9 @@ def render_net_income_bridge(ticker: str, view: str = "annual",
     if not data["has_data"]:
         st.info("ยังไม่มีข้อมูลรายการประกอบกำไรสุทธิจาก SEC XBRL สำหรับช่วงเวลานี้")
         return
-    st.dataframe(data["table"].reset_index(), hide_index=True)
+    df = _coalesce_duplicate_columns(data["table"].reset_index())
+    df = df.loc[:, ~df.columns.duplicated(keep="last")]
+    st.dataframe(df, hide_index=True)
 
 
 def render_dividends_buybacks_vs_fcf(ticker: str, chart_type: str) -> None:
@@ -2366,15 +2472,30 @@ def load_balance_sheet_supplemental(ticker: str, view: str = "annual",
     placeholders = ",".join("?" for _ in items)
     conn = get_connection()
     try:
-        rows = [dict(row) for row in conn.execute(
-            "SELECT c.period_end_date, c.line_item, c.value_usd, c.fiscal_year,"
-            " c.fiscal_period, f.form_type"
-            " FROM canonical_financials c"
-            " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
-            " WHERE c.ticker=? AND c.statement_type='BS' AND c.period_type='I'"
-            f" AND c.line_item IN ({placeholders}) AND c.value_usd IS NOT NULL",
-            (ticker, *items),
-        ).fetchall()]
+        try:
+            rows = [dict(row) for row in conn.execute(
+                "SELECT c.period_end_date, c.line_item, c.value_usd, c.fiscal_year,"
+                " c.fiscal_period, f.form_type, c.filing_id, c.filed_date,"
+                " COALESCE(f.filed_date, c.filed_date) AS filing_filed_date,"
+                " f.accession_number"
+                " FROM canonical_financials c"
+                " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+                " WHERE c.ticker=? AND c.statement_type='BS' AND c.period_type='I'"
+                f" AND c.line_item IN ({placeholders}) AND c.value_usd IS NOT NULL",
+                (ticker, *items),
+            ).fetchall()]
+        except sqlite3.OperationalError:
+            rows = [dict(row) for row in conn.execute(
+                "SELECT c.period_end_date, c.line_item, c.value_usd, c.fiscal_year,"
+                " c.fiscal_period, f.form_type, NULL AS filing_id,"
+                " NULL AS filed_date, NULL AS filing_filed_date,"
+                " NULL AS accession_number"
+                " FROM canonical_financials c"
+                " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+                " WHERE c.ticker=? AND c.statement_type='BS' AND c.period_type='I'"
+                f" AND c.line_item IN ({placeholders}) AND c.value_usd IS NOT NULL",
+                (ticker, *items),
+            ).fetchall()]
         duration_rows = conn.execute(
             "SELECT period_end_date, duration_days FROM canonical_financials"
             " WHERE ticker=? AND statement_type IN ('IS','CF') AND period_type!='I'"
@@ -2400,7 +2521,7 @@ def load_balance_sheet_supplemental(ticker: str, view: str = "annual",
 
     values: dict[str, dict[str, float]] = {}
     period_forms: dict[str, list[str]] = {}
-    for row in rows:
+    for row in sorted(rows, key=_filing_sort_key):
         period_end = str(row.get("period_end_date") or "")[:10]
         if not period_end:
             continue
@@ -2474,6 +2595,7 @@ def load_balance_sheet_supplemental(ticker: str, view: str = "annual",
         orient="index",
         columns=[period_labels[period] for period in all_periods],
     )
+    table = _coalesce_duplicate_columns(table)
     table.index.name = "Line Item"
     return {
         "has_data": True,
@@ -2502,7 +2624,9 @@ def render_balance_sheet_supplemental(ticker: str, view: str = "annual",
     if not data["has_data"]:
         st.info("ยังไม่มีข้อมูลรายการประกอบงบดุลสำหรับช่วงเวลานี้")
         return
-    st.dataframe(data["table"].reset_index(), hide_index=True)
+    df = _coalesce_duplicate_columns(data["table"].reset_index())
+    df = df.loc[:, ~df.columns.duplicated(keep="last")]
+    st.dataframe(df, hide_index=True)
 
 
 CF_SUPPLEMENTAL_ROWS = (
@@ -2535,26 +2659,45 @@ def load_cash_flow_supplemental(ticker: str, view: str = "annual",
     placeholders = ",".join("?" for _ in flow_items)
     conn = get_connection()
     try:
-        rows = [dict(row) for row in conn.execute(
-            "SELECT c.period_start_date, c.period_end_date, c.statement_type,"
-            " c.line_item, c.period_type, c.value_usd, c.fiscal_year,"
-            " c.fiscal_period, f.form_type"
-            " FROM canonical_financials c"
-            " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
-            " WHERE c.ticker=? AND c.value_usd IS NOT NULL"
-            f" AND c.line_item IN ({placeholders})",
-            (ticker, *flow_items),
-        ).fetchall()]
+        try:
+            rows = [dict(row) for row in conn.execute(
+                "SELECT c.period_start_date, c.period_end_date, c.statement_type,"
+                " c.line_item, c.period_type, c.value_usd, c.fiscal_year,"
+                " c.fiscal_period, f.form_type, c.filing_id, c.filed_date,"
+                " COALESCE(f.filed_date, c.filed_date) AS filing_filed_date,"
+                " f.accession_number"
+                " FROM canonical_financials c"
+                " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+                " WHERE c.ticker=? AND c.value_usd IS NOT NULL"
+                f" AND c.line_item IN ({placeholders})",
+                (ticker, *flow_items),
+            ).fetchall()]
+        except sqlite3.OperationalError:
+            rows = [dict(row) for row in conn.execute(
+                "SELECT c.period_start_date, c.period_end_date, c.statement_type,"
+                " c.line_item, c.period_type, c.value_usd, c.fiscal_year,"
+                " c.fiscal_period, f.form_type, NULL AS filing_id,"
+                " NULL AS filed_date, NULL AS filing_filed_date,"
+                " NULL AS accession_number"
+                " FROM canonical_financials c"
+                " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+                " WHERE c.ticker=? AND c.value_usd IS NOT NULL"
+                f" AND c.line_item IN ({placeholders})",
+                (ticker, *flow_items),
+            ).fetchall()]
     finally:
         conn.close()
 
+    # Process oldest -> newest filing so latest filing's non-null values win,
+    # while values only present in older filings are retained (coalescing).
+    rows = sorted(rows, key=_filing_sort_key)
     desired_period_type = "Y" if view == "annual" else "Q"
-    values: dict[tuple, dict[str, float]] = {}
-    is_values: dict[tuple, dict[str, float]] = {}
+    values: dict[str, dict[str, float]] = {}
+    is_values: dict[str, dict[str, float]] = {}
     bs_cash: dict[str, float] = {}
-    period_start_by_key: dict[tuple, str] = {}
-    period_forms: dict[tuple, list[str]] = {}
-    period_end_by_key: dict[tuple, str] = {}
+    period_start_by_end: dict[str, str] = {}
+    period_forms: dict[str, list[str]] = {}
+    cf_periods: set[str] = set()
     for row in rows:
         period_end = str(row.get("period_end_date") or "")[:10]
         if not period_end:
@@ -2571,53 +2714,42 @@ def load_cash_flow_supplemental(ticker: str, view: str = "annual",
             continue
         if cutoff and period_end < cutoff:
             continue
-        period_key = (
-            desired_period_type,
-            period_end,
-            row.get("fiscal_year"),
-            row.get("fiscal_period"),
-        )
         if statement == "CF":
-            period_end_by_key[period_key] = period_end
+            cf_periods.add(period_end)
             if row.get("period_start_date"):
-                period_start_by_key[period_key] = str(row["period_start_date"])[:10]
-            period_forms.setdefault(period_key, []).append(
+                period_start_by_end[period_end] = str(row["period_start_date"])[:10]
+            period_forms.setdefault(period_end, []).append(
                 str(row.get("form_type") or "?")
             )
-            values.setdefault(period_key, {})[item_name] = value
+            values.setdefault(period_end, {})[item_name] = value
         else:
-            is_values.setdefault(period_key, {})[item_name] = value
-    all_period_keys = sorted(
-        period_end_by_key,
-        key=lambda key: (period_end_by_key[key], str(key[3] or "")),
-    )
-    if not all_period_keys:
+            is_values.setdefault(period_end, {})[item_name] = value
+    all_periods = sorted(cf_periods)
+    if not all_periods:
         return {"has_data": False, "table": pd.DataFrame(), "view": view}
     if view == "quarterly" and quarters:
-        all_period_keys = all_period_keys[-int(quarters):]
-    period_labels: dict[tuple, str] = {}
-    for period_key in all_period_keys:
-        period_end = period_end_by_key[period_key]
-        forms = period_forms.get(period_key) or ["?"]
+        all_periods = all_periods[-int(quarters):]
+    period_labels: dict[str, str] = {}
+    for period_end in all_periods:
+        forms = period_forms.get(period_end) or ["?"]
         if view == "quarterly" and "6-K" in forms:
             form = "6-K"
         elif view == "annual" and any(value in ("10-K", "20-F") for value in forms):
             form = next(value for value in forms if value in ("10-K", "20-F"))
         else:
             form = str(Counter(forms).most_common(1)[0][0])
-        period_labels[period_key] = f"{period_end} ({form})"
+        period_labels[period_end] = f"{period_end} ({form})"
     bs_dates = sorted(bs_cash)
     metrics_by_period: dict[str, dict] = {}
     computed: dict[str, list[str]] = {
         key: [] for key, _label, _kind in CF_SUPPLEMENTAL_ROWS
     }
     period_keys_out: list[str] = []
-    for period_key in all_period_keys:
-        period_end = period_end_by_key[period_key]
+    for period_end in all_periods:
         period_keys_out.append(period_end)
-        period_values = values.get(period_key) or {}
-        is_period_values = is_values.get(period_key) or {}
-        period_start = period_start_by_key.get(period_key)
+        period_values = values.get(period_end) or {}
+        is_period_values = is_values.get(period_end) or {}
+        period_start = period_start_by_end.get(period_end)
         ending_cash = period_values.get("ending_cash")
         beginning_cash = period_values.get("beginning_cash")
         if ending_cash is None:
@@ -2663,8 +2795,9 @@ def load_cash_flow_supplemental(ticker: str, view: str = "annual",
     table = pd.DataFrame.from_dict(
         {label: computed[key] for key, label, _kind in CF_SUPPLEMENTAL_ROWS},
         orient="index",
-        columns=[period_labels[period_key] for period_key in all_period_keys],
+        columns=[period_labels[period_end] for period_end in all_periods],
     )
+    table = _coalesce_duplicate_columns(table)
     table.index.name = "Line Item"
     return {
         "has_data": True,
@@ -2693,7 +2826,9 @@ def render_cash_flow_supplemental(ticker: str, view: str = "annual",
     if not data["has_data"]:
         st.info("ยังไม่มีข้อมูลรายการประกอบงบกระแสเงินสดสำหรับช่วงเวลานี้")
         return
-    st.dataframe(data["table"].reset_index(), hide_index=True)
+    df = _coalesce_duplicate_columns(data["table"].reset_index())
+    df = df.loc[:, ~df.columns.duplicated(keep="last")]
+    st.dataframe(df, hide_index=True)
 
 
 SUPPLEMENTAL_NON_GAAP_ROWS = (
@@ -2730,20 +2865,36 @@ def load_supplemental_non_gaap(ticker: str, view: str = "annual",
     placeholders = ",".join("?" for _ in all_items)
     conn = get_connection()
     try:
-        rows = [dict(row) for row in conn.execute(
-            "SELECT c.period_end_date, c.statement_type, c.line_item,"
-            " c.value_usd, c.duration_days, c.fiscal_year, f.form_type"
-            " FROM canonical_financials c"
-            " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
-            " WHERE c.ticker=? AND c.statement_type IN ('IS','CF')"
-            f" AND c.line_item IN ({placeholders}) AND c.value_usd IS NOT NULL",
-            (ticker, *all_items),
-        ).fetchall()]
+        try:
+            rows = [dict(row) for row in conn.execute(
+                "SELECT c.period_end_date, c.statement_type, c.line_item,"
+                " c.value_usd, c.duration_days, c.fiscal_year, f.form_type,"
+                " c.filing_id, c.filed_date,"
+                " COALESCE(f.filed_date, c.filed_date) AS filing_filed_date,"
+                " f.accession_number"
+                " FROM canonical_financials c"
+                " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+                " WHERE c.ticker=? AND c.statement_type IN ('IS','CF')"
+                f" AND c.line_item IN ({placeholders}) AND c.value_usd IS NOT NULL",
+                (ticker, *all_items),
+            ).fetchall()]
+        except sqlite3.OperationalError:
+            rows = [dict(row) for row in conn.execute(
+                "SELECT c.period_end_date, c.statement_type, c.line_item,"
+                " c.value_usd, c.duration_days, c.fiscal_year, f.form_type,"
+                " NULL AS filing_id, NULL AS filed_date,"
+                " NULL AS filing_filed_date, NULL AS accession_number"
+                " FROM canonical_financials c"
+                " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+                " WHERE c.ticker=? AND c.statement_type IN ('IS','CF')"
+                f" AND c.line_item IN ({placeholders}) AND c.value_usd IS NOT NULL",
+                (ticker, *all_items),
+            ).fetchall()]
     finally:
         conn.close()
     values: dict[str, dict[str, float]] = {}
     period_forms: dict[str, list[str]] = {}
-    for row in rows:
+    for row in sorted(rows, key=_filing_sort_key):
         period_end = str(row.get("period_end_date") or "")
         if not period_end:
             continue
@@ -2872,6 +3023,7 @@ def load_supplemental_non_gaap(ticker: str, view: str = "annual",
         orient="index",
         columns=[period_labels[period] for period in all_periods],
     )
+    table = _coalesce_duplicate_columns(table)
     table.index.name = "Line Item"
     return {"has_data": True, "table": table, "view": view}
 
@@ -2892,7 +3044,9 @@ def render_supplemental_non_gaap(ticker: str, view: str = "annual",
     if not data["has_data"]:
         st.info("ยังไม่มีข้อมูลเพียงพอสำหรับตาราง Supplemental & Non-GAAP")
         return
-    st.dataframe(data["table"].reset_index(), hide_index=True)
+    df = _coalesce_duplicate_columns(data["table"].reset_index())
+    df = df.loc[:, ~df.columns.duplicated(keep="last")]
+    st.dataframe(df, hide_index=True)
 
 
 def render_statement_pair(ticker: str, statement_type: str, title: str,
@@ -2907,6 +3061,10 @@ def render_statement_pair(ticker: str, statement_type: str, title: str,
     )
     annual_years = ANNUAL_YEARS[annual_label]
     annual = load_statement(ticker, statement_type, "annual", years=annual_years)
+    if isinstance(annual.get("table"), pd.DataFrame):
+        df = _coalesce_duplicate_columns(annual["table"])
+        df = df.loc[:, ~df.columns.duplicated(keep="last")]
+        annual["table"] = df
     render_statement_section(annual, "ไม่พบงบรายปีในช่วงเวลาที่เลือก")
     if statement_type == "IS":
         render_net_income_bridge(ticker, view="annual", years=annual_years)
@@ -2928,6 +3086,10 @@ def render_statement_pair(ticker: str, statement_type: str, title: str,
     quarter_count = QUARTER_COUNTS[quarter_label]
     st.caption("Unaudited (10-Q / 6-K)")
     quarterly = load_statement(ticker, statement_type, "quarterly", quarters=quarter_count)
+    if isinstance(quarterly.get("table"), pd.DataFrame):
+        df = _coalesce_duplicate_columns(quarterly["table"])
+        df = df.loc[:, ~df.columns.duplicated(keep="last")]
+        quarterly["table"] = df
 
     if not quarterly["has_data"]:
         st.info(_no_quarter_note(ticker, title))

@@ -716,6 +716,110 @@ def main() -> int:
           and cf_supp_q["metrics_by_period"]["2025-11-02"].get("ending_cash")
           is not None,
           str(cf_supp_q.get("periods")))
+    cf_supp_q12 = app.load_cash_flow_supplemental("AVGO", "quarterly", quarters=12)
+    cf_q12_cols = list(cf_supp_q12["table"].columns)
+    check("CF Supplemental: duplicates removed for AVGO quarterly 12Q (2024-02-04 (10-Q) once)",
+          cf_supp_q12["has_data"]
+          and cf_q12_cols.count("2024-02-04 (10-Q)") == 1
+          and len(cf_q12_cols) == len(set(cf_q12_cols)),
+          str(cf_q12_cols))
+    duplicate_free_builders = {
+        "IS quarterly 12Q": app.load_statement("AVGO", "IS", "quarterly", quarters=12),
+        "BS quarterly 12Q": app.load_statement("AVGO", "BS", "quarterly", quarters=12),
+        "CF quarterly 12Q": app.load_statement("AVGO", "CF", "quarterly", quarters=12),
+        "Net Income Bridge quarterly 12Q": app.load_net_income_bridge("AVGO", "quarterly", quarters=12),
+        "BS Supplemental quarterly 12Q": app.load_balance_sheet_supplemental("AVGO", "quarterly", quarters=12),
+        "Non-GAAP quarterly 12Q": app.load_supplemental_non_gaap("AVGO", "quarterly", quarters=12),
+    }
+    check("All statement/supplemental builders: no duplicate period columns",
+          all(
+              data.get("table") is not None
+              and data["table"].columns.is_unique
+              for data in duplicate_free_builders.values()
+          ),
+          str({name: list(data["table"].columns)
+               for name, data in duplicate_free_builders.items()}))
+    dup_frame = pd.DataFrame(
+        [["7.00", None], [None, "20.00"], ["old", "new"], ["-", "-"]],
+        columns=["2024-02-04 (10-Q)", "2024-02-04 (10-Q)"],
+    )
+    merged_dup_frame = app._coalesce_duplicate_columns(dup_frame)
+    check("_coalesce_duplicate_columns: unique headers + latest non-null with fallback",
+          list(merged_dup_frame.columns) == ["2024-02-04 (10-Q)"]
+          and merged_dup_frame["2024-02-04 (10-Q)"].tolist()
+          == ["7.00", "20.00", "new", "-"],
+          str(merged_dup_frame))
+    mem4 = sqlite3.connect(":memory:")
+    mem4.row_factory = sqlite3.Row
+    mem4.executescript("""
+        CREATE TABLE sec_filings (
+            filing_id INTEGER, ticker TEXT, accession_number TEXT,
+            form_type TEXT, filed_date TEXT
+        );
+        CREATE TABLE canonical_financials (
+            ticker TEXT, filing_id INTEGER, statement_type TEXT,
+            line_item TEXT, period_type TEXT, period_start_date TEXT,
+            period_end_date TEXT, fiscal_year INTEGER, fiscal_period TEXT,
+            value_usd REAL, filed_date TEXT
+        );
+    """)
+    mem4.executemany(
+        "INSERT INTO sec_filings VALUES (?,?,?,?,?)",
+        [
+            (1, "DUPCF", "0000000001-24-000001", "10-Q", "2024-03-14"),
+            (2, "DUPCF", "0000000001-25-000002", "10-Q", "2025-03-12"),
+        ],
+    )
+    mem4.executemany(
+        "INSERT INTO canonical_financials VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            ("DUPCF", 1, "CF", "ocf", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 100.0, "2024-03-14"),
+            ("DUPCF", 1, "CF", "capex", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 20.0, "2024-03-14"),
+            ("DUPCF", 1, "CF", "issuance_of_capital_stock", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 5_000_000.0, "2024-03-14"),
+            ("DUPCF", 1, "CF", "beginning_cash", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 70.0, "2024-03-14"),
+            ("DUPCF", 1, "CF", "ending_cash", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 80.0, "2024-03-14"),
+            ("DUPCF", 1, "IS", "interest_expense", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 10.0, "2024-03-14"),
+            ("DUPCF", 1, "IS", "income_tax_expense", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 0.0, "2024-03-14"),
+            ("DUPCF", 1, "IS", "pretax_income", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 100.0, "2024-03-14"),
+            ("DUPCF", 2, "CF", "ocf", "Q", "2023-10-30", "2024-02-04", 2024, "FY", 120.0, "2025-03-12"),
+            ("DUPCF", 2, "CF", "capex", "Q", "2023-10-30", "2024-02-04", 2024, "FY", 15.0, "2025-03-12"),
+            ("DUPCF", 2, "CF", "beginning_cash", "Q", "2023-10-30", "2024-02-04", 2024, "FY", 75.0, "2025-03-12"),
+            ("DUPCF", 2, "CF", "ending_cash", "Q", "2023-10-30", "2024-02-04", 2024, "FY", 90.0, "2025-03-12"),
+            ("DUPCF", 2, "IS", "interest_expense", "Q", "2023-10-30", "2024-02-04", 2024, "FY", 10.0, "2025-03-12"),
+            ("DUPCF", 2, "IS", "income_tax_expense", "Q", "2023-10-30", "2024-02-04", 2024, "FY", 0.0, "2025-03-12"),
+            ("DUPCF", 2, "IS", "pretax_income", "Q", "2023-10-30", "2024-02-04", 2024, "FY", 100.0, "2025-03-12"),
+        ],
+    )
+    orig_get_conn_dup = app.get_connection
+    app.get_connection = lambda: mem4
+    try:
+        app.load_cash_flow_supplemental.clear()
+        dup_cf_ui = app.load_cash_flow_supplemental("DUPCF", "quarterly", quarters=4)
+    finally:
+        app.get_connection = orig_get_conn_dup
+        mem4.close()
+        app.load_cash_flow_supplemental.clear()
+    check("Cash Flow Supplemental: duplicate (period_end, form_type) coalesced in app loader",
+          dup_cf_ui["has_data"]
+          and list(dup_cf_ui["table"].columns) == ["2024-02-04 (10-Q)"]
+          and abs(dup_cf_ui["metrics_by_period"]["2024-02-04"]["fcff"] - 115.0) < 1e-6
+          and abs(dup_cf_ui["metrics_by_period"]["2024-02-04"]["issuance_of_capital_stock"] - 5_000_000.0) < 1e-6
+          and abs(dup_cf_ui["metrics_by_period"]["2024-02-04"]["beginning_cash"] - 75.0) < 1e-6
+          and abs(dup_cf_ui["metrics_by_period"]["2024-02-04"]["ending_cash"] - 90.0) < 1e-6
+          and dup_cf_ui["table"].loc["Issuance of Capital Stock"].iloc[0] == "$5.00M",
+          str(dup_cf_ui))
+    for render_name in (
+        "render_cash_flow_supplemental", "render_net_income_bridge",
+        "render_balance_sheet_supplemental", "render_supplemental_non_gaap",
+        "render_statement_pair",
+    ):
+        render_src = ui_source[
+            ui_source.index(f"def {render_name}("):
+            ui_source.index("\n\ndef ", ui_source.index(f"def {render_name}("))
+        ]
+        check(f"{render_name}: defensive duplicate-column guard before dataframe",
+              'df = df.loc[:, ~df.columns.duplicated(keep="last")]' in render_src,
+              "guard missing")
     asml_rpo_backlog = app.load_rpo_backlog_data("ASML")
     asml_rpo = asml_rpo_backlog["metrics"]["rpo"]
     expected_asml_usd = 46_500_000_000.0 * 1.1747292280197144
@@ -1541,11 +1645,17 @@ def main() -> int:
               and not ({"Security Type", "Reporting Currency", "ADR Ratio"}
                        & set(avgo_metric_labels)),
               str(avgo_metric_labels[:12]))
+        avgo_badges_now = app.load_ticker_badges("AVGO") or {}
+        expected_sync_text = app.format_sec_sync_timestamp(
+            avgo_badges_now.get("last_sec_sync_at")
+        )
         check("Overview: SEC sync caption uses dd mm yy HH:MM",
               "อัปเดต SEC ล่าสุด:" in avgo_caption_early
               and "SEC sync: complete" not in avgo_caption_early
               and "ปิดงบปี (FYE): 11-01" in avgo_caption_early
-              and "อัปเดต SEC ล่าสุด: 14 12 26 11:27 · ปิดงบปี (FYE): 11-01"
+              and re.search(r"\b\d{2} \d{2} \d{2} \d{2}:\d{2}\b",
+                            avgo_caption_early) is not None
+              and f"อัปเดต SEC ล่าสุด: {expected_sync_text} · ปิดงบปี (FYE): 11-01"
               in avgo_caption_early,
               str([item.value for item in at.caption][:8]))
         all_tab_labels = [tab.label for tab in at.tabs]

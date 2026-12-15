@@ -1364,6 +1364,64 @@ def main() -> int:
           and mem2_rows["2024-12-31"]["income_tax_paid"] is None,
           str(mem2_rows))
 
+    mem3 = _sqlite3.connect(":memory:")
+    mem3.row_factory = _sqlite3.Row
+    mem3.executescript("""
+        CREATE TABLE canonical_financials (
+            ticker TEXT, filing_id INTEGER, statement_type TEXT,
+            line_item TEXT, period_type TEXT, period_start_date TEXT,
+            period_end_date TEXT, fiscal_year INTEGER, fiscal_period TEXT,
+            value_usd REAL, filed_date TEXT
+        );
+        CREATE TABLE sec_filings (
+            filing_id INTEGER, ticker TEXT, accession_number TEXT,
+            form_type TEXT, filed_date TEXT
+        );
+    """)
+    mem3.executemany(
+        "INSERT INTO sec_filings VALUES (?,?,?,?,?)",
+        [
+            (1, "DUPCF", "0000000001-24-000001", "10-Q", "2024-03-14"),
+            (2, "DUPCF", "0000000001-25-000002", "10-Q", "2025-03-12"),
+        ],
+    )
+    dup_rows = [
+        ("DUPCF", 1, "CF", "ocf", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 100.0, "2024-03-14"),
+        ("DUPCF", 1, "CF", "capex", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 20.0, "2024-03-14"),
+        ("DUPCF", 1, "CF", "issuance_of_capital_stock", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 5_000_000.0, "2024-03-14"),
+        ("DUPCF", 1, "CF", "beginning_cash", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 70.0, "2024-03-14"),
+        ("DUPCF", 1, "CF", "ending_cash", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 80.0, "2024-03-14"),
+        ("DUPCF", 1, "IS", "interest_expense", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 10.0, "2024-03-14"),
+        ("DUPCF", 1, "IS", "income_tax_expense", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 0.0, "2024-03-14"),
+        ("DUPCF", 1, "IS", "pretax_income", "Q", "2023-10-30", "2024-02-04", 2024, "Q1", 100.0, "2024-03-14"),
+        ("DUPCF", 2, "CF", "ocf", "Q", "2023-10-30", "2024-02-04", 2024, "FY", 120.0, "2025-03-12"),
+        ("DUPCF", 2, "CF", "capex", "Q", "2023-10-30", "2024-02-04", 2024, "FY", 15.0, "2025-03-12"),
+        ("DUPCF", 2, "CF", "beginning_cash", "Q", "2023-10-30", "2024-02-04", 2024, "FY", 75.0, "2025-03-12"),
+        ("DUPCF", 2, "CF", "ending_cash", "Q", "2023-10-30", "2024-02-04", 2024, "FY", 90.0, "2025-03-12"),
+        ("DUPCF", 2, "IS", "interest_expense", "Q", "2023-10-30", "2024-02-04", 2024, "FY", 10.0, "2025-03-12"),
+        ("DUPCF", 2, "IS", "income_tax_expense", "Q", "2023-10-30", "2024-02-04", 2024, "FY", 0.0, "2025-03-12"),
+        ("DUPCF", 2, "IS", "pretax_income", "Q", "2023-10-30", "2024-02-04", 2024, "FY", 100.0, "2025-03-12"),
+    ]
+    mem3.executemany(
+        "INSERT INTO canonical_financials VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        dup_rows,
+    )
+    dup_output = compute_cash_flow_supplementals(mem3, "DUPCF")
+    mem3.close()
+    dup_period_rows = [
+        row for row in dup_output
+        if row["period_end_date"] == "2024-02-04"
+        and row["period_type"] == "Q"
+    ]
+    check("CF supplemental DB: duplicate 2024-02-04 (10-Q) periods coalesced (latest filing wins, older non-null retained)",
+          len(dup_output) == 1 and len(dup_period_rows) == 1
+          and close(dup_period_rows[0]["fcff"], 115.0)
+          and close(dup_period_rows[0]["beginning_cash"], 75.0)
+          and close(dup_period_rows[0]["ending_cash"], 90.0)
+          and close(dup_period_rows[0]["change_in_cash"], 15.0)
+          and close(dup_period_rows[0]["issuance_of_capital_stock"], 5_000_000.0),
+          str(dup_output))
+
     check("Ranking: ไม่รู้จัก criterion → ValueError",
           _raises(lambda: rank_stocks("not_a_criterion")))
 
