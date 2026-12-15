@@ -14,6 +14,7 @@ import io
 import json
 import math
 import os
+from decimal import Decimal, ROUND_HALF_UP
 import re
 import sys
 import time
@@ -50,8 +51,11 @@ from src.calc_engine import (
     build_price_zones,
     calculate_dcf_fair_value,
     calculate_sector_fair_value,
+    compute_balance_sheet_supplementals,
     compute_financial_income_breakdown,
     compute_segment_analysis,
+    compute_tangible_book_value,
+    compute_working_capital,
     dcf_value_per_share,
     format_capital_model,
     format_graham_comparison,
@@ -2295,6 +2299,205 @@ def render_dividends_buybacks_vs_fcf(ticker: str, chart_type: str) -> None:
     render_payout_section(ticker, years, chart_type)
 
 
+BS_SUPPLEMENTAL_ROWS = (
+    ("tangible_book_value", "Tangible Book Value", "money"),
+    ("working_capital", "Working Capital", "money"),
+    ("operating_lease_liabilities", "Operating Lease Liabilities", "money"),
+    ("ordinary_shares_number", "Ordinary Shares Number", "shares"),
+)
+
+
+def _format_bs_supplemental_value(value, kind: str) -> str:
+    if value is None:
+        return "N/A"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "N/A"
+    if math.isnan(number):
+        return "N/A"
+    magnitude = abs(number)
+    def _round_2(divisor: int) -> Decimal:
+        return (Decimal(str(magnitude)) / Decimal(divisor)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+    if kind == "shares":
+        if magnitude >= 1_000_000_000:
+            value_text = f"{_round_2(1_000_000_000):,.2f}"
+            return f"{value_text}B"
+        if magnitude >= 1_000_000:
+            value_text = f"{_round_2(1_000_000):,.2f}"
+            return f"{value_text}M"
+        return f"{number:,.0f}"
+    sign = "-" if number < 0 else ""
+    if magnitude >= 1_000_000_000:
+        value_text = f"{_round_2(1_000_000_000):,.2f}"
+        return f"{sign}${value_text}B"
+    if magnitude >= 1_000_000:
+        value_text = f"{_round_2(1_000_000):,.2f}"
+        return f"{sign}${value_text}M"
+    return f"{sign}${magnitude:,.2f}"
+
+
+@st.cache_data(show_spinner=False)
+def load_balance_sheet_supplemental(ticker: str, view: str = "annual",
+                                    years: int | None = None,
+                                    quarters: int | None = None) -> dict:
+    """Balance Sheet Supplemental table (annual/quarterly, USD-normalized)."""
+    ticker = str(ticker or "").upper()
+    cutoff = (
+        (date.today() - timedelta(days=int(years * 365.25))).isoformat()
+        if (view == "annual" and years) else None
+    )
+    items = (
+        "total_equity", "goodwill", "intangible_assets", "intangibles",
+        "current_assets", "current_liabilities", "total_assets",
+        "operating_lease_liabilities", "operating_lease_liability",
+        "operating_lease_liability_current", "operating_lease_liability_noncurrent",
+        "ordinary_shares_number",
+    )
+    placeholders = ",".join("?" for _ in items)
+    conn = get_connection()
+    try:
+        rows = [dict(row) for row in conn.execute(
+            "SELECT c.period_end_date, c.line_item, c.value_usd, c.fiscal_year,"
+            " c.fiscal_period, f.form_type"
+            " FROM canonical_financials c"
+            " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+            " WHERE c.ticker=? AND c.statement_type='BS' AND c.period_type='I'"
+            f" AND c.line_item IN ({placeholders}) AND c.value_usd IS NOT NULL",
+            (ticker, *items),
+        ).fetchall()]
+        duration_rows = conn.execute(
+            "SELECT period_end_date, duration_days FROM canonical_financials"
+            " WHERE ticker=? AND statement_type IN ('IS','CF') AND period_type!='I'"
+            " AND duration_days IS NOT NULL",
+            (ticker,),
+        ).fetchall()
+    finally:
+        conn.close()
+    durations_by_end: dict[str, set[int]] = {}
+    for duration_row in duration_rows:
+        try:
+            durations_by_end.setdefault(
+                str(duration_row["period_end_date"]), set()
+            ).add(int(duration_row["duration_days"]))
+        except (TypeError, ValueError):
+            continue
+
+    def _matches_duration(period_end: str) -> bool:
+        durations = durations_by_end.get(period_end, set())
+        if view == "annual":
+            return any(330 <= value <= 400 for value in durations)
+        return any(70 <= value <= 110 for value in durations)
+
+    values: dict[str, dict[str, float]] = {}
+    period_forms: dict[str, list[str]] = {}
+    for row in rows:
+        period_end = str(row.get("period_end_date") or "")[:10]
+        if not period_end:
+            continue
+        if cutoff and period_end < cutoff:
+            continue
+        if not _matches_duration(period_end):
+            continue
+        form = str(row.get("form_type") or "?")
+        # Period view is classified by filing duration (same as load_statement);
+        # keep all BS line items for that period even if individual rows were
+        # sourced from a different SEC form (e.g. AVGO FY25 mixed 10-K/10-Q).
+        period_forms.setdefault(period_end, []).append(form)
+        item_name = str(row.get("line_item") or "")
+        values.setdefault(period_end, {})[item_name] = float(row["value_usd"])
+    all_periods = sorted(str(period) for period in period_forms)
+    if not all_periods:
+        return {"has_data": False, "table": pd.DataFrame(), "view": view}
+    if view == "quarterly" and quarters:
+        all_periods = all_periods[-int(quarters):]
+    period_labels: dict[str, str] = {}
+    for period in all_periods:
+        forms = period_forms.get(period) or ["?"]
+        if view == "quarterly" and "6-K" in forms:
+            form = "6-K"
+        elif view == "annual" and any(value in ("10-K", "20-F") for value in forms):
+            form = next(value for value in forms if value in ("10-K", "20-F"))
+        else:
+            form = str(Counter(forms).most_common(1)[0][0])
+        period_labels[period] = f"{period} ({form})"
+
+    metrics_by_period: dict[str, dict] = {}
+    computed: dict[str, list[str]] = {
+        key: [] for key, _label, _kind in BS_SUPPLEMENTAL_ROWS
+    }
+    for period in all_periods:
+        period_values = values.get(period) or {}
+        intangible = period_values.get("intangible_assets")
+        if intangible is None:
+            intangible = period_values.get("intangibles")
+        tangible = compute_tangible_book_value(
+            period_values.get("total_equity"),
+            period_values.get("goodwill"),
+            intangible,
+        )
+        working_capital = compute_working_capital(
+            period_values.get("current_assets"),
+            period_values.get("current_liabilities"),
+        )
+        operating_lease = period_values.get("operating_lease_liabilities")
+        if operating_lease is None:
+            operating_lease = period_values.get("operating_lease_liability")
+        if operating_lease is None:
+            lease_current = period_values.get("operating_lease_liability_current")
+            lease_noncurrent = period_values.get("operating_lease_liability_noncurrent")
+            if lease_current is not None and lease_noncurrent is not None:
+                operating_lease = lease_current + lease_noncurrent
+        ordinary_shares = period_values.get("ordinary_shares_number")
+        metrics = {
+            "tangible_book_value": tangible,
+            "working_capital": working_capital,
+            "operating_lease_liabilities": operating_lease,
+            "ordinary_shares_number": ordinary_shares,
+        }
+        metrics_by_period[period] = metrics
+        for key, _label, kind in BS_SUPPLEMENTAL_ROWS:
+            computed[key].append(
+                _format_bs_supplemental_value(metrics.get(key), kind)
+            )
+    table = pd.DataFrame.from_dict(
+        {label: computed[key] for key, label, _kind in BS_SUPPLEMENTAL_ROWS},
+        orient="index",
+        columns=[period_labels[period] for period in all_periods],
+    )
+    table.index.name = "Line Item"
+    return {
+        "has_data": True,
+        "table": table,
+        "view": view,
+        "metrics_by_period": metrics_by_period,
+        "periods": all_periods,
+    }
+
+
+def render_balance_sheet_supplemental(ticker: str, view: str = "annual",
+                                      years: int | None = None,
+                                      quarters: int | None = None) -> None:
+    title = "รายการประกอบงบดุล (Balance Sheet Supplemental)"
+    if view == "quarterly":
+        title += " — รายไตรมาส"
+    st.markdown("---")
+    st.markdown(f"**{title}**")
+    st.caption(
+        "USD (B = พันล้านดอลลาร์) · Ordinary Shares Number แสดงจำนวนหุ้น "
+        "(split-adjusted) · รายการที่ไม่เปิดเผยแสดง N/A (ไม่เติม 0)"
+    )
+    data = load_balance_sheet_supplemental(
+        ticker, view=view, years=years, quarters=quarters
+    )
+    if not data["has_data"]:
+        st.info("ยังไม่มีข้อมูลรายการประกอบงบดุลสำหรับช่วงเวลานี้")
+        return
+    st.dataframe(data["table"].reset_index(), hide_index=True)
+
+
 SUPPLEMENTAL_NON_GAAP_ROWS = (
     ("operating_expenses_subtotal", "Operating Expenses Subtotal", "money"),
     ("non_operating_total", "Non-Operating Total", "money"),
@@ -2509,6 +2712,8 @@ def render_statement_pair(ticker: str, statement_type: str, title: str,
     render_statement_section(annual, "ไม่พบงบรายปีในช่วงเวลาที่เลือก")
     if statement_type == "IS":
         render_net_income_bridge(ticker, view="annual", years=annual_years)
+    if statement_type == "BS":
+        render_balance_sheet_supplemental(ticker, view="annual", years=annual_years)
     if annual["has_data"]:
         render_dual_charts(ticker, statement_type, "annual", annual_years, None, chart_type)
         if statement_type == "CF":
@@ -2533,6 +2738,8 @@ def render_statement_pair(ticker: str, statement_type: str, title: str,
                                  show_warnings=False)
         if statement_type == "IS":
             render_net_income_bridge(ticker, view="quarterly", quarters=quarter_count)
+        if statement_type == "BS":
+            render_balance_sheet_supplemental(ticker, view="quarterly", quarters=quarter_count)
         render_dual_charts(ticker, statement_type, "quarterly", None,
                            quarter_count, chart_type)
     if statement_type == "IS":

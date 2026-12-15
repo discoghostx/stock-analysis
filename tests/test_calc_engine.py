@@ -51,6 +51,9 @@ from src.calc_engine import (  # noqa: E402
     build_geographic_map_data,
     compute_segment_analysis,
     compute_financial_income_breakdown,
+    compute_balance_sheet_supplementals,
+    compute_tangible_book_value,
+    compute_working_capital,
     format_capital_model,
     format_graham_comparison,
     format_operational_kpis,
@@ -1223,6 +1226,69 @@ def main() -> int:
           and nee_ttm.get("fair_value") is None,
           str((nee.dcf_value, nee.notes, nee.dcf_assumptions,
                nee_norm.get("wacc_pct"), nee_norm.get("fair_value"), nee_audit.get("base_fcf"))))
+
+    bs_supp_conn = get_connection()
+    try:
+        bs_rows = compute_balance_sheet_supplementals(bs_supp_conn, "AVGO")
+        avgo_fy25 = next(
+            (row for row in bs_rows if row["period_end_date"] == "2025-11-02"),
+            None,
+        )
+    finally:
+        bs_supp_conn.close()
+    check("BS supplemental AVGO FY25: TBC / WC / lease / ordinary shares",
+          avgo_fy25 is not None
+          and close(avgo_fy25["tangible_book_value"], -48_782_000_000.0)
+          and close(avgo_fy25["working_capital"], 13_059_000_000.0)
+          and close(avgo_fy25["operating_lease_liabilities"], 1_325_000_000.0)
+          and avgo_fy25["ordinary_shares_number"] is not None
+          and abs(avgo_fy25["ordinary_shares_number"] - 4_741_000_000.0) <= 5_000_000.0,
+          str(avgo_fy25))
+    check("BS supplemental pure helpers: null-safe (never fabricate zero)",
+          compute_tangible_book_value(None, 10.0, 5.0) is None
+          and compute_tangible_book_value(100.0, None, None) == 100.0
+          and compute_tangible_book_value(100.0, 30.0, None) == 70.0
+          and compute_tangible_book_value(100.0, 30.0, 20.0) == 50.0
+          and compute_working_capital(None, 50.0) is None
+          and compute_working_capital(100.0, None) is None
+          and compute_working_capital(100.0, 40.0) == 60.0)
+    import sqlite3 as _sqlite3
+    mem = _sqlite3.connect(":memory:")
+    mem.row_factory = _sqlite3.Row
+    mem.executescript("""
+        CREATE TABLE canonical_financials (
+            ticker TEXT, statement_type TEXT, line_item TEXT,
+            period_type TEXT, period_end_date TEXT, fiscal_year INTEGER,
+            fiscal_period TEXT, value_usd REAL
+        );
+    """)
+    mem.executemany(
+        "INSERT INTO canonical_financials VALUES (?,?,?,?,?,?,?,?)",
+        [
+            ("TEST", "BS", "total_equity", "I", "2025-12-31", 2025, "FY", 100.0),
+            ("TEST", "BS", "current_assets", "I", "2025-12-31", 2025, "FY", 80.0),
+            ("TEST", "BS", "operating_lease_liability_current", "I", "2025-12-31", 2025, "FY", 10.0),
+            ("TEST", "BS", "total_equity", "I", "2024-12-31", 2024, "FY", 90.0),
+            ("TEST", "BS", "current_assets", "I", "2024-12-31", 2024, "FY", 50.0),
+            ("TEST", "BS", "current_liabilities", "I", "2024-12-31", 2024, "FY", 20.0),
+            ("TEST", "BS", "operating_lease_liability_current", "I", "2024-12-31", 2024, "FY", 10.0),
+            ("TEST", "BS", "operating_lease_liability_noncurrent", "I", "2024-12-31", 2024, "FY", 30.0),
+            ("TEST", "BS", "goodwill", "I", "2024-12-31", 2024, "FY", 25.0),
+        ],
+    )
+    mem_rows = {row["period_end_date"]: row
+                for row in compute_balance_sheet_supplementals(mem, "TEST")}
+    mem.close()
+    check("BS supplemental DB: absent goodwill/intangible=0 only with equity; leases split fallback; N/A otherwise",
+          mem_rows["2025-12-31"]["tangible_book_value"] == 100.0
+          and mem_rows["2025-12-31"]["working_capital"] is None
+          and mem_rows["2025-12-31"]["operating_lease_liabilities"] is None
+          and mem_rows["2025-12-31"]["ordinary_shares_number"] is None
+          and mem_rows["2024-12-31"]["tangible_book_value"] == 65.0
+          and mem_rows["2024-12-31"]["working_capital"] == 30.0
+          and mem_rows["2024-12-31"]["operating_lease_liabilities"] == 40.0
+          and mem_rows["2024-12-31"]["ordinary_shares_number"] is None,
+          str(mem_rows))
 
     check("Ranking: ไม่รู้จัก criterion → ValueError",
           _raises(lambda: rank_stocks("not_a_criterion")))

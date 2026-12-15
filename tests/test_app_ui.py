@@ -553,6 +553,77 @@ def main() -> int:
           and "normalized_ebitda" in supplemental_source
           and "0.0 if number is None" in supplemental_source,
           "isolation/null-safety check")
+    bs_synth_df = pd.DataFrame([
+        {"concept": "us-gaap:CommonStockSharesOutstanding",
+         "numeric_value": 4_741_000_000, "is_dimensioned": False,
+         "statement_type": "BalanceSheet", "currency": "USD",
+         "period_end": "2025-11-02", "period_instant": None, "period_start": None,
+         "fiscal_year": 2025, "fiscal_period": "FY", "unit_ref": "shares"},
+        {"concept": "us-gaap:OperatingLeaseLiability",
+         "numeric_value": 1_325_000_000, "is_dimensioned": False,
+         "statement_type": "BalanceSheet", "currency": "USD",
+         "period_end": "2025-11-02", "period_instant": None, "period_start": None,
+         "fiscal_year": 2025, "fiscal_period": "FY", "unit_ref": "USD"},
+        {"concept": "us-gaap:Goodwill",
+         "numeric_value": 97_801_000_000, "is_dimensioned": False,
+         "statement_type": "BalanceSheet", "currency": "USD",
+         "period_end": "2025-11-02", "period_instant": None, "period_start": None,
+         "fiscal_year": 2025, "fiscal_period": "FY", "unit_ref": "USD"},
+        {"concept": "us-gaap:IntangibleAssetsNetExcludingGoodwill",
+         "numeric_value": 32_273_000_000, "is_dimensioned": False,
+         "statement_type": "BalanceSheet", "currency": "USD",
+         "period_end": "2025-11-02", "period_instant": None, "period_start": None,
+         "fiscal_year": 2025, "fiscal_period": "FY", "unit_ref": "USD"},
+    ])
+    bs_synth_facts = ingestor._facts_from_dataframe(
+        bs_synth_df, "USD", "10-K", "0001", date(2025, 12, 1), 1, "AVGO"
+    )
+    bs_synth_by_item = {fact.line_item: fact for fact in bs_synth_facts}
+    check("SEC ingestion: BS supplemental tags extract distinct canonical items",
+          {"ordinary_shares_number", "operating_lease_liabilities",
+           "goodwill", "intangible_assets"} <= set(bs_synth_by_item)
+          and bs_synth_by_item["ordinary_shares_number"].value == 4_741_000_000.0
+          and bs_synth_by_item["ordinary_shares_number"].unit_basis == "shares"
+          and bs_synth_by_item["operating_lease_liabilities"].value == 1_325_000_000.0
+          and bs_synth_by_item["intangible_assets"].value == 32_273_000_000.0,
+          str(sorted(bs_synth_by_item)))
+    bs_supp_rows = [
+        "Tangible Book Value", "Working Capital",
+        "Operating Lease Liabilities", "Ordinary Shares Number",
+    ]
+    bs_supp_avgo = app.load_balance_sheet_supplemental("AVGO", "annual", years=10)
+    bs_supp_fy25 = (bs_supp_avgo.get("metrics_by_period") or {}).get("2025-11-02") or {}
+    pair_source = ui_source[
+        ui_source.index("def render_statement_pair("):
+        ui_source.index("def format_enterprise_value(")
+    ]
+    check("Balance Sheet Supplemental: AVGO FY25 values + UI title/labels (annual)",
+          bs_supp_avgo["has_data"]
+          and all(label in bs_supp_avgo["table"].index for label in bs_supp_rows)
+          and bs_supp_fy25.get("tangible_book_value") is not None
+          and abs(bs_supp_fy25["tangible_book_value"] + 48_782_000_000.0) < 1.0
+          and abs(bs_supp_fy25["working_capital"] - 13_059_000_000.0) < 1.0
+          and abs(bs_supp_fy25["operating_lease_liabilities"] - 1_325_000_000.0) < 1.0
+          and bs_supp_fy25.get("ordinary_shares_number") is not None
+          and abs(bs_supp_fy25["ordinary_shares_number"] - 4_741_000_000.0) <= 5_000_000.0
+          and bs_supp_avgo["table"].loc["Tangible Book Value"].iloc[-1] == "-$48.78B"
+          and bs_supp_avgo["table"].loc["Working Capital"].iloc[-1] == "$13.06B"
+          and bs_supp_avgo["table"].loc["Operating Lease Liabilities"].iloc[-1] == "$1.33B"
+          and bs_supp_avgo["table"].loc["Ordinary Shares Number"].iloc[-1] == "4.74B"
+          and "รายการประกอบงบดุล (Balance Sheet Supplemental)" in ui_source
+          and "load_balance_sheet_supplemental" in ui_source
+          and "render_balance_sheet_supplemental" in ui_source
+          and 'render_balance_sheet_supplemental(ticker, view="annual"' in pair_source
+          and 'render_balance_sheet_supplemental(ticker, view="quarterly"' in pair_source,
+          str(bs_supp_fy25))
+    bs_supp_q = app.load_balance_sheet_supplemental("AVGO", "quarterly", quarters=4)
+    check("Balance Sheet Supplemental: quarterly view supported (N/A when undisclosed)",
+          bs_supp_q["has_data"]
+          and all(label in bs_supp_q["table"].index for label in bs_supp_rows)
+          and "2025-11-02" in bs_supp_q["periods"]
+          and bs_supp_q["metrics_by_period"]["2025-11-02"].get("tangible_book_value")
+          is not None,
+          str(bs_supp_q.get("periods")))
     asml_rpo_backlog = app.load_rpo_backlog_data("ASML")
     asml_rpo = asml_rpo_backlog["metrics"]["rpo"]
     expected_asml_usd = 46_500_000_000.0 * 1.1747292280197144

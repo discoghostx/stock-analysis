@@ -461,6 +461,62 @@ def main() -> int:
                "UnrealizedGainLossOnInvestments"}
           <= set(TAG_PRIORITY[("IS", "portfolio_gains_losses")]))
 
+    # ------------------------------------- 8 BS supplemental items + split
+    check("BS supplemental: TAG_PRIORITY tags ครบ",
+          {"CommonStockSharesOutstanding", "EntityCommonStockSharesOutstanding"}
+          <= set(TAG_PRIORITY[("BS", "ordinary_shares_number")])
+          and "OperatingLeaseLiability"
+          in set(TAG_PRIORITY[("BS", "operating_lease_liabilities")])
+          and {"IntangibleAssetsNetExcludingGoodwill",
+               "FiniteLivedIntangibleAssetsNet",
+               "IndefiniteLivedIntangibleAssetsExcludingGoodwill"}
+          <= set(TAG_PRIORITY[("BS", "intangible_assets")]),
+          "BS supplemental TAG_PRIORITY missing")
+    BS_SUPP = Company("BSTEST", "USD", "US", 1.0, "asset_light", "10-31")
+    bs_raw = [
+        instant("shares_outstanding", "2024-05-31", 465_000_000.0,
+                form_type="10-Q", unit_basis="shares"),
+        instant("shares_outstanding", "2024-08-30", 4_670_000_000.0,
+                form_type="10-Q", unit_basis="shares"),
+        instant("ordinary_shares_number", "2024-05-31", 450_000_000.0,
+                form_type="10-Q", unit_basis="shares"),
+        instant("ordinary_shares_number", "2024-08-30", 4_680_000_000.0,
+                form_type="10-Q", unit_basis="shares"),
+        instant("operating_lease_liability_current", "2025-11-02", 144_000_000.0,
+                form_type="10-K"),
+        instant("operating_lease_liability_noncurrent", "2025-11-02", 1_181_000_000.0,
+                form_type="10-K"),
+        instant("goodwill", "2025-11-02", 97_801_000_000.0, form_type="10-K"),
+        instant("intangible_assets", "2025-11-02", 32_273_000_000.0, form_type="10-K"),
+        instant("total_equity", "2025-11-02", 81_292_000_000.0, form_type="10-K"),
+        instant("current_assets", "2025-11-02", 31_573_000_000.0, form_type="10-K"),
+        instant("current_liabilities", "2025-11-02", 18_514_000_000.0, form_type="10-K"),
+    ]
+    bs_result = canonicalize(BS_SUPP, bs_raw)
+    bs_pre = rows(bs_result, "ordinary_shares_number", "I", "2024-05-31")
+    bs_post = rows(bs_result, "ordinary_shares_number", "I", "2024-08-30")
+    bs_lease = rows(bs_result, "operating_lease_liabilities", "I", "2025-11-02")
+    bs_intang = rows(bs_result, "intangible_assets", "I", "2025-11-02")
+    check("BS supplemental: ordinary_shares_number split-adjusted (pre/post split)",
+          len(bs_pre) == 1 and close(bs_pre[0].value_usd, 4_500_000_000.0)
+          and len(bs_post) == 1 and close(bs_post[0].value_usd, 4_680_000_000.0)
+          and "SPLIT_ADJUSTED" in bs_pre[0].quality_flags,
+          str([(r.value_usd, r.quality_flags) for r in bs_pre + bs_post]))
+    check("BS supplemental: operating_lease_liabilities derived from current+noncurrent",
+          len(bs_lease) == 1
+          and close(bs_lease[0].value_usd, 1_325_000_000.0)
+          and "LEASE_TOTAL_DERIVED" in bs_lease[0].quality_flags,
+          str([r.value_usd for r in bs_lease]))
+    check("BS supplemental: intangible_assets allowed + FX/USD canonical value",
+          len(bs_intang) == 1
+          and close(bs_intang[0].value_usd, 32_273_000_000.0),
+          str([r.value_usd for r in bs_intang]))
+    check("BS supplemental: rejected carries no fabricated zero",
+          not any(f.value_local == 0 for f in bs_result.facts
+                  if f.line_item in ("ordinary_shares_number",
+                                     "operating_lease_liabilities",
+                                     "intangible_assets")))
+
     # ------------------------------------------------------------ summary
     print("\n=== RESULT ===")
     if failures:

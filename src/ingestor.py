@@ -384,6 +384,11 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
     ("BS", "ppe_net"): ("PropertyPlantAndEquipmentNet", "PropertyPlantAndEquipment"),
     ("BS", "goodwill"): ("Goodwill",),
     ("BS", "intangibles"): ("IntangibleAssetsNetExcludingGoodwill", "IntangibleAssetsOtherThanGoodwill"),
+    ("BS", "intangible_assets"): (
+        "IntangibleAssetsNetExcludingGoodwill",
+        "FiniteLivedIntangibleAssetsNet",
+        "IndefiniteLivedIntangibleAssetsExcludingGoodwill",
+    ),
     ("BS", "long_term_investments"): ("LongTermInvestments",),
     ("BS", "total_assets"): ("Assets",),
     ("BS", "accounts_payable"): (
@@ -402,6 +407,7 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
         "NoncurrentBorrowings", "LongtermBorrowings",
     ),
     ("BS", "operating_lease_liability"): ("OperatingLeaseLiability",),
+    ("BS", "operating_lease_liabilities"): ("OperatingLeaseLiability",),
     ("BS", "operating_lease_liability_current"): ("OperatingLeaseLiabilityCurrent",),
     ("BS", "operating_lease_liability_noncurrent"): ("OperatingLeaseLiabilityNoncurrent",),
     ("BS", "finance_lease_liability"): ("FinanceLeaseLiability", "LeaseLiabilities"),
@@ -419,6 +425,9 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
     ("BS", "minority_interest"): ("MinorityInterest", "NoncontrollingInterests"),
     ("BS", "retained_earnings"): ("RetainedEarningsAccumulatedDeficit", "RetainedEarnings"),
     ("BS", "shares_outstanding"): ("CommonStockSharesOutstanding", "NumberOfSharesOutstanding"),
+    ("BS", "ordinary_shares_number"): (
+        "CommonStockSharesOutstanding", "EntityCommonStockSharesOutstanding",
+    ),
     ("BS", "real_estate_assets"): ("RealEstateInvestmentPropertyNet",),
     ("CF", "net_income_cf"): ("NetIncomeLoss", "ProfitLoss"),
     ("CF", "depreciation_amortization"): (
@@ -1465,8 +1474,22 @@ def _facts_from_dataframe(
             alias_fact = replace(raw_fact, line_item="net_investment_other_non_op")
             alias_key = (statement_type, "net_investment_other_non_op",
                          period_start, period_end)
-            if alias_key not in chosen or chosen[alias_key][0] <= score:
+            if alias_key not in chosen or chosen[alias_key][0] > score:
                 chosen[alias_key] = (score, alias_fact)
+        # Balance Sheet supplemental canonical aliases (preserve legacy rows).
+        bs_alias = None
+        if statement_type == "BS":
+            if line_item == "shares_outstanding" and local == "CommonStockSharesOutstanding":
+                bs_alias = "ordinary_shares_number"
+            elif line_item == "operating_lease_liability" and local == "OperatingLeaseLiability":
+                bs_alias = "operating_lease_liabilities"
+            elif line_item == "intangibles" and local == "IntangibleAssetsNetExcludingGoodwill":
+                bs_alias = "intangible_assets"
+        if bs_alias:
+            bs_alias_fact = replace(raw_fact, line_item=bs_alias)
+            bs_alias_key = (statement_type, bs_alias, period_start, period_end)
+            if bs_alias_key not in chosen or chosen[bs_alias_key][0] > score:
+                chosen[bs_alias_key] = (score, bs_alias_fact)
 
     # Sum complementary D&A components once per filing/period (AVGO, TSM).
     for key, bucket in da_additive_parts.items():
@@ -1518,28 +1541,29 @@ def _facts_from_dataframe(
         period_end = _as_date(row.get("period_end")) or _as_date(row.get("period_instant"))
         if value is None or period_end is None:
             continue
-        key = ("BS", "shares_outstanding", None, period_end)
-        if key in chosen:
-            continue
-        chosen[key] = (
-            (0, 0),
-            RawFact(
-                statement_type="BS",
-                line_item="shares_outstanding",
-                period_end_date=period_end,
-                value=value,
-                source_tag=local,
-                source_taxonomy="dei",
-                currency=None,
-                form_type=form_type,
-                filing_id=local_index,
-                accession_number=accession,
-                filed_date=filed,
-                fiscal_year=None,
-                fiscal_period=None,
-                unit_basis="shares",
-            ),
-        )
+        for target_item in ("shares_outstanding", "ordinary_shares_number"):
+            key = ("BS", target_item, None, period_end)
+            if key in chosen:
+                continue
+            chosen[key] = (
+                (0, 0),
+                RawFact(
+                    statement_type="BS",
+                    line_item=target_item,
+                    period_end_date=period_end,
+                    value=value,
+                    source_tag=local,
+                    source_taxonomy="dei",
+                    currency=None,
+                    form_type=form_type,
+                    filing_id=local_index,
+                    accession_number=accession,
+                    filed_date=filed,
+                    fiscal_year=None,
+                    fiscal_period=None,
+                    unit_basis="shares",
+                ),
+            )
 
     return [fact for _score, fact in chosen.values()]
 

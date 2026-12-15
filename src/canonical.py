@@ -59,7 +59,10 @@ PERIOD_DURATION_RANGES = (
 SIGN_MAGNITUDE_ITEMS = frozenset({"capex", "dividends_paid", "buybacks", "interest_expense",
                                    "interest_paid", "intangible_capex"})
 PER_SHARE_ITEMS = frozenset({"eps_basic", "eps_diluted", "dividends_per_share", "bvps"})
-SHARES_ITEMS = frozenset({"shares_basic_wa", "shares_diluted_wa", "shares_outstanding"})
+SHARES_ITEMS = frozenset({
+    "shares_basic_wa", "shares_diluted_wa", "shares_outstanding",
+    "ordinary_shares_number",
+})
 
 # metric gating สำหรับ FINANCIAL (I-7): ห้าม ROIC/FCF/FCF yield/EV-EBITDA/DCF/MOS
 FINANCIAL_SKIPPED_METRICS = frozenset(
@@ -454,6 +457,7 @@ def _prepare(company: Company, raw: RawFact) -> _Prepared:
         "operating_lease_liability_noncurrent", "finance_lease_liability",
         "finance_lease_liability_current", "finance_lease_liability_noncurrent",
         "rpo", "backlog",
+        "ordinary_shares_number", "operating_lease_liabilities", "intangible_assets",
         # CF
         "net_income_cf", "depreciation_amortization", "stock_based_comp", "deferred_tax",
         "working_capital_change", "ocf", "capex", "intangible_capex", "acquisitions", "investing_cash_flow",
@@ -882,6 +886,15 @@ def _apply_split_adjustments(rows: Sequence[CanonicalFact]) -> list[CanonicalFac
         and row.value_local is not None
     ]
     events = detect_split_events_from_instants(instant_shares)
+    if not events:
+        ordinary_shares = [
+            (row.period_end_date, row.value_local)
+            for row in rows
+            if row.line_item == "ordinary_shares_number"
+            and row.period_type == "I"
+            and row.value_local is not None
+        ]
+        events = detect_split_events_from_instants(ordinary_shares)
     use_dates = bool(events)
     if not events:
         annual_shares = {
@@ -903,7 +916,8 @@ def _apply_split_adjustments(rows: Sequence[CanonicalFact]) -> list[CanonicalFac
     }
     adjusted: list[CanonicalFact] = []
     for row in rows:
-        if row.line_item not in ("shares_diluted_wa", "eps_diluted"):
+        if row.line_item not in ("shares_diluted_wa", "eps_diluted",
+                                 "ordinary_shares_number"):
             adjusted.append(row)
             continue
         if row.value_local is None:
@@ -917,7 +931,7 @@ def _apply_split_adjustments(rows: Sequence[CanonicalFact]) -> list[CanonicalFac
             else:
                 if event.fiscal_year is None or row.fiscal_year >= event.fiscal_year:
                     continue
-            if row.line_item == "shares_diluted_wa":
+            if row.line_item in ("shares_diluted_wa", "ordinary_shares_number"):
                 already_post = _already_post_split(row.value_local, event)
             else:
                 reference = share_lookup.get(
@@ -929,7 +943,8 @@ def _apply_split_adjustments(rows: Sequence[CanonicalFact]) -> list[CanonicalFac
         if factor == 1.0:
             adjusted.append(row)
             continue
-        value = (row.value_local * factor if row.line_item == "shares_diluted_wa"
+        value = (row.value_local * factor
+                 if row.line_item in ("shares_diluted_wa", "ordinary_shares_number")
                  else row.value_local / factor)
         adjusted.append(
             replace(
@@ -1074,6 +1089,10 @@ def _apply_fallbacks(rows: Sequence[CanonicalFact], capital_model: str) -> list[
 
 LEASE_COMPONENT_ITEMS = {
     "operating_lease_liability": (
+        "operating_lease_liability_current",
+        "operating_lease_liability_noncurrent",
+    ),
+    "operating_lease_liabilities": (
         "operating_lease_liability_current",
         "operating_lease_liability_noncurrent",
     ),

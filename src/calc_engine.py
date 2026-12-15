@@ -1922,6 +1922,127 @@ def _latest_metric(conn, ticker: str, name: str) -> dict:
     }
 
 
+BALANCE_SHEET_SUPPLEMENTAL_ITEMS = (
+    "total_equity", "goodwill", "intangible_assets", "intangibles",
+    "current_assets", "current_liabilities",
+    "operating_lease_liabilities", "operating_lease_liability",
+    "operating_lease_liability_current", "operating_lease_liability_noncurrent",
+    "ordinary_shares_number",
+)
+
+
+def compute_tangible_book_value(
+    total_equity: float | None,
+    goodwill: float | None = None,
+    intangible_assets: float | None = None,
+) -> float | None:
+    """Tangible Book Value = Total Equity - Goodwill - Intangible Assets.
+
+    Absent goodwill/intangible assets count as 0 only when total equity is
+    present; missing total equity returns None (never fabricates 0).
+    """
+    equity = _f(total_equity)
+    if equity is None:
+        return None
+    goodwill_value = _f(goodwill) or 0.0
+    intangible_value = _f(intangible_assets) or 0.0
+    return float(equity - goodwill_value - intangible_value)
+
+
+def compute_working_capital(
+    total_current_assets: float | None,
+    total_current_liabilities: float | None,
+) -> float | None:
+    """Working Capital = Total Current Assets - Total Current Liabilities."""
+    assets = _f(total_current_assets)
+    liabilities = _f(total_current_liabilities)
+    if assets is None or liabilities is None:
+        return None
+    return float(assets - liabilities)
+
+
+def compute_balance_sheet_supplementals(conn, ticker: str) -> list[dict]:
+    """Compute Balance Sheet supplemental metrics per period from canonical rows.
+
+    Returns rows sorted by period_end_date with:
+    tangible_book_value, working_capital, operating_lease_liabilities,
+    ordinary_shares_number. Missing base inputs stay None (never fabricated 0).
+    """
+    ticker = str(ticker or "").upper()
+    placeholders = ",".join("?" for _ in BALANCE_SHEET_SUPPLEMENTAL_ITEMS)
+    try:
+        raw_rows = conn.execute(
+            "SELECT period_end_date, fiscal_year, fiscal_period, line_item, value_usd"
+            " FROM canonical_financials WHERE ticker=? AND statement_type='BS'"
+            " AND period_type='I' AND value_usd IS NOT NULL"
+            f" AND line_item IN ({placeholders})"
+            " ORDER BY period_end_date",
+            (ticker, *BALANCE_SHEET_SUPPLEMENTAL_ITEMS),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        raw_rows = conn.execute(
+            "SELECT period_end_date, NULL AS fiscal_year, NULL AS fiscal_period,"
+            " line_item, value_usd FROM canonical_financials"
+            " WHERE ticker=? AND statement_type='BS' AND period_type='I'"
+            " AND value_usd IS NOT NULL"
+            f" AND line_item IN ({placeholders})"
+            " ORDER BY period_end_date",
+            (ticker, *BALANCE_SHEET_SUPPLEMENTAL_ITEMS),
+        ).fetchall()
+    grouped: dict[str, dict] = {}
+    for raw in raw_rows:
+        row = dict(raw)
+        period_end = str(row.get("period_end_date") or "")[:10]
+        if not period_end:
+            continue
+        bucket = grouped.setdefault(period_end, {
+            "period_end_date": period_end,
+            "fiscal_year": row.get("fiscal_year"),
+            "fiscal_period": row.get("fiscal_period"),
+            "values": {},
+        })
+        if bucket.get("fiscal_year") is None and row.get("fiscal_year") is not None:
+            bucket["fiscal_year"] = row.get("fiscal_year")
+        if bucket.get("fiscal_period") is None and row.get("fiscal_period") is not None:
+            bucket["fiscal_period"] = row.get("fiscal_period")
+        bucket["values"][str(row.get("line_item") or "")] = _f(row.get("value_usd"))
+    output: list[dict] = []
+    for period_end in sorted(grouped):
+        bucket = grouped[period_end]
+        values = bucket["values"]
+        goodwill = values.get("goodwill")
+        intangible = values.get("intangible_assets")
+        if intangible is None:
+            intangible = values.get("intangibles")
+        tangible = compute_tangible_book_value(
+            values.get("total_equity"), goodwill, intangible
+        )
+        working_capital = compute_working_capital(
+            values.get("current_assets"), values.get("current_liabilities")
+        )
+        operating_lease = values.get("operating_lease_liabilities")
+        if operating_lease is None:
+            operating_lease = values.get("operating_lease_liability")
+        if operating_lease is None:
+            lease_current = values.get("operating_lease_liability_current")
+            lease_noncurrent = values.get("operating_lease_liability_noncurrent")
+            if lease_current is not None and lease_noncurrent is not None:
+                operating_lease = lease_current + lease_noncurrent
+        output.append({
+            "period_end_date": period_end,
+            "fiscal_year": bucket.get("fiscal_year"),
+            "fiscal_period": bucket.get("fiscal_period"),
+            "tangible_book_value": tangible,
+            "working_capital": working_capital,
+            "operating_lease_liabilities": operating_lease,
+            "ordinary_shares_number": values.get("ordinary_shares_number"),
+        })
+    return output
+
+
+compute_balance_sheet_supplemental_metrics = compute_balance_sheet_supplementals
+
+
 def _latest_bs(conn, ticker: str, line_item: str) -> float | None:
     row = conn.execute(
         "SELECT value_usd FROM canonical_financials"
