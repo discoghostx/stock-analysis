@@ -1997,6 +1997,473 @@ def render_macro_history() -> None:
             )
 
 
+MARKET_TICKER_SPECS = (
+    ("S&P Futures", "ES=F", "GSPC"),
+    ("Dow Futures", "YM=F", None),
+    ("Nasdaq Futures", "NQ=F", "IXIC"),
+    ("Russell 2000 Futures", "RTY=F", None),
+    ("10-Yr Bond", "^TNX", "DGS10"),
+    ("VIX", "^VIX", "VIX"),
+    ("Gold", "GC=F", "GOLD"),
+    ("Bitcoin", "BTC-USD", "BTC"),
+)
+MARKET_TICKER_CACHE_TTL_SECONDS = 3600
+MARKET_TICKER_COLORS = {
+    "up": "#00c805",
+    "down": "#ff3b30",
+    "name": "#4da6ff",
+    "card": "#161a1e",
+    "bg": "#0e1117",
+}
+
+
+def _coerce_float(value) -> float | None:
+    try:
+        if value is None:
+            return None
+        number = float(value)
+        if math.isnan(number) or math.isinf(number):
+            return None
+        return number
+    except (TypeError, ValueError):
+        return None
+
+
+def _history_close_series(history) -> list[float]:
+    """Extract ordered close prices from a yfinance history DataFrame."""
+    if history is None:
+        return []
+    try:
+        if getattr(history, "empty", True):
+            return []
+        columns = history.columns
+        series = None
+        if "Close" in columns:
+            series = history["Close"]
+        elif isinstance(columns, pd.MultiIndex):
+            for column in columns:
+                if any(str(part).lower() == "close" for part in column):
+                    series = history[column]
+                    break
+        elif "close" in [str(column).lower() for column in columns]:
+            close_col = next(column for column in columns if str(column).lower() == "close")
+            series = history[close_col]
+        if series is None:
+            return []
+        if isinstance(series, pd.DataFrame):
+            series = series.iloc[:, 0]
+        values: list[float] = []
+        for raw in series.dropna().tolist():
+            parsed = _coerce_float(raw)
+            if parsed is not None:
+                values.append(parsed)
+        return values
+    except Exception:
+        return []
+
+
+def _previous_close_from_ticker(ticker_obj, history) -> float | None:
+    if ticker_obj is not None:
+        try:
+            fast_info = getattr(ticker_obj, "fast_info", None)
+            if fast_info is not None:
+                for key in ("previous_close", "regular_market_previous_close"):
+                    try:
+                        if hasattr(fast_info, "get"):
+                            value = fast_info.get(key)
+                        else:
+                            value = getattr(fast_info, key, None)
+                    except Exception:
+                        value = None
+                    parsed = _coerce_float(value)
+                    if parsed is not None and parsed > 0:
+                        return parsed
+        except Exception:
+            pass
+        try:
+            info = getattr(ticker_obj, "info", None)
+            if isinstance(info, dict):
+                for key in ("previousClose", "regularMarketPreviousClose"):
+                    parsed = _coerce_float(info.get(key))
+                    if parsed is not None and parsed > 0:
+                        return parsed
+        except Exception:
+            pass
+    if history is not None:
+        try:
+            columns = getattr(history, "columns", [])
+            for column in columns:
+                if str(column).lower() in ("previous close", "prev_close"):
+                    values = history[column].dropna().tolist()
+                    if values:
+                        parsed = _coerce_float(values[-1])
+                        if parsed is not None and parsed > 0:
+                            return parsed
+        except Exception:
+            pass
+    return None
+
+
+def _fetch_market_ticker_from_yfinance(symbol: str) -> dict | None:
+    """Fetch latest/previous close + intraday closes (1d/5m, fallback 5d/30m)."""
+    ticker_obj = None
+    history = None
+    for period, interval in (("1d", "5m"), ("5d", "30m")):
+        try:
+            ticker_obj = yf.Ticker(symbol)
+            history = ticker_obj.history(
+                period=period, interval=interval, auto_adjust=False
+            )
+            if history is not None and not getattr(history, "empty", True):
+                if _history_close_series(history):
+                    break
+        except Exception:
+            history = None
+        try:
+            downloaded = yf.download(
+                symbol, period=period, interval=interval,
+                progress=False, auto_adjust=False, threads=False,
+            )
+            if downloaded is not None and not getattr(downloaded, "empty", True):
+                if _history_close_series(downloaded):
+                    history = downloaded
+                    break
+        except Exception:
+            history = None
+    closes = _history_close_series(history)
+    if not closes:
+        return None
+    latest = closes[-1]
+    previous_close = _previous_close_from_ticker(ticker_obj, history)
+    if previous_close is None:
+        previous_close = closes[0] if len(closes) > 1 else latest
+    change = latest - previous_close if previous_close is not None else None
+    change_pct = (
+        change / previous_close * 100.0
+        if change is not None and previous_close not in (None, 0) else None
+    )
+    return {
+        "latest": latest,
+        "previous_close": previous_close,
+        "change": change,
+        "change_pct": change_pct,
+        "series": closes[-60:],
+        "source": "yfinance",
+    }
+
+
+def _fallback_market_ticker_item(
+    name: str, symbol: str, macro_code: str | None, latest_macro: dict,
+) -> dict:
+    latest = None
+    previous_close = None
+    series: list[float] = []
+    if macro_code:
+        entry = latest_macro.get(macro_code) if latest_macro else None
+        latest = _coerce_float(entry.get("value")) if entry else None
+        try:
+            history = load_macro_history(macro_code)
+            if history is not None and not history.empty and "value" in history.columns:
+                values = [
+                    parsed for parsed in
+                    (_coerce_float(item) for item in history["value"].tolist())
+                    if parsed is not None
+                ]
+                if values:
+                    if latest is None:
+                        latest = values[-1]
+                    series = values[-45:]
+                    if len(values) > 1:
+                        previous_close = values[-2]
+        except Exception:
+            series = []
+    if latest is not None and previous_close is None:
+        previous_close = latest
+    change = latest - previous_close if latest is not None and previous_close is not None else None
+    change_pct = (
+        change / previous_close * 100.0
+        if change is not None and previous_close not in (None, 0) else None
+    )
+    return {
+        "name": name, "symbol": symbol,
+        "latest": latest, "previous_close": previous_close,
+        "change": change, "change_pct": change_pct,
+        "series": series,
+        "source": "sqlite_macro" if latest is not None else "unavailable",
+    }
+
+
+def _build_market_ticker_strip_items(allow_network: bool = True) -> list[dict]:
+    result_items: list[dict] = []
+    latest_macro: dict | None = None
+    for name, symbol, macro_code in MARKET_TICKER_SPECS:
+        item: dict | None = None
+        if allow_network:
+            try:
+                item = _fetch_market_ticker_from_yfinance(symbol)
+            except Exception:
+                item = None
+        if item is None or item.get("latest") is None:
+            if latest_macro is None:
+                try:
+                    latest_macro = load_latest_macro()
+                except Exception:
+                    latest_macro = {}
+            item = _fallback_market_ticker_item(name, symbol, macro_code, latest_macro or {})
+        item["name"] = name
+        item["symbol"] = symbol
+        result_items.append(item)
+    return result_items
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _load_market_ticker_strip_cached(allow_network: bool = True) -> list[dict]:
+    return _build_market_ticker_strip_items(allow_network=allow_network)
+
+
+def load_market_ticker_strip(allow_network: bool | None = None) -> list[dict]:
+    """Load 8 market ticker cards with 1-hour TTL cache + SQLite fallback."""
+    if allow_network is None:
+        allow_network = os.environ.get("STOCK_APP_SKIP_MARKET_TICKER_STRIP") != "1"
+    cached = _load_market_ticker_strip_cached(bool(allow_network))
+    return [dict(item) for item in cached]
+
+
+setattr(load_market_ticker_strip, "clear", _load_market_ticker_strip_cached.clear)
+
+
+def _market_ticker_decimals(symbol: str, name: str = "") -> int:
+    return 4 if symbol == "^TNX" or name == "10-Yr Bond" else 2
+
+
+def _build_market_sparkline_svg(item: dict, index: int,
+                                width: int = 132, height: int = 48) -> str:
+    item_name = str(item.get("name") or "")
+    symbol = str(item.get("symbol") or "")
+    series = [
+        parsed for parsed in
+        (_coerce_float(value) for value in (item.get("series") or []))
+        if parsed is not None
+    ]
+    previous_close = _coerce_float(item.get("previous_close"))
+    latest = _coerce_float(item.get("latest"))
+    uid = f"mts{index}-{re.sub(r'[^A-Za-z0-9]', '', symbol) or 'x'}"
+    clip_above = f"{uid}-clip-above"
+    clip_below = f"{uid}-clip-below"
+    grad_above = f"{uid}-grad-above"
+    grad_below = f"{uid}-grad-below"
+    up_color = MARKET_TICKER_COLORS["up"]
+    down_color = MARKET_TICKER_COLORS["down"]
+    baseline_value = previous_close if previous_close is not None else latest
+    baseline_y = height / 2.0
+    line_paths = ""
+    area_paths = ""
+    dot = ""
+    if series:
+        if len(series) == 1:
+            series = [series[0], series[0]]
+        all_values = list(series)
+        if baseline_value is not None:
+            all_values.append(baseline_value)
+        min_value = min(all_values)
+        max_value = max(all_values)
+        if abs(max_value - min_value) < 1e-12:
+            delta = abs(max_value) * 0.002 or 0.01
+            min_value -= delta
+            max_value += delta
+        span = max_value - min_value
+        pad_x, pad_y = 4.0, 5.0
+        plot_w = width - 2.0 * pad_x
+        plot_h = height - 2.0 * pad_y
+
+        def _x_at(idx: int) -> float:
+            if len(series) <= 1:
+                return pad_x + plot_w / 2.0
+            return pad_x + (idx / (len(series) - 1)) * plot_w
+
+        def _y_at(value: float) -> float:
+            return pad_y + (max_value - value) / span * plot_h
+
+        points = [(_x_at(idx), _y_at(value)) for idx, value in enumerate(series)]
+        if baseline_value is not None:
+            baseline_y = _y_at(baseline_value)
+        baseline_y = max(0.0, min(float(height), baseline_y))
+        line_d = "M " + " L ".join(f"{x:.2f} {y:.2f}" for x, y in points)
+        first_x, last_x = points[0][0], points[-1][0]
+        area_d = (
+            line_d + f" L {last_x:.2f} {baseline_y:.2f}"
+            f" L {first_x:.2f} {baseline_y:.2f} Z"
+        )
+        line_paths = (
+            f'<g clip-path="url(#{clip_above})">'
+            f'<path d="{line_d}" fill="none" stroke="{up_color}" '
+            'stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></g>'
+            f'<g clip-path="url(#{clip_below})">'
+            f'<path d="{line_d}" fill="none" stroke="{down_color}" '
+            'stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></g>'
+        )
+        area_paths = (
+            f'<g clip-path="url(#{clip_above})">'
+            f'<path d="{area_d}" fill="url(#{grad_above})" stroke="none"/></g>'
+            f'<g clip-path="url(#{clip_below})">'
+            f'<path d="{area_d}" fill="url(#{grad_below})" stroke="none"/></g>'
+        )
+        end_x, end_y = points[-1]
+        if latest is not None and baseline_value is not None:
+            dot_color = up_color if latest >= baseline_value else down_color
+        else:
+            dot_color = "#8b949e"
+        dot = (
+            f'<circle cx="{end_x:.2f}" cy="{end_y:.2f}" r="2.7" '
+            f'fill="{dot_color}" stroke="{MARKET_TICKER_COLORS["card"]}" '
+            'stroke-width="0.8"/>'
+        )
+    baseline = (
+        f'<line x1="4" y1="{baseline_y:.2f}" x2="{width - 4}" y2="{baseline_y:.2f}" '
+        'stroke="#8b949e" stroke-width="1" stroke-dasharray="2 3" '
+        'stroke-opacity="0.75"/>'
+    )
+    safe_label = html.escape(f"{item_name} sparkline")
+    defs = (
+        '<defs>'
+        f'<clipPath id="{clip_above}"><rect x="0" y="0" width="{width}" '
+        f'height="{baseline_y:.2f}"/></clipPath>'
+        f'<clipPath id="{clip_below}"><rect x="0" y="{baseline_y:.2f}" '
+        f'width="{width}" height="{max(0.0, height - baseline_y):.2f}"/></clipPath>'
+        f'<linearGradient id="{grad_above}" x1="0" y1="0" x2="0" y2="1">'
+        f'<stop offset="0%" stop-color="{up_color}" stop-opacity="0.36"/>'
+        f'<stop offset="100%" stop-color="{up_color}" stop-opacity="0.02"/>'
+        '</linearGradient>'
+        f'<linearGradient id="{grad_below}" x1="0" y1="0" x2="0" y2="1">'
+        f'<stop offset="0%" stop-color="{down_color}" stop-opacity="0.06"/>'
+        f'<stop offset="100%" stop-color="{down_color}" stop-opacity="0.36"/>'
+        '</linearGradient>'
+        '</defs>'
+    )
+    return (
+        f'<svg class="market-sparkline-svg" xmlns="http://www.w3.org/2000/svg" '
+        f'viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+        f'role="img" aria-label="{safe_label}">'
+        f'{defs}{baseline}{area_paths}{line_paths}{dot}</svg>'
+    )
+
+
+def build_market_ticker_strip_html(items: list[dict]) -> str:
+    card_html: list[str] = []
+    for index, item in enumerate(items):
+        name = str(item.get("name") or item.get("symbol") or "Market")
+        symbol = str(item.get("symbol") or "")
+        decimals = _market_ticker_decimals(symbol, name)
+        latest = _coerce_float(item.get("latest"))
+        change = _coerce_float(item.get("change"))
+        change_pct = _coerce_float(item.get("change_pct"))
+        if latest is None:
+            price_text = "--"
+        else:
+            price_text = f"{latest:,.{decimals}f}"
+        if change is None:
+            delta_text = "--"
+            delta_class = "flat"
+        else:
+            signed_change = f"{change:+,.{decimals}f}"
+            if change_pct is not None:
+                delta_text = f"{signed_change} {change_pct:+.2f}%"
+            else:
+                delta_text = signed_change
+            delta_class = "up" if change >= 0 else "down"
+        svg = _build_market_sparkline_svg(item, index)
+        card_html.append(
+            f'<div class="market-ticker-card" data-symbol="{html.escape(symbol)}">'
+            '<div class="market-ticker-left">'
+            f'<div class="market-ticker-name">{html.escape(name)}</div>'
+            f'<div class="market-ticker-price">{html.escape(price_text)}</div>'
+            f'<div class="market-ticker-delta {delta_class}">'
+            f'{html.escape(delta_text)}</div>'
+            '</div>'
+            '<div class="market-ticker-sparkline">'
+            f'{svg}'
+            '</div>'
+            '</div>'
+        )
+    styles = f"""
+    <style>
+    .market-ticker-strip-wrap {{
+        width: 100%;
+        overflow-x: auto;
+        padding: 8px;
+        border-radius: 12px;
+        background: {MARKET_TICKER_COLORS["bg"]};
+        border: 1px solid rgba(148, 163, 184, 0.16);
+    }}
+    .market-ticker-strip {{
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(228px, 1fr));
+        gap: 10px;
+        align-items: stretch;
+    }}
+    .market-ticker-card {{
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        min-height: 86px;
+        padding: 10px 12px;
+        background: {MARKET_TICKER_COLORS["card"]};
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        border-radius: 10px;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+    }}
+    .market-ticker-left {{
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+    }}
+    .market-ticker-name {{
+        color: {MARKET_TICKER_COLORS["name"]};
+        font-size: 0.86rem;
+        font-weight: 700;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }}
+    .market-ticker-price {{
+        color: #ffffff;
+        font-weight: 800;
+        font-size: 1.18rem;
+        line-height: 1.25;
+        white-space: nowrap;
+    }}
+    .market-ticker-delta {{
+        font-size: 0.82rem;
+        font-weight: 700;
+        white-space: nowrap;
+    }}
+    .market-ticker-delta.up {{ color: {MARKET_TICKER_COLORS["up"]}; }}
+    .market-ticker-delta.down {{ color: {MARKET_TICKER_COLORS["down"]}; }}
+    .market-ticker-delta.flat {{ color: #8b949e; }}
+    .market-ticker-sparkline {{
+        flex: 0 0 auto;
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+    }}
+    svg.market-sparkline-svg {{
+        display: block;
+        overflow: visible;
+    }}
+    </style>
+    """
+    return styles + '<div class="market-ticker-strip-wrap">' + \
+        '<div class="market-ticker-strip">' + "".join(card_html) + "</div></div>"
+
+
+def render_market_ticker_strip(items: list[dict] | None = None) -> None:
+    if items is None:
+        items = load_market_ticker_strip()
+    st.markdown(build_market_ticker_strip_html(items), unsafe_allow_html=True)
+
+
 MACRO_AUTO_REFRESH_FLAG = "macro_auto_refreshed_once"
 MACRO_REFRESH_TTL_SECONDS = 3600  # 1-hour persistent SQLite-backed TTL
 
@@ -2324,13 +2791,9 @@ def render_refresh_sec_button() -> None:
 
 def render_market_overview() -> None:
     st.title("Market Overview")
-    st.caption("ค่า macro/market ล่าสุดจากตาราง macro_rates (yfinance/FRED)")
+    st.caption("ภาพรวมตลาดล่าสุด · Yahoo Finance ticker strip (cache 1 ชั่วโมง)")
     auto_refresh_macro_indicators_once()
-
-    latest = load_latest_macro()
-    render_macro_cards(latest)
-    render_sentiment_gauges(latest)
-    render_macro_history()
+    render_market_ticker_strip()
 
 
 RANKING_SORT_FIELDS = {

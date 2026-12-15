@@ -3572,14 +3572,27 @@ def main() -> int:
                   str(row_check))
 
         os.environ["STOCK_APP_SKIP_MACRO_REFRESH"] = "1"
+        os.environ["STOCK_APP_SKIP_MARKET_TICKER_STRIP"] = "1"
         at = AppTest.from_file(str(ROOT / "src" / "app.py"), default_timeout=90)
         at.run()
         check("render Market Overview: ไม่มี exception", len(at.exception) == 0, str(list(at.exception)))
-        check("render Market Overview: macro cards 8 ใบ", len(at.metric) == 8, str(len(at.metric)))
-        check("Macro history: ค่าเริ่มต้น 3M + EMA 20/50/200",
-              at.selectbox[0].value == "3M"
-              and list(at.multiselect[0].value) == ["EMA 20", "EMA 50", "EMA 200"],
-              f"{at.selectbox[0].value}/{list(at.multiselect[0].value)}")
+        _market_overview_md = " ".join(str(item.value) for item in at.markdown)
+        check("Market Overview: ticker strip 8 การ์ด + inline SVG sparklines",
+              len(at.metric) == 0
+              and "market-ticker-strip" in _market_overview_md
+              and _market_overview_md.count('class="market-ticker-card"') == 8
+              and _market_overview_md.count("<svg") >= 8
+              and _market_overview_md.count("<clipPath") >= 16
+              and all(name in _market_overview_md for name in (
+                  "S&amp;P Futures", "Dow Futures", "Nasdaq Futures",
+                  "Russell 2000 Futures", "10-Yr Bond", "VIX", "Gold", "Bitcoin"))
+              and all(color in _market_overview_md for color in (
+                  "#4da6ff", "#00c805", "#ff3b30", "#161a1e", "#0e1117")),
+              str((len(at.metric), _market_overview_md[:160],
+                   _market_overview_md.count("<svg"))))
+        check("Market Overview: แทน macro history เดิมด้วย ticker strip (ไม่มี macro controls)",
+              len(at.selectbox) == 0 and len(at.multiselect) == 0,
+              str((len(at.selectbox), len(at.multiselect))))
         check("Market Overview: ไม่มี ranking table (ย้ายไป Stock Analysis empty state)",
               len(at.dataframe) == 0, str(len(at.dataframe)))
         check("Market Overview: ไม่มีปุ่ม Refresh Macro / Check Updates (auto-refresh แทน)",
@@ -5308,6 +5321,7 @@ def main() -> int:
               str([item.label for item in at.button]))
 
     os.environ.pop("STOCK_APP_SKIP_MACRO_REFRESH", None)
+    os.environ.pop("STOCK_APP_SKIP_MARKET_TICKER_STRIP", None)
 
     sec6_md, sec6_caption, sec6_info, sec6_frames = [], [], [], []
     sec6_metrics = []
@@ -5966,6 +5980,113 @@ def main() -> int:
               app_source.index("def main("):app_source.index("if __name__")
           ],
           "ranking menu/query/refresh placement")
+
+    market_strip_items = []
+    for idx, (m_name, m_symbol, _m_code) in enumerate(app.MARKET_TICKER_SPECS):
+        base = 5000.0 + idx * 10
+        m_series = [base, base + 12.5, base - 4.0, base + 43.75]
+        m_prev = base
+        m_latest = m_series[-1]
+        m_dec = 4 if m_symbol == "^TNX" else 2
+        market_strip_items.append({
+            "name": m_name, "symbol": m_symbol,
+            "latest": m_latest, "previous_close": m_prev,
+            "change": m_latest - m_prev,
+            "change_pct": (m_latest - m_prev) / m_prev * 100.0,
+            "series": m_series, "source": "yfinance",
+        })
+    market_strip_html = app.build_market_ticker_strip_html(market_strip_items)
+    import re as _re
+    market_deltas = _re.findall(
+        r'market-ticker-delta (up|down)">([^<]+)<', market_strip_html
+    )
+    check("Market ticker strip: 8 dark cards + inline SVG sparklines with clipPath gradients",
+          len(app.MARKET_TICKER_SPECS) == 8
+          and market_strip_html.count('class="market-ticker-card"') == 8
+          and market_strip_html.count("<svg") == 8
+          and market_strip_html.count("<clipPath") == 16
+          and market_strip_html.count("linearGradient id=") >= 16
+          and 'stroke-dasharray="2 3"' in market_strip_html
+          and market_strip_html.count("<circle") == 8
+          and 'stroke="#00c805"' in market_strip_html
+          and 'stroke="#ff3b30"' in market_strip_html
+          and all(color in market_strip_html for color in (
+              "#4da6ff", "#00c805", "#ff3b30", "#161a1e", "#0e1117", "#ffffff")),
+          str((len(app.MARKET_TICKER_SPECS),
+               market_strip_html.count('class="market-ticker-card"'),
+               market_strip_html.count("<svg"),
+               market_strip_html.count("<clipPath"))))
+    check("Market ticker strip: signed green/red deltas + 4-decimal 10Y + 2-decimal others",
+          len(market_deltas) == 8
+          and all(kind == "up" for kind, _text in market_deltas)
+          and any(text == "+43.75 +0.88%" for _kind, text in market_deltas)
+          and "5,043.75" in market_strip_html
+          and "5,043.7500" not in market_strip_html,
+          str(market_deltas[:8]))
+    ten_year_item = {
+        "name": "10-Yr Bond", "symbol": "^TNX",
+        "latest": 4.3300, "previous_close": 4.2000,
+        "change": 0.1300, "change_pct": 0.1300 / 4.2000 * 100.0,
+        "series": [4.20, 4.25, 4.22, 4.33],
+    }
+    ten_year_html = app.build_market_ticker_strip_html([ten_year_item])
+    down_item = {
+        "name": "Dow Futures", "symbol": "YM=F",
+        "latest": 97.0, "previous_close": 100.0,
+        "change": -3.0, "change_pct": -3.0,
+        "series": [100.0, 99.0, 98.0, 97.0],
+    }
+    down_html = app.build_market_ticker_strip_html([down_item])
+    check("Market ticker strip: 10-Yr Bond 4 decimals and down delta red signed",
+          "4.3300" in ten_year_html
+          and "+0.1300 +3.10%" in ten_year_html
+          and 'market-ticker-delta down">-3.00 -3.00%' in down_html
+          and 'fill="#ff3b30"' in down_html,
+          str((ten_year_html[:400], down_html[:400])))
+    app._load_market_ticker_strip_cached.clear()
+    macro_fallback_values = {
+        "GSPC": {"value": 5000.0}, "IXIC": {"value": 18000.0},
+        "DGS10": {"value": 4.25}, "VIX": {"value": 15.0},
+        "GOLD": {"value": 2000.0}, "BTC": {"value": 90000.0},
+    }
+    def _fake_macro_history(code):
+        base_value = float(macro_fallback_values.get(code, {"value": 100.0})["value"])
+        return pd.DataFrame({
+            "observation_date": ["2026-12-14", "2026-12-15"],
+            "value": [base_value - 1.0, base_value],
+        })
+    with (
+        mock.patch.object(app, "_fetch_market_ticker_from_yfinance", return_value=None),
+        mock.patch.object(app, "load_latest_macro", return_value=macro_fallback_values),
+        mock.patch.object(app, "load_macro_history", side_effect=_fake_macro_history),
+    ):
+        fallback_items = app.load_market_ticker_strip(allow_network=True)
+    fallback_html = app.build_market_ticker_strip_html(fallback_items)
+    fallback_by_name = {item["name"]: item for item in fallback_items}
+    check("Market ticker strip: graceful SQLite macro_rates fallback when yfinance empty/fails",
+          len(fallback_items) == 8
+          and fallback_by_name["S&P Futures"]["source"] == "sqlite_macro"
+          and abs(float(fallback_by_name["S&P Futures"]["latest"]) - 5000.0) < 1e-9
+          and abs(float(fallback_by_name["10-Yr Bond"]["latest"]) - 4.25) < 1e-9
+          and fallback_by_name["Dow Futures"]["latest"] is None
+          and fallback_by_name["Dow Futures"]["source"] == "unavailable"
+          and fallback_html.count('class="market-ticker-card"') == 8
+          and fallback_html.count("<svg") == 8
+          and 'market-ticker-delta flat">--<' in fallback_html,
+          str((len(fallback_items), {k: v.get("source") for k, v in fallback_by_name.items()})))
+    _market_strip_src = app_source[
+        app_source.index("def render_market_overview("):
+        app_source.index("RANKING_SORT_FIELDS = {")
+    ]
+    check("Market Overview source: ticker strip replaces macro cards/gauges/history; 1h cache",
+          "render_market_ticker_strip()" in _market_strip_src
+          and "render_macro_cards(" not in _market_strip_src
+          and "render_sentiment_gauges(" not in _market_strip_src
+          and "render_macro_history(" not in _market_strip_src
+          and "@st.cache_data(ttl=3600" in app_source
+          and "MARKET_TICKER_CACHE_TTL_SECONDS = 3600" in app_source
+          and callable(getattr(app.load_market_ticker_strip, "clear", None)),
+          _market_strip_src[:500])
 
     print("\n=== RESULT ===")
     if failures:
