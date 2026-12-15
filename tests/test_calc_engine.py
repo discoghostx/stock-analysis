@@ -1193,19 +1193,19 @@ def main() -> int:
           tsm_context[:1500])
     check("AI context: technical indicators section from market_daily SQLite",
           "### Technical Indicators (Yahoo Finance — Display-Only)" in avgo_context
-          and "Technical As-Of Date: 2026-12-14" in avgo_context
-          and "Close: 348.12" in avgo_context
-          and "EMA 200: 355.03" in avgo_context
-          and "Close vs EMA 200 (%): -1.95%" in avgo_context
-          and "RSI 14: 56.41" in avgo_context
-          and "MACD Line: 0.26" in avgo_context
-          and "MACD Signal: -2.78" in avgo_context
-          and "MACD Histogram: 3.04" in avgo_context
-          and "Volume Latest: 36.41M" in avgo_context
-          and "Volume 20D Avg: 32.57M" in avgo_context
-          and "Volume Ratio: 1.12x" in avgo_context
-          and "Candlestick Summary: Date=2026-12-14" in avgo_context
-          and "Direction=Bearish" in avgo_context,
+          and "Technical As-Of Date: 2026-12-15" in avgo_context
+          and "Close: 357.25" in avgo_context
+          and "EMA 200: 355.06" in avgo_context
+          and "Close vs EMA 200 (%): 0.62%" in avgo_context
+          and "RSI 14: 59.02" in avgo_context
+          and "MACD Line: 2.43" in avgo_context
+          and "MACD Signal: -1.73" in avgo_context
+          and "MACD Histogram: 4.16" in avgo_context
+          and "Volume Latest: 2.09M" in avgo_context
+          and "Volume 20D Avg: 31.32M" in avgo_context
+          and "Volume Ratio: 0.07x" in avgo_context
+          and "Candlestick Summary: Date=2026-12-15" in avgo_context
+          and "Direction=Bullish" in avgo_context,
           avgo_context[avgo_context.find("### Technical Indicators"):
                         avgo_context.find("### Technical Indicators") + 1400])
     check("AI context: Yahoo Dividend History section + SEC payout metrics",
@@ -1223,13 +1223,13 @@ def main() -> int:
           avgo_context[avgo_context.find("### Dividend History"):
                         avgo_context.find("### Dividend History") + 1800])
     check("AI context: exact Fair Value dollar fields + buy-zone thresholds",
-          "DCF Fair Value: 127.53" in avgo_context
+          "DCF Fair Value: 127.43" in avgo_context
           and "Model DCF: 125.44" in avgo_context
           and "Relative / DDM Fair Value: 122.26" in avgo_context
           and "Benjamin Graham Fair Value: 140.95" in avgo_context
           and "Graham Revised: 221.50" in avgo_context
           and "Target Buy Price / Buy Zone thresholds:" in avgo_context
-          and "Base Fair Value 127.53" in avgo_context
+          and "Base Fair Value 127.43" in avgo_context
           and "DCF Fair Value: N/A (MODEL_NOT_MEANINGFUL" in nee_context
           and "Relative / DDM Fair Value: 41.44" in nee_context,
           avgo_context[avgo_context.find("- DCF Fair Value"):

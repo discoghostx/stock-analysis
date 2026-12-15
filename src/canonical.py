@@ -657,12 +657,37 @@ def _prepare(company: Company, raw: RawFact) -> _Prepared:
     )
 
 
+ANNUAL_FILING_FORMS = frozenset({"10-K", "20-F", "40-F"})
+QUARTERLY_FILING_FORMS = frozenset({"10-Q", "6-K"})
+
+
+def _base_form_type(form_type: str | None) -> str:
+    return str(form_type or "").strip().upper().split("/")[0]
+
+
 def _precedence(prepared: _Prepared) -> tuple[date, str]:
     return (prepared.raw.filed_date or date.min, prepared.raw.accession_number or "")
 
 
+def _is_annual_bs_year_end(prepared: _Prepared) -> bool:
+    if str(prepared.raw.statement_type or "").upper() != "BS":
+        return False
+    ptype = str(prepared.period_type or "").upper()
+    if ptype == "Y":
+        return True
+    if ptype != "I":
+        return False
+    return str(prepared.fiscal_period or "").strip().upper() == "FY"
+
+
 def _select_winners(prepared: Sequence[_Prepared]) -> list[_Prepared]:
-    """Restatement policy: งวดเดียวกัน → filing ที่ใหม่ที่สุดชนะ (spec §5.3)"""
+    """Restatement policy: งวดเดียวกัน → filing ที่ใหม่ที่สุดชนะ (spec §5.3)
+
+    Exception: annual Balance Sheet fiscal-year-end instants (10-K/20-F/40-F)
+    always beat comparative prior-year figures embedded in later 10-Q/6-K
+    filings, regardless of filed_date. Quarterly provenance must never mask
+    the annual filing that owns the fiscal year-end balance sheet.
+    """
     best: dict[tuple, _Prepared] = {}
     for item in prepared:
         key = (
@@ -672,7 +697,20 @@ def _select_winners(prepared: Sequence[_Prepared]) -> list[_Prepared]:
             item.raw.period_end_date,
         )
         current = best.get(key)
-        if current is None or _precedence(item) > _precedence(current):
+        if current is None:
+            best[key] = item
+            continue
+        if _is_annual_bs_year_end(item):
+            incoming_form = _base_form_type(item.raw.form_type)
+            current_form = _base_form_type(current.raw.form_type)
+            incoming_annual = incoming_form in ANNUAL_FILING_FORMS
+            current_annual = current_form in ANNUAL_FILING_FORMS
+            if incoming_annual and not current_annual:
+                best[key] = item
+                continue
+            if current_annual and not incoming_annual:
+                continue
+        if _precedence(item) > _precedence(current):
             best[key] = item
     return list(best.values())
 

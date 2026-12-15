@@ -2368,8 +2368,64 @@ def _upsert_filing(conn: sqlite3.Connection, ticker: str, ff: _FilingFacts) -> i
     return int(row[0])
 
 
+def _filing_base_form_for_id(
+    conn: sqlite3.Connection, filing_id: int | None
+) -> str:
+    if filing_id is None:
+        return ""
+    try:
+        found = conn.execute(
+            "SELECT form_type FROM sec_filings WHERE filing_id=?",
+            (filing_id,),
+        ).fetchone()
+    except Exception:
+        return ""
+    if not found:
+        return ""
+    try:
+        form_value = found["form_type"]
+    except Exception:
+        try:
+            form_value = found[0]
+        except Exception:
+            return ""
+    return str(form_value or "").strip().upper().split("/")[0]
+
+
+def _row_value(row, key: str, index: int = 0):
+    try:
+        return row[key]
+    except Exception:
+        try:
+            return row[index]
+        except Exception:
+            return None
+
+
 def _upsert_canonical(conn: sqlite3.Connection, row: dict) -> None:
     columns = list(CANONICAL_COLUMNS)
+    # Annual Balance Sheet provenance priority: never let a 10-Q/6-K
+    # comparative instant overwrite an existing annual filing's BS row.
+    if str(row.get("statement_type") or "").upper() == "BS":
+        incoming_form = _filing_base_form_for_id(conn, row.get("filing_id"))
+        if incoming_form in ("10-Q", "6-K"):
+            existing = conn.execute(
+                "SELECT filing_id FROM canonical_financials"
+                " WHERE ticker=? AND statement_type=? AND line_item=?"
+                " AND period_type=? AND period_end_date=?",
+                (
+                    row.get("ticker"),
+                    row.get("statement_type"),
+                    row.get("line_item"),
+                    row.get("period_type"),
+                    row.get("period_end_date"),
+                ),
+            ).fetchone()
+            if existing is not None:
+                existing_filing_id = _row_value(existing, "filing_id", 0)
+                existing_form = _filing_base_form_for_id(conn, existing_filing_id)
+                if existing_form in ("10-K", "20-F", "40-F"):
+                    return
     placeholders = ",".join("?" for _ in columns)
     updates = ",".join(f"{c}=excluded.{c}" for c in columns if c not in
                        ("ticker", "statement_type", "line_item", "period_type", "period_end_date"))
@@ -2382,6 +2438,116 @@ def _upsert_canonical(conn: sqlite3.Connection, row: dict) -> None:
         """,
         [row[c] for c in columns],
     )
+
+
+def recanonicalize_annual_balance_sheet_provenance(
+    conn: sqlite3.Connection | None = None,
+    db_path: str | Path | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Non-destructive repair: restore annual 10-K/20-F/40-F provenance.
+
+    Existing canonical BS values are preserved; where a fiscal year-end BS
+    row is currently attributed to a comparative 10-Q/6-K filing and an
+    annual filing exists for the same period_end_date, reassign filing_id and
+    filed_date back to the annual filing. No SEC network downloads occur and
+    no schema/table is changed.
+    """
+    local_conn = conn
+    owns = False
+    try:
+        if local_conn is None:
+            if db_path is not None:
+                local_conn = sqlite3.connect(str(db_path))
+            else:
+                local_conn = get_connection()
+            local_conn.row_factory = sqlite3.Row
+            owns = True
+        annual_filings: dict[tuple[str, str], tuple[int, str]] = {}
+        for filing in local_conn.execute(
+            "SELECT filing_id, ticker, form_type, period_end_date, filed_date"
+            " FROM sec_filings ORDER BY coalesce(filed_date,'') ASC, filing_id ASC"
+        ):
+            form = str(_row_value(filing, "form_type", 2) or "").strip().upper()
+            base_form = form.split("/")[0]
+            if base_form not in ("10-K", "20-F", "40-F"):
+                continue
+            ticker = str(_row_value(filing, "ticker", 1) or "").strip().upper()
+            period_end = str(_row_value(filing, "period_end_date", 3) or "").strip()[:10]
+            if not ticker or not period_end:
+                continue
+            annual_filings[(ticker, period_end)] = (
+                int(_row_value(filing, "filing_id", 0)),
+                str(_row_value(filing, "filed_date", 4) or "").strip(),
+            )
+        rows = local_conn.execute(
+            "SELECT c.financial_id, c.ticker, c.statement_type, c.line_item,"
+            " c.period_type, c.period_end_date, c.filing_id,"
+            " f.form_type AS source_form"
+            " FROM canonical_financials c"
+            " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+            " WHERE c.statement_type='BS' AND c.period_type IN ('I','Y')"
+        ).fetchall()
+        repairs: list[dict] = []
+        for row in rows:
+            ticker = str(_row_value(row, "ticker", 1) or "").strip().upper()
+            period_end = str(_row_value(row, "period_end_date", 5) or "").strip()[:10]
+            source_form = str(_row_value(row, "source_form", 7) or "").strip().upper()
+            source_base = source_form.split("/")[0]
+            if source_base not in ("10-Q", "6-K", ""):
+                continue
+            target = annual_filings.get((ticker, period_end))
+            if target is None:
+                continue
+            target_filing_id, target_filed_date = target
+            current_filing_id = _row_value(row, "filing_id", 6)
+            if current_filing_id == target_filing_id:
+                continue
+            repairs.append({
+                "financial_id": _row_value(row, "financial_id", 0),
+                "ticker": ticker,
+                "line_item": _row_value(row, "line_item", 3),
+                "period_end_date": period_end,
+                "from_filing_id": current_filing_id,
+                "from_form": source_form,
+                "to_filing_id": target_filing_id,
+                "to_filed_date": target_filed_date,
+            })
+            if not dry_run:
+                local_conn.execute(
+                    "UPDATE canonical_financials SET filing_id=?, filed_date=?"
+                    " WHERE financial_id=?",
+                    (
+                        target_filing_id,
+                        target_filed_date or None,
+                        _row_value(row, "financial_id", 0),
+                    ),
+                )
+        if not dry_run:
+            local_conn.commit()
+        return {
+            "ok": True,
+            "dry_run": bool(dry_run),
+            "repaired_rows": len(repairs),
+            "repairs": repairs,
+        }
+    except Exception as exc:
+        if local_conn is not None and not dry_run:
+            try:
+                local_conn.rollback()
+            except Exception:
+                pass
+        return {"ok": False, "dry_run": bool(dry_run), "repaired_rows": 0,
+                "repairs": [], "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        if owns and local_conn is not None:
+            try:
+                local_conn.close()
+            except Exception:
+                pass
+
+
+repair_balance_sheet_provenance = recanonicalize_annual_balance_sheet_provenance
 
 
 def _upsert_metric(conn: sqlite3.Connection, row: dict) -> None:

@@ -719,9 +719,21 @@ def load_statement(ticker: str, statement_type: str, view: str = "annual",
                 continue
         form = row["form_type"] or "?"
         base_form = form.upper().split("/")[0]
-        if view == "annual" and base_form not in ("10-K", "20-F"):
+        annual_forms = (
+            ("10-K", "20-F", "40-F")
+            if statement_type == "BS" else ("10-K", "20-F")
+        )
+        if view == "annual" and base_form not in annual_forms:
             continue
         if view == "quarterly" and base_form not in ("10-Q", "6-K"):
+            continue
+        if (
+            statement_type == "BS"
+            and view == "quarterly"
+            and str(row["fiscal_period"] or "").strip().upper() == "FY"
+        ):
+            # Quarterly BS view contains true quarterly periods only; do not
+            # mix fiscal year-end comparative snapshots into it.
             continue
         flags = row["quality_flags"] or ""
         period_forms.setdefault(row["period_end_date"], []).append(form)
@@ -4236,18 +4248,30 @@ def build_statement_chart_figure(
     for position, column in enumerate(series_columns):
         color = palette.get(column, color_cycle[position % len(color_cycle)])
         values = frame[column].tolist()
+        pairs = []
+        for index_value, raw_value in zip(frame.index, values):
+            if raw_value is None:
+                continue
+            try:
+                if pd.isna(raw_value):
+                    continue
+            except (TypeError, ValueError):
+                pass
+            pairs.append((str(index_value), raw_value))
+        x_values = [item[0] for item in pairs]
+        y_values = [item[1] for item in pairs]
         if chart_type == "กราฟแท่ง":
             figure.add_trace(go.Bar(
-                x=[str(value) for value in frame.index],
-                y=values,
+                x=x_values,
+                y=y_values,
                 name=column,
                 legendgroup=column,
                 marker_color=color,
             ))
         else:
             figure.add_trace(go.Scatter(
-                x=[str(value) for value in frame.index],
-                y=values,
+                x=x_values,
+                y=y_values,
                 name=column,
                 legendgroup=column,
                 mode="lines+markers",
@@ -4382,13 +4406,23 @@ def render_payout_section(ticker: str, years: int | None, chart_type: str) -> No
 
     rows = []
     for period, row in series["payout"].iterrows():
-        ratios = payout_ratios(
-            _metric_value(row.get("Dividends Paid")),
-            _metric_value(row.get("Buybacks")),
-            _metric_value(row.get("Net Income")),
-            _metric_value(row.get("Free Cash Flow (FCF)")),
-            series.get("capital_model") or "standard",
-        )
+        dividends_value = _metric_value(row.get("Dividends Paid"))
+        if dividends_value is None:
+            # Cash Flow statement exists, but Dividends Paid is not disclosed.
+            # Do not silently treat missing dividends as 0 in total payout.
+            ratios = {
+                "net_income_payout_pct": None,
+                "fcf_payout_pct": None,
+                "total_shareholder_payout_fcf_pct": None,
+            }
+        else:
+            ratios = payout_ratios(
+                dividends_value,
+                _metric_value(row.get("Buybacks")),
+                _metric_value(row.get("Net Income")),
+                _metric_value(row.get("Free Cash Flow (FCF)")),
+                series.get("capital_model") or "standard",
+            )
         rows.append(
             {
                 "Period": str(period),
@@ -4713,6 +4747,11 @@ def load_balance_sheet_supplemental(ticker: str, view: str = "annual",
         if cutoff and period_end < cutoff:
             continue
         if not _matches_duration(period_end):
+            continue
+        if (
+            view == "quarterly"
+            and str(row.get("fiscal_period") or "").strip().upper() == "FY"
+        ):
             continue
         form = str(row.get("form_type") or "?")
         # Period view is classified by filing duration (same as load_statement);
@@ -6217,19 +6256,18 @@ def _render_description_card_grid(
                     st.markdown("\n".join(f"- {bullet}" for bullet in bullets))
 
 
-def _render_product_description_groups(
-    record: dict, allowed_categories: dict | None = None
+def _render_description_groups_cards(
+    groups: list[tuple[str, list[tuple[str, list[str]]]]],
+    *,
+    empty_caption: bool = True,
 ) -> None:
-    groups = _product_description_groups(record, allowed_categories)
-    if not groups:
-        st.caption("ยังไม่มีข้อความสรุปที่ใช้งานได้ในแคช")
-        return
     cards: list[tuple[str, str, list[str]]] = []
-    for dimension_label, rows in groups:
+    for dimension_label, rows in groups or []:
         for name, bullets in rows:
             cards.append((dimension_label, name, bullets))
     if not cards:
-        st.caption("ยังไม่มีข้อความสรุปที่ใช้งานได้ในแคช")
+        if empty_caption:
+            st.caption("ยังไม่มีข้อความสรุปที่ใช้งานได้ในแคช")
         return
     visible_cards = cards[:8]
     remaining_cards = cards[8:]
@@ -6239,6 +6277,72 @@ def _render_product_description_groups(
             f"ดูหมวดเพิ่มเติม (อีก {len(remaining_cards)} หมวด)", expanded=False
         ):
             _render_description_card_grid(remaining_cards)
+
+
+def _render_product_description_groups(
+    record: dict, allowed_categories: dict | None = None
+) -> None:
+    groups = _product_description_groups(record, allowed_categories)
+    _render_description_groups_cards(groups, empty_caption=True)
+
+
+def _extra_product_description_groups(
+    record: dict,
+) -> list[tuple[str, list[tuple[str, list[str]]]]]:
+    """Groups that match neither PRODUCT_SERVICE nor SEGMENT (Section 1 only)."""
+    summaries = record.get("summaries") or {}
+    if not isinstance(summaries, dict) or not summaries:
+        return []
+    categories = record.get("categories") or {}
+    if not isinstance(categories, dict):
+        categories = {}
+    nested = any(isinstance(value, dict) for value in summaries.values())
+    groups: list[tuple[str, list[tuple[str, list[str]]]]] = []
+    if nested:
+        for dimension, raw_dimension in summaries.items():
+            dim_key = str(dimension or "").strip()
+            if dim_key.upper() in ("PRODUCT_SERVICE", "SEGMENT"):
+                continue
+            if not isinstance(raw_dimension, dict):
+                continue
+            allowed_names = [
+                str(name) for name in (categories.get(dim_key) or raw_dimension.keys())
+                if str(name or "").strip()
+            ]
+            norm = {_desc_norm_key(k): v for k, v in raw_dimension.items()}
+            rows: list[tuple[str, list[str]]] = []
+            for name in allowed_names:
+                value = raw_dimension.get(name)
+                if value is None:
+                    value = norm.get(_desc_norm_key(name))
+                if isinstance(value, str):
+                    value = [value]
+                if isinstance(value, list):
+                    bullets = [str(item).strip() for item in value if str(item).strip()]
+                    if bullets:
+                        rows.append((name, bullets))
+            if rows:
+                groups.append((dim_key, rows))
+        return groups
+    # Legacy flat summaries: show only entries not belonging to standard dims.
+    standard_names = set()
+    for dim in ("PRODUCT_SERVICE", "SEGMENT"):
+        standard_names.update(
+            _desc_norm_key(name) for name in (categories.get(dim) or [])
+        )
+    rows = []
+    for name, value in summaries.items():
+        if _desc_norm_key(name) in standard_names:
+            continue
+        if isinstance(value, str):
+            value = [value]
+        if isinstance(value, list):
+            bullets = [str(item).strip() for item in value if str(item).strip()]
+            if bullets:
+                rows.append((str(name), bullets))
+    if rows:
+        groups.append(("", rows))
+    return groups
 
 
 def load_product_description_record(ticker: str) -> dict | None:
@@ -6283,8 +6387,7 @@ def render_dimension_description_block(
     if not groups:
         return
     st.markdown(f"#### {heading}")
-    with st.container(border=True):
-        _render_product_description_groups(record, allowed)
+    _render_product_description_groups(record, allowed)
 
 
 def _run_product_description_progress(ticker: str) -> dict:
@@ -6310,7 +6413,8 @@ def _run_product_description_progress(ticker: str) -> dict:
 
 
 def render_product_descriptions(
-    ticker: str, allowed_categories: dict | None = None
+    ticker: str, allowed_categories: dict | None = None,
+    show_cards: bool = True,
 ) -> None:
     st.markdown(f"#### {PRODUCT_DESCRIPTION_HEADING}")
     meta = load_latest_annual_filing_metadata(ticker) or {}
@@ -6341,7 +6445,16 @@ def render_product_descriptions(
                 f"{cached_record.get('filing_date') or meta.get('filed_date') or 'N/A'} · "
                 f"{cached_record.get('model') or 'Local AI'}"
             )
-            _render_product_description_groups(cached_record, allowed_categories)
+            if show_cards:
+                _render_product_description_groups(
+                    cached_record, allowed_categories
+                )
+            else:
+                extra_groups = _extra_product_description_groups(cached_record)
+                if extra_groups:
+                    _render_description_groups_cards(
+                        extra_groups, empty_caption=False
+                    )
         return
     generate_clicked = st.button(
         "สรุป/อัปเดตคำอธิบาย (Local AI)",
@@ -6358,7 +6471,16 @@ def render_product_descriptions(
                 f"{cached_record.get('filing_date') or meta.get('filed_date') or 'N/A'} · "
                 f"{cached_record.get('model') or 'Local AI'}"
             )
-            _render_product_description_groups(cached_record, allowed_categories)
+            if show_cards:
+                _render_product_description_groups(
+                    cached_record, allowed_categories
+                )
+            else:
+                extra_groups = _extra_product_description_groups(cached_record)
+                if extra_groups:
+                    _render_description_groups_cards(
+                        extra_groups, empty_caption=False
+                    )
             return
         st.info(result.get("message") or product_summary.OFFLINE_MESSAGE)
     llm_info = product_summary.detect_local_llm()
@@ -6426,9 +6548,11 @@ def render_product_showcase(ticker: str) -> None:
                 st.caption(f"หมายเหตุ — รายการที่ตัดออกจากพาย: {notes}")
             else:
                 st.caption("ไม่มีรายการหักล้าง/ศูนย์ที่ต้องแสดงเพิ่มเติม")
-    # Full-width AI description section directly below the 2-column Mix block.
+    # Full-width Section 1 control header only (standard PRODUCT_SERVICE /
+    # SEGMENT cards render once under Sections 2 / Segment OI; extra unknown
+    # cached groups may still show here).
     render_product_descriptions(
-        ticker, allowed_categories=allowed_mix_categories
+        ticker, allowed_categories=allowed_mix_categories, show_cards=False
     )
 
 SEGMENT_BAR_PALETTE = (
@@ -7663,11 +7787,12 @@ def render_bank_revenue_margin(ticker: str) -> None:
     breakdown = load_financial_income_breakdown(ticker)
     currency = _bank_currency(ticker)
     render_bank_income_mix(breakdown, currency)
+    # Full-width AI description block directly underneath Section 1.
+    render_product_descriptions(ticker)
     render_bank_income_trend(breakdown)
     render_bank_spread(breakdown, currency)
     render_geographical_revenue(ticker)
     render_bank_income_table(breakdown, currency)
-    render_product_descriptions(ticker)
 
 
 _NARRATIVE_CURRENCY_MAP = {

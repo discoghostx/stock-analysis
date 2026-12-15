@@ -915,11 +915,12 @@ def main() -> int:
           and 'render_balance_sheet_supplemental(ticker, view="quarterly"' in pair_source,
           str(bs_supp_fy25))
     bs_supp_q = app.load_balance_sheet_supplemental("AVGO", "quarterly", quarters=4)
-    check("Balance Sheet Supplemental: quarterly view supported (N/A when undisclosed)",
+    check("Balance Sheet Supplemental: quarterly view excludes FY snapshot (true quarters only)",
           bs_supp_q["has_data"]
           and all(label in bs_supp_q["table"].index for label in bs_supp_rows)
-          and "2025-11-02" in bs_supp_q["periods"]
-          and bs_supp_q["metrics_by_period"]["2025-11-02"].get("tangible_book_value")
+          and "2025-11-02" not in bs_supp_q["periods"]
+          and "2026-02-01" in bs_supp_q["periods"]
+          and bs_supp_q["metrics_by_period"]["2026-02-01"].get("tangible_book_value")
           is not None,
           str(bs_supp_q.get("periods")))
     cf_synth_df = pd.DataFrame([
