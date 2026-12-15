@@ -114,6 +114,7 @@ from src.pdf_exporter import (  # noqa: E402
     render_pdf_bytes,
 )
 from src import non_gaap_prototype  # noqa: E402
+from src import filing_text, product_summary  # noqa: E402
 
 from src.ai_engine import (  # noqa: E402
     AIEngineError,
@@ -4027,6 +4028,145 @@ def build_revenue_mix_donut(rows: list[dict], dimension: str, title: str | None 
     return pie
 
 
+PRODUCT_DESCRIPTION_HEADING = (
+    "รายละเอียดสินค้าและบริการในแต่ละกลุ่ม (จากรายงาน 10-K / 20-F)"
+)
+PRODUCT_DESCRIPTION_BADGE = "อ้างอิงจาก 10-K / 20-F · สรุปด้วย Local AI"
+
+
+def load_latest_annual_filing_metadata(ticker: str) -> dict | None:
+    conn = get_connection()
+    try:
+        return filing_text.get_latest_annual_filing_metadata(ticker, conn=conn)
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def _generate_product_description(ticker: str) -> dict:
+    conn = get_connection()
+    try:
+        return product_summary.generate_product_description(ticker, conn=conn)
+    except Exception as exc:
+        return {
+            "ok": False, "error": "unexpected_error",
+            "message": f"สรุปรายละเอียดสินค้าไม่สำเร็จ: {exc}",
+        }
+    finally:
+        conn.close()
+
+
+def _render_product_description_groups(record: dict) -> None:
+    categories = record.get("categories") or {}
+    summaries = record.get("summaries") or {}
+    if not isinstance(summaries, dict):
+        return
+    # Support flat {name: [bullets]} summaries as well as dimension-nested.
+    nested = any(
+        isinstance(value, dict) for value in summaries.values()
+    )
+    displayed = 0
+    for dimension, dimension_label in (
+        ("PRODUCT_SERVICE", "Product / Service"),
+        ("SEGMENT", "Business Segments"),
+    ):
+        names = list(categories.get(dimension) or [])
+        if nested:
+            dimension_summary = summaries.get(dimension) or {}
+            if not isinstance(dimension_summary, dict):
+                dimension_summary = {}
+        else:
+            dimension_summary = {
+                name: summaries.get(name) for name in names
+                if summaries.get(name) is not None
+            }
+        for name in dimension_summary:
+            if name not in names:
+                names.append(name)
+        rows: list[tuple[str, list[str]]] = []
+        for name in names:
+            bullets = dimension_summary.get(name)
+            if isinstance(bullets, str):
+                bullets = [bullets]
+            if isinstance(bullets, list):
+                clean_bullets = [
+                    str(item).strip() for item in bullets
+                    if str(item).strip()
+                ]
+                if clean_bullets:
+                    rows.append((name, clean_bullets))
+        if not rows:
+            continue
+        st.markdown(f"**{dimension_label}**")
+        for name, bullets in rows:
+            st.markdown(f"**{name}**")
+            st.markdown("\n".join(f"- {bullet}" for bullet in bullets))
+            displayed += 1
+    if displayed == 0:
+        st.caption("ยังไม่มีข้อความสรุปที่ใช้งานได้ในแคช")
+
+
+def render_product_descriptions(ticker: str) -> None:
+    st.markdown(f"#### {PRODUCT_DESCRIPTION_HEADING}")
+    meta = load_latest_annual_filing_metadata(ticker) or {}
+    accession = str(meta.get("accession_number") or "").strip()
+    cached_record = (
+        product_summary.load_cached_summary(ticker, accession)
+        if accession else None
+    )
+    if cached_record is None and not accession:
+        cached_record = product_summary.get_latest_cached_summary(ticker)
+    if cached_record is not None:
+        update_clicked = st.button(
+            "อัปเดตคำอธิบาย (Local AI)",
+            key=f"product_desc_update_{ticker}",
+            help="สร้างคำอธิบายสินค้า/บริการจากรายงาน 10-K / 20-F ใหม่ด้วย Local AI",
+        )
+        if update_clicked:
+            result = _generate_product_description(ticker)
+            if result.get("ok") and result.get("record"):
+                cached_record = result["record"]
+            else:
+                st.info(result.get("message")
+                        or product_summary.OFFLINE_MESSAGE)
+        if cached_record is not None:
+            st.caption(
+                f"{PRODUCT_DESCRIPTION_BADGE} · "
+                f"{cached_record.get('form_type') or meta.get('form_type') or '10-K / 20-F'} · "
+                f"{cached_record.get('filing_date') or meta.get('filed_date') or 'N/A'} · "
+                f"{cached_record.get('model') or 'Local AI'}"
+            )
+            _render_product_description_groups(cached_record)
+        return
+    generate_clicked = st.button(
+        "สรุปสินค้าจากรายงาน 10-K / 20-F (Local AI)",
+        key=f"product_desc_generate_{ticker}",
+        help="อ่าน Item 1 Business / Item 4 ของรายงานประจำปีและสรุปด้วย Local AI",
+    )
+    if generate_clicked:
+        result = _generate_product_description(ticker)
+        if result.get("ok") and result.get("record"):
+            cached_record = result["record"]
+            st.caption(
+                f"{PRODUCT_DESCRIPTION_BADGE} · "
+                f"{cached_record.get('form_type') or meta.get('form_type') or '10-K / 20-F'} · "
+                f"{cached_record.get('filing_date') or meta.get('filed_date') or 'N/A'} · "
+                f"{cached_record.get('model') or 'Local AI'}"
+            )
+            _render_product_description_groups(cached_record)
+            return
+        st.info(result.get("message") or product_summary.OFFLINE_MESSAGE)
+    llm_info = product_summary.detect_local_llm()
+    if llm_info is None:
+        st.info(product_summary.OFFLINE_MESSAGE)
+    else:
+        st.caption(
+            f"พบ Local AI: {llm_info.get('provider')} · "
+            f"{llm_info.get('model')} (ยังไม่มีคำอธิบายในแคช)"
+        )
+
+
 def render_product_showcase(ticker: str) -> None:
     st.markdown("### 1. สัดส่วนโครงสร้างรายได้ล่าสุด (Revenue Mix)")
     analysis = load_segment_analysis(ticker)
@@ -4041,6 +4181,7 @@ def render_product_showcase(ticker: str) -> None:
     )
     if dimension is None:
         st.info("SEC ยังไม่เปิดเผย Revenue Mix ที่มีรายได้เป็นบวกในปีล่าสุด")
+        render_product_descriptions(ticker)
         return
     st.caption(f"มุมมอง: {SEGMENT_DIMENSION_LABELS.get(dimension, dimension)} "
                "— แยกหัวข้อ Product / Service และ Business Segments ด้านล่าง")
@@ -4075,6 +4216,7 @@ def render_product_showcase(ticker: str) -> None:
             st.caption(f"หมายเหตุ — รายการที่ตัดออกจากพาย: {notes}")
         else:
             st.caption("ไม่มีรายการหักล้าง/ศูนย์ที่ต้องแสดงเพิ่มเติม")
+    render_product_descriptions(ticker)
 
 
 SEGMENT_BAR_PALETTE = (

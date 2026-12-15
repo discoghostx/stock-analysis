@@ -1,0 +1,440 @@
+"""Offline SEC annual filing narrative extractor for product/segment summaries.
+
+Uses edgartools to locate the latest annual filing (10-K for US companies,
+20-F for ADR companies) and BeautifulSoup to reduce the filing HTML to clean,
+LLM-friendly narrative text (Item 1 Business / Item 4 Information on the
+Company + Segment footnote).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+from bs4 import BeautifulSoup
+
+MAX_NARRATIVE_CHARS = 14_000
+ANNUAL_FORM_TYPES = ("10-K", "20-F")
+DEFAULT_DB_PATH = (
+    Path(__file__).resolve().parents[1] / "data" / "stock_analysis.db"
+)
+
+_BOILERPLATE_START_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:special\s+note\s+regarding\s+)?(?:cautionary\s+(?:note|statement)\s+"
+    r"(?:regarding|concerning)\s+)?forward[\s\-]+looking\s+statements?"
+    r"|available\s+information"
+    r"|where\s+you\s+can\s+find\s+more\s+information"
+    r"|incorporation\s+by\s+reference"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_NAV_LINE_RE = re.compile(
+    r"^\s*(?:table\s+of\s+contents|index|page\s+\d+|\d+\s*)\s*$",
+    re.IGNORECASE,
+)
+
+
+class FilingTextError(RuntimeError):
+    """Raised when an annual filing or its narrative cannot be retrieved."""
+
+
+def _filing_field(filing: Any, *names: str) -> Any:
+    if isinstance(filing, dict):
+        for name in names:
+            if filing.get(name) is not None:
+                return filing.get(name)
+        return None
+    for name in names:
+        value = getattr(filing, name, None)
+        if value is not None:
+            return value
+    return None
+
+
+def _iso_date(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text = str(value).strip()
+    if not text:
+        return None
+    match = re.match(r"(\d{4}-\d{2}-\d{2})", text)
+    if match:
+        return match.group(1)
+    return text[:10]
+
+
+def _get_connection(conn: sqlite3.Connection | None = None) -> sqlite3.Connection:
+    if conn is not None:
+        return conn
+    db_path = Path(os.environ.get("STOCK_APP_DB_PATH", str(DEFAULT_DB_PATH)))
+    if not db_path.exists():
+        raise FileNotFoundError(str(db_path))
+    created = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    created.row_factory = sqlite3.Row
+    return created
+
+
+def annual_form_type_for_ticker(
+    ticker: str, conn: sqlite3.Connection | None = None
+) -> str:
+    """Return 20-F for ADR tickers, otherwise 10-K."""
+    ticker = str(ticker or "").strip().upper()
+    owns = conn is None
+    local_conn = None
+    try:
+        local_conn = _get_connection(conn)
+        row = local_conn.execute(
+            "SELECT security_type FROM companies WHERE UPPER(ticker)=?",
+            (ticker,),
+        ).fetchone()
+        security_type = ""
+        if row is not None:
+            try:
+                security_type = str(row["security_type"] or "").strip().upper()
+            except (TypeError, IndexError):
+                security_type = str(row[0] or "").strip().upper()
+        if any(token in security_type for token in ("ADR", "ADS", "GDR")):
+            return "20-F"
+        return "10-K"
+    except Exception:
+        return "10-K"
+    finally:
+        if owns and local_conn is not None:
+            local_conn.close()
+
+
+def get_latest_annual_filing_metadata(
+    ticker: str, conn: sqlite3.Connection | None = None
+) -> dict | None:
+    """Latest 10-K/20-F metadata from the local sec_filings table (no network)."""
+    ticker = str(ticker or "").strip().upper()
+    owns = conn is None
+    local_conn = None
+    try:
+        local_conn = _get_connection(conn)
+        preferred = annual_form_type_for_ticker(ticker, local_conn)
+        rows = local_conn.execute(
+            "SELECT ticker, form_type, accession_number, filed_date, period_end_date"
+            " FROM sec_filings WHERE UPPER(ticker)=?"
+            " AND form_type IN ('10-K','20-F')"
+            " ORDER BY filed_date DESC, accession_number DESC",
+            (ticker,),
+        ).fetchall()
+        dict_rows = [dict(row) for row in rows]
+        if not dict_rows:
+            return None
+        preferred_rows = [
+            row for row in dict_rows
+            if str(row.get("form_type") or "").upper() == preferred
+        ]
+        chosen = preferred_rows[0] if preferred_rows else dict_rows[0]
+        chosen["form_type"] = str(chosen.get("form_type") or preferred).upper()
+        return chosen
+    except Exception:
+        return None
+    finally:
+        if owns and local_conn is not None:
+            local_conn.close()
+
+
+def _remove_html_noise(soup: BeautifulSoup) -> None:
+    for tag_name in ("script", "style", "noscript", "template", "svg", "canvas"):
+        for tag in list(soup.find_all(tag_name)):
+            tag.decompose()
+    # Strip all HTML tables (financial tables are noisy and not narrative).
+    for table in list(soup.find_all("table")):
+        table.decompose()
+    # Remove inline XBRL / namespaced tags (ix:*, xbrli:*, etc.).
+    for tag in list(soup.find_all(True)):
+        name = str(getattr(tag, "name", "") or "").lower()
+        if name.startswith("ix") or ":" in name:
+            tag.decompose()
+    for tag in list(soup.find_all(True)):
+        attrs = getattr(tag, "attrs", {}) or {}
+        style = str(attrs.get("style") or "").lower().replace(" ", "")
+        if "display:none" in style or "visibility:hidden" in style:
+            tag.decompose()
+        aria_hidden = str(attrs.get("aria-hidden") or "").lower()
+        if aria_hidden == "true" and not tag.get_text(" ", strip=True):
+            tag.decompose()
+    # Remove obvious navigation landmarks.
+    for selector in ("nav", "header", "footer"):
+        for tag in list(soup.find_all(selector)):
+            tag.decompose()
+    for tag in list(soup.find_all(attrs={"role": re.compile(r"navigation|banner|contentinfo", re.I)})):
+        tag.decompose()
+    # Remove legal boilerplate blocks at element level when they are not huge.
+    for tag in list(soup.find_all(["p", "div", "section", "li"])):
+        text = tag.get_text(" ", strip=True)
+        if not text or len(text) > 6000:
+            continue
+        if _BOILERPLATE_START_RE.match(text):
+            tag.decompose()
+
+
+def _normalize_text_lines(text: str) -> str:
+    text = text.replace("\xa0", " ").replace("\u200b", "")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    paragraphs: list[str] = []
+    current: list[str] = []
+    for raw_line in text.split("\n"):
+        line = re.sub(r"[ \t\f\v]+", " ", raw_line).strip()
+        if not line:
+            if current:
+                paragraphs.append(" ".join(current).strip())
+                current = []
+            continue
+        if _NAV_LINE_RE.match(line):
+            continue
+        if _BOILERPLATE_START_RE.match(line):
+            # Skip this legal/boilerplate paragraph line.
+            if current:
+                paragraphs.append(" ".join(current).strip())
+                current = []
+            continue
+        current.append(line)
+    if current:
+        paragraphs.append(" ".join(current).strip())
+    cleaned = "\n\n".join(
+        re.sub(r"\s+", " ", paragraph).strip()
+        for paragraph in paragraphs
+        if paragraph.strip()
+    )
+    return cleaned
+
+
+def strip_html_to_text(html: str | bytes | None) -> str:
+    """Convert filing HTML to clean narrative text, stripping tables/XBRL."""
+    if html is None:
+        return ""
+    if isinstance(html, bytes):
+        html = html.decode("utf-8", errors="replace")
+    text = str(html)
+    if not text.strip():
+        return ""
+    soup = BeautifulSoup(text, "html.parser")
+    _remove_html_noise(soup)
+    for br in list(soup.find_all("br")):
+        br.replace_with("\n")
+    # Preserve block boundaries as newlines before extracting text.
+    for tag in list(soup.find_all(["p", "div", "li", "h1", "h2", "h3", "h4",
+                                   "h5", "h6", "tr", "section", "article"])):
+        tag.append("\n\n")
+    raw_text = soup.get_text("")
+    return _normalize_text_lines(raw_text)
+
+
+def cap_narrative_text(text: str, max_chars: int = MAX_NARRATIVE_CHARS) -> str:
+    """Cap narrative at a clean sentence/word boundary."""
+    text = _normalize_text_lines(text or "")
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    clipped = text[:max_chars]
+    boundary = max(
+        clipped.rfind("\n\n"),
+        clipped.rfind(". "),
+        clipped.rfind("! "),
+        clipped.rfind("? "),
+    )
+    if boundary >= int(max_chars * 0.65):
+        return clipped[:boundary + 1].rstrip()
+    space = clipped.rfind(" ")
+    if space >= int(max_chars * 0.8):
+        return clipped[:space].rstrip()
+    return clipped.rstrip()
+
+
+def extract_business_section(cleaned_text: str, form_type: str = "10-K") -> str:
+    """Extract Item 1 Business (10-K) or Item 4 Information on the Company (20-F)."""
+    text = str(cleaned_text or "")
+    if not text:
+        return ""
+    form = str(form_type or "10-K").upper()
+    if form.startswith("20-F"):
+        start_patterns = (
+            r"(?is)\bitem\s*4\s*[\.\:\-]?\s*information\s+on\s+the\s+company\b",
+            r"(?is)\bitem\s*4\s*[\.\:\-]?\s*the\s+company\b",
+        )
+        end_pattern = (
+            r"(?is)\bitem\s*(?:4\s*[aA]|4\s*[bB]\.?\s*unresolved|5)\b"
+            r"|\bpart\s+ii\b"
+        )
+    else:
+        start_patterns = (
+            r"(?is)\bitem\s*1\s*[\.\:\-]?\s*business\b",
+            r"(?is)\bitem\s*1\s*[\.\:\-]?\s*description\s+of\s+business\b",
+        )
+        end_pattern = (
+            r"(?is)\bitem\s*(?:1\s*[aA]|1\s*[bB]|2|3)\b"
+            r"|\bpart\s+ii\b"
+        )
+    for pattern in start_patterns:
+        match = re.search(pattern, text)
+        if not match:
+            continue
+        after = text[match.end():]
+        end_match = re.search(end_pattern, after)
+        section = after[:end_match.start()] if end_match else after
+        section = section.lstrip(" \t\n.:-")
+        if section.strip():
+            return section.strip()
+    return ""
+
+
+def extract_segment_footnote(cleaned_text: str) -> str:
+    """Extract Segment footnote text from cleaned filing narrative."""
+    text = str(cleaned_text or "")
+    if not text:
+        return ""
+    patterns = (
+        r"(?is)(?:^|\n)\s*(?:note\s+\d+\s*[\.\:\-]?\s*)?segments?\s+(?:reporting|information)\b",
+        r"(?is)(?:^|\n)\s*note\s+\d+\s*[\.\:\-]?\s*business\s+segments?\b",
+        r"(?is)(?:^|\n)\s*note\s+\d+\s*[\.\:\-]?\s*segment\s+information\b",
+        r"(?is)(?:^|\n)\s*segment\s+reporting\b",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if not match:
+            continue
+        rest = text[match.end():]
+        end_match = re.search(
+            r"(?im)^\s*(?:note\s+\d+\b|item\s+\d+[a-z]?\b|part\s+[ivx]+\b)",
+            rest,
+        )
+        if end_match:
+            segment = text[match.start():match.end() + end_match.start()]
+        else:
+            segment = text[match.start():match.end() + 5000]
+        segment = segment.strip()
+        if segment:
+            return segment
+    return ""
+
+
+def extract_clean_narrative(
+    html: str | bytes | None,
+    form_type: str = "10-K",
+    max_chars: int = MAX_NARRATIVE_CHARS,
+) -> str:
+    """Return clean Business/Company + Segment footnote narrative, capped."""
+    cleaned = strip_html_to_text(html)
+    if not cleaned:
+        return ""
+    form = str(form_type or "10-K").upper()
+    business = extract_business_section(cleaned, form)
+    segment = extract_segment_footnote(cleaned)
+    parts: list[str] = []
+    if business:
+        parts.append(cap_narrative_text(business, 9_000))
+    if segment:
+        parts.append(cap_narrative_text(segment, 5_000))
+    if not parts:
+        parts = [cleaned]
+    combined = "\n\n".join(parts)
+    if segment and not business:
+        combined = "Segment footnote\n" + combined
+    return cap_narrative_text(combined, max_chars)
+
+
+def _filing_html(filing: Any) -> str:
+    html_attr = _filing_field(filing, "html")
+    if callable(html_attr):
+        html = html_attr()
+    else:
+        html = html_attr
+    if html is None and hasattr(filing, "text"):
+        text_attr = getattr(filing, "text")
+        try:
+            html = text_attr() if callable(text_attr) else text_attr
+        except Exception:
+            html = None
+    if isinstance(html, bytes):
+        html = html.decode("utf-8", errors="replace")
+    return str(html or "")
+
+
+def fetch_latest_annual_filing(
+    ticker: str,
+    form_type: str | None = None,
+    conn: sqlite3.Connection | None = None,
+    company_factory: Any = None,
+) -> dict:
+    """Fetch latest 10-K/20-F via edgartools and return cleaned narrative."""
+    ticker = str(ticker or "").strip().upper()
+    if not ticker:
+        raise FilingTextError("ticker is required")
+    if not form_type:
+        form_type = annual_form_type_for_ticker(ticker, conn)
+    form_type = str(form_type).upper()
+    if company_factory is None:
+        from edgar import Company as company_factory  # type: ignore
+    company = company_factory(ticker)
+    filings = None
+    try:
+        filings = company.get_filings(form=form_type)
+    except TypeError:
+        filings = company.get_filings(form_type)
+    try:
+        filing_list = list(filings) if filings is not None else []
+    except TypeError:
+        filing_list = []
+    if not filing_list:
+        # Friendly fallback if the preferred annual form has no filing.
+        alt_form = "20-F" if form_type == "10-K" else "10-K"
+        try:
+            filings = company.get_filings(form=alt_form)
+            filing_list = list(filings) if filings is not None else []
+            if filing_list:
+                form_type = alt_form
+        except Exception:
+            filing_list = []
+    if not filing_list:
+        raise FilingTextError(
+            f"ไม่พบรายงานประจำปี (10-K / 20-F) สำหรับ {ticker}"
+        )
+    def _sort_key(item: Any):
+        filed = _iso_date(_filing_field(item, "filing_date", "filed_date")) or ""
+        accession = str(_filing_field(item, "accession_no", "accession_number") or "")
+        return (filed, accession)
+    filing = sorted(filing_list, key=_sort_key)[-1]
+    html = _filing_html(filing)
+    if not html.strip():
+        raise FilingTextError(
+            f"ไม่สามารถดาวน์โหลด HTML ของรายงาน {form_type} สำหรับ {ticker} ได้"
+        )
+    narrative = extract_clean_narrative(html, form_type)
+    accession = str(
+        _filing_field(filing, "accession_no", "accession_number") or ""
+    )
+    filed_date = _iso_date(_filing_field(filing, "filing_date", "filed_date"))
+    period_of_report = _iso_date(
+        _filing_field(filing, "period_of_report", "period_end_date",
+                      "period_end")
+    )
+    return {
+        "ticker": ticker,
+        "form_type": form_type,
+        "accession_number": accession,
+        "filing_date": filed_date,
+        "period_of_report": period_of_report,
+        "html": html,
+        "narrative_text": narrative,
+        "text": narrative,
+    }
+
+
+# Convenient aliases for callers/tests.
+extract_filing_text = extract_clean_narrative
+strip_html = strip_html_to_text
+get_latest_annual_filing = fetch_latest_annual_filing
+fetch_annual_filing_narrative = fetch_latest_annual_filing

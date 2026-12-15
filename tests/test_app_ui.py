@@ -48,6 +48,8 @@ logging.getLogger("streamlit.runtime.caching.cache_data_api").setLevel(logging.E
 
 import src.app as app  # noqa: E402
 import src.ingestor as ingestor  # noqa: E402
+import src.filing_text as filing_text  # noqa: E402
+import src.product_summary as product_summary  # noqa: E402
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -1217,6 +1219,365 @@ def main() -> int:
               and row["Segment Operating Income (USD Millions)"] == "N/A"
               and row["Operating Margin (%)"] == "N/A" for row in na_rows),
           str(na_rows))
+
+    sample_10k_html = """
+    <html><body>
+      <div>Table of Contents</div>
+      <h2>Item 1. Business</h2>
+      <p>Broadcom designs semiconductor chips and infrastructure software.
+         <ix:nonfraction name="us-gaap:Revenue">999999</ix:nonfraction>
+         Our product families include Hyperion AI accelerators, Tomahawk
+         Ethernet switches and VMware Cloud Foundation software.</p>
+      <table><tr><td>TABLE_ONLY_REVENUE 888888</td></tr></table>
+      <p>Forward-Looking Statements: legal boilerplate forward looking text.</p>
+      <h2>Item 1A. Risk Factors</h2><p>RISK_SECTION_TEXT sh</p>
+      <h2>Item 8. Financial Statements</h2>
+      <h2>Note 12. Segment Information</h2>
+      <p>Semiconductor Solutions supplies custom accelerators and switches.
+         Infrastructure Software supplies VMware Cloud Foundation and
+         mainframe software.</p>
+      <table><tr><td>SEGMENT_TABLE_ONLY 777777</td></tr></table>
+      <h2>Note 13. Subsequent Events</h2><p>SUBSEQUENT_NOTE_TEXT</p>
+    </body></html>
+    """
+    clean_10k = filing_text.extract_clean_narrative(sample_10k_html, "10-K")
+    check("Filing text 10-K: Item 1 Business + Segment footnote, tables/ix/boilerplate stripped",
+          "Broadcom designs semiconductor chips" in clean_10k
+          and "Hyperion AI accelerators" in clean_10k
+          and "Note 12. Segment Information" in clean_10k
+          and "VMware Cloud Foundation" in clean_10k
+          and "TABLE_ONLY_REVENUE" not in clean_10k
+          and "SEGMENT_TABLE_ONLY" not in clean_10k
+          and "999999" not in clean_10k
+          and "Forward-Looking Statements" not in clean_10k
+          and "RISK_SECTION_TEXT" not in clean_10k
+          and "SUBSEQUENT_NOTE_TEXT" not in clean_10k
+          and "Table of Contents" not in clean_10k
+          and "\t" not in clean_10k
+          and len(clean_10k) <= filing_text.MAX_NARRATIVE_CHARS,
+          clean_10k[:500])
+    sample_20f_html = """
+    <html><body><h2>Item 4. Information on the Company</h2>
+      <p>ASML designs lithography systems for semiconductor manufacturing.</p>
+      <table><tr><td>TWENTYF_TABLE_ONLY</td></tr></table>
+      <p>Available Information: legal boilerplate.</p>
+      <h2>Item 4A. Risk Factors</h2><p>TWENTYF_RISK_TEXT</p>
+      <h2>Note 4. Segment Information</h2><p>EUV systems and DUV systems.</p>
+    </body></html>
+    """
+    clean_20f = filing_text.extract_clean_narrative(sample_20f_html, "20-F")
+    check("Filing text 20-F: Item 4 Information on the Company + footnote, stripped/capped",
+          "ASML designs lithography systems" in clean_20f
+          and "Note 4. Segment Information" in clean_20f
+          and "EUV systems and DUV systems" in clean_20f
+          and "TWENTYF_TABLE_ONLY" not in clean_20f
+          and "Available Information" not in clean_20f
+          and "TWENTYF_RISK_TEXT" not in clean_20f
+          and len(clean_20f) <= filing_text.MAX_NARRATIVE_CHARS
+          and "  " not in clean_20f,
+          clean_20f[:400])
+    long_narrative = filing_text.cap_narrative_text(
+        ("Sentence about products. " * 1200), 14_000
+    )
+    check("Filing text cap ~14,000 chars cleanly",
+          0 < len(long_narrative) <= 14_000
+          and not long_narrative.endswith("produc")
+          and long_narrative.startswith("Sentence about products."),
+          f"len={len(long_narrative)}")
+    class FakeFiling:
+        def __init__(self, accession, filed, html, period=None, form="10-K"):
+            self.accession_no = accession
+            self.filing_date = filed
+            self.period_of_report = period or date(2025, 11, 2)
+            self.html_value = html
+            self.form = form
+        def html(self):
+            return self.html_value
+    class FakeCompany:
+        def __init__(self, ticker):
+            self.ticker = ticker
+        def get_filings(self, form=None):
+            if self.ticker == "ASML":
+                return [
+                    FakeFiling("000ASML-OLD", date(2024, 3, 1), sample_20f_html,
+                               date(2024, 12, 31), "20-F"),
+                    FakeFiling("000ASML-NEW", date(2025, 3, 5), sample_20f_html,
+                               date(2025, 12, 31), "20-F"),
+                ]
+            return [
+                FakeFiling("000AVGO-NEW", date(2025, 12, 18), sample_10k_html,
+                           date(2025, 11, 2), "10-K"),
+                FakeFiling("000AVGO-OLD", date(2024, 12, 20), sample_10k_html,
+                           date(2024, 11, 3), "10-K"),
+            ]
+    meta_conn = sqlite3.connect(":memory:")
+    meta_conn.row_factory = sqlite3.Row
+    meta_conn.executescript("""
+        CREATE TABLE companies (ticker TEXT, security_type TEXT);
+        CREATE TABLE sec_filings (
+            ticker TEXT, form_type TEXT, accession_number TEXT,
+            filed_date TEXT, period_end_date TEXT
+        );
+        INSERT INTO companies VALUES ('AVGO', 'US');
+        INSERT INTO companies VALUES ('ASML', 'ADR');
+        INSERT INTO sec_filings VALUES
+            ('AVGO', '10-K', '000AVGO-NEW', '2025-12-18', '2025-11-02'),
+            ('AVGO', '10-K', '000AVGO-OLD', '2024-12-20', '2024-11-03'),
+            ('ASML', '20-F', '000ASML-NEW', '2025-03-05', '2025-12-31');
+    """)
+    avgo_form = filing_text.annual_form_type_for_ticker("AVGO", meta_conn)
+    asml_form = filing_text.annual_form_type_for_ticker("ASML", meta_conn)
+    avgo_meta = filing_text.get_latest_annual_filing_metadata("AVGO", meta_conn)
+    fetched_avgo = filing_text.fetch_latest_annual_filing(
+        "AVGO", conn=meta_conn, company_factory=FakeCompany
+    )
+    fetched_asml = filing_text.fetch_latest_annual_filing(
+        "ASML", conn=meta_conn, company_factory=FakeCompany
+    )
+    meta_conn.close()
+    check("Filing fetch: 10-K US / 20-F ADR, latest filing picked, mocked edgartools HTML",
+          avgo_form == "10-K" and asml_form == "20-F"
+          and avgo_meta["accession_number"] == "000AVGO-NEW"
+          and avgo_meta["form_type"] == "10-K"
+          and fetched_avgo["form_type"] == "10-K"
+          and fetched_avgo["accession_number"] == "000AVGO-NEW"
+          and fetched_avgo["filing_date"] == "2025-12-18"
+          and "Hyperion AI accelerators" in fetched_avgo["narrative_text"]
+          and fetched_asml["form_type"] == "20-F"
+          and fetched_asml["accession_number"] == "000ASML-NEW"
+          and "ASML designs lithography systems" in fetched_asml["narrative_text"],
+          str((avgo_form, asml_form, avgo_meta, fetched_avgo.get("accession_number"),
+               fetched_asml.get("form_type"))))
+    cat_conn = sqlite3.connect(":memory:")
+    cat_conn.row_factory = sqlite3.Row
+    cat_conn.executescript("""
+        CREATE TABLE revenue_segments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ticker TEXT, fiscal_year INTEGER,
+            period_end TEXT, period_type TEXT, dimension_type TEXT,
+            segment_name TEXT, revenue REAL, source_tag TEXT
+        );
+        INSERT INTO revenue_segments
+            (ticker, fiscal_year, period_end, period_type, dimension_type, segment_name, revenue)
+        VALUES
+            ('AVGO', 2025, '2025-11-02', 'FY', 'PRODUCT_SERVICE', 'Hyperion', 12000),
+            ('AVGO', 2025, '2025-11-02', 'FY', 'PRODUCT_SERVICE', 'Tomahawk', 8000),
+            ('AVGO', 2025, '2025-11-02', 'FY', 'SEGMENT', 'Semiconductor Solutions', 36000),
+            ('AVGO', 2025, '2025-11-02', 'FY', 'SEGMENT', 'Infrastructure Software', 27000),
+            ('AVGO', 2025, '2025-11-02', 'FY', 'SEGMENT', 'Total Segments', 63000);
+    """)
+    categories = product_summary.get_revenue_segment_categories("AVGO", conn=cat_conn)
+    cat_conn.close()
+    check("Product summary categories: exact Product/Service & Segment names from revenue_segments",
+          categories["PRODUCT_SERVICE"] == ["Hyperion", "Tomahawk"]
+          and categories["SEGMENT"] == ["Semiconductor Solutions", "Infrastructure Software"],
+          str(categories))
+    think_payload = (
+        "<think>internal reasoning should be stripped</think>\n```json\n"
+        + pd.Series({
+            "Hyperion": ["ชิป AI accelerator สำหรับศูนย์ข้อมูล", "ใช้ในสถาปัตยกรรมเครือข่ายความเร็วสูง"],
+            "Tomahawk": ["สวิตช์ Ethernet สำหรับศูนย์ข้อมูล", "รองรับแบนด์วิดธ์สูง"],
+            "Semiconductor Solutions": ["กลุ่มชิปกำหนดเองและสวิตช์เครือข่าย", "รวมผลิตภัณฑ์ Hyperion และ Tomahawk"],
+            "Infrastructure Software": ["ซอฟต์แวร์ VMware Cloud Foundation", "ซอฟต์แวร์เมนเฟรม"],
+        }).to_json(force_ascii=False)
+        + "\n```"
+    )
+    class FakeHttpResponse:
+        def __init__(self, payload, status=200):
+            self.payload = payload
+            self.status_code = status
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+        def json(self):
+            return self.payload
+    captured_posts = []
+    def fake_post(url, json=None, timeout=None):
+        captured_posts.append((url, json))
+        return FakeHttpResponse({
+            "choices": [{"message": {"content": think_payload}}]
+        })
+    with tempfile.TemporaryDirectory() as tmp:
+        cache_file = Path(tmp) / "product_descriptions_cache.json"
+        with mock.patch.object(product_summary.requests, "post", side_effect=fake_post):
+            summary_result = product_summary.summarize_filing_products(
+                "AVGO", fetched_avgo["narrative_text"], categories,
+                accession_number="000AVGO-NEW", filing_date="2025-12-18",
+                form_type="10-K", cache_path=cache_file,
+                llm_info={
+                    "provider": "lmstudio",
+                    "base_url": "http://localhost:1234/v1",
+                    "model": "qwen/qwen3.5-9b",
+                },
+            )
+        cached_record = product_summary.load_cached_summary(
+            "AVGO", "000AVGO-NEW", path=cache_file
+        )
+        cached_miss = product_summary.load_cached_summary(
+            "AVGO", "MISSING-ACCESSION", path=cache_file
+        )
+        cache_raw = cache_file.read_text(encoding="utf-8") if cache_file.exists() else ""
+        check("Product summary: strict JSON parse, <think> stripped, cache hit/miss persisted",
+              summary_result["ok"]
+              and cached_record is not None
+              and cached_record["model"] == "qwen/qwen3.5-9b"
+              and cached_record["model_name"] == "qwen/qwen3.5-9b"
+              and cached_record["filing_date"] == "2025-12-18"
+              and cached_record["form_type"] == "10-K"
+              and cached_record["summaries"]["PRODUCT_SERVICE"]["Hyperion"][0]
+              == "ชิป AI accelerator สำหรับศูนย์ข้อมูล"
+              and len(cached_record["summaries"]["SEGMENT"]["Infrastructure Software"]) == 2
+              and cached_miss is None
+              and "internal reasoning" not in cache_raw
+              and "internal reasoning" not in str(cached_record)
+              and "final JSON" not in str(cached_record)
+              and len(captured_posts) == 1
+              and "Hyperion" in captured_posts[0][1]["messages"][1]["content"],
+              str((summary_result, cached_record, cache_raw[:200])))
+    get_calls = []
+    def fake_models_get(url, timeout=None):
+        get_calls.append(url)
+        if url == "http://localhost:1234/v1/models":
+            return FakeHttpResponse({"data": [
+                {"id": "meta-llama/llama-3.3-70b-instruct", "state": "loaded",
+                 "size_gb": 40},
+                {"id": "google/gemma-4-12b-qat", "state": "loaded",
+                 "size_gb": 12},
+                {"id": "qwen/qwen3.5-9b", "state": "loaded", "size_gb": 9},
+            ]})
+        raise ConnectionError("offline")
+    with mock.patch.dict(os.environ, {
+        "LMSTUDIO_BASE_URL": "http://localhost:1234/v1",
+        "OLLAMA_BASE_URL": "http://localhost:11434",
+    }, clear=False), mock.patch.object(
+        product_summary.requests, "get", side_effect=fake_models_get
+    ):
+        detected = product_summary.detect_local_llm(timeout=0.01)
+    selected_entry = product_summary.select_preferred_model([
+        {"id": "heavy/model-70b", "size_gb": 45},
+        {"id": "google/gemma-4-12b-qat", "size_gb": 12},
+        {"id": "small/other-7b", "size_gb": 7},
+    ])
+    check("Local LLM detect/model selection: prefer qwen3.5-9b/gemma-4-12b over >30GB heavy",
+          detected is not None
+          and detected["provider"] == "lmstudio"
+          and detected["model"] == "qwen/qwen3.5-9b"
+          and "meta-llama/llama-3.3-70b-instruct" in detected["models"]
+          and selected_entry is not None
+          and selected_entry["id"] == "google/gemma-4-12b-qat",
+          str((detected, selected_entry)))
+    def fake_ollama_get(url, timeout=None):
+        if "1234" in url:
+            raise ConnectionError("lmstudio down")
+        if url.endswith("/v1/models"):
+            return FakeHttpResponse({}, status=404)
+        if url.endswith("/api/tags"):
+            return FakeHttpResponse({"models": [
+                {"name": "llama3:70b", "size": 40 * 1024 ** 3},
+                {"name": "google/gemma-4-12b-qat", "size": 12 * 1024 ** 3},
+            ]})
+        raise ConnectionError("not found")
+    with mock.patch.dict(os.environ, {
+        "LMSTUDIO_BASE_URL": "http://localhost:1234/v1",
+        "OLLAMA_BASE_URL": "http://localhost:11434",
+    }, clear=False), mock.patch.object(
+        product_summary.requests, "get", side_effect=fake_ollama_get
+    ):
+        detected_ollama = product_summary.detect_local_llm(timeout=0.01)
+    with mock.patch.dict(os.environ, {
+        "LMSTUDIO_BASE_URL": "http://localhost:1234/v1",
+        "OLLAMA_BASE_URL": "http://localhost:11434",
+    }, clear=False), mock.patch.object(
+        product_summary.requests, "get",
+        side_effect=ConnectionError("no local server")
+    ):
+        detected_offline = product_summary.detect_local_llm(timeout=0.01)
+    check("Local LLM detect: Ollama fallback /api/tags + graceful offline None",
+          detected_ollama is not None
+          and detected_ollama["provider"] == "ollama"
+          and detected_ollama["model"] == "google/gemma-4-12b-qat"
+          and detected_offline is None,
+          str((detected_ollama, detected_offline)))
+    sample_cache_record = {
+        "ticker": "AVGO",
+        "accession_number": "000AVGO-NEW",
+        "filing_date": "2025-12-18",
+        "form_type": "10-K",
+        "model": "qwen/qwen3.5-9b",
+        "categories": categories,
+        "summaries": {
+            "PRODUCT_SERVICE": {
+                "Hyperion": ["ชิป AI accelerator", "ใช้ในศูนย์ข้อมูล"],
+                "Tomahawk": ["สวิตช์ Ethernet"],
+            },
+            "SEGMENT": {
+                "Semiconductor Solutions": ["ชิปและสวิตช์"],
+                "Infrastructure Software": ["VMware Cloud Foundation"],
+            },
+        },
+    }
+    captured_desc_md, captured_desc_caption, captured_desc_buttons = [], [], []
+    with (
+        mock.patch.object(app, "load_latest_annual_filing_metadata",
+                           return_value={"accession_number": "000AVGO-NEW",
+                                         "form_type": "10-K",
+                                         "filed_date": "2025-12-18"}),
+        mock.patch.object(product_summary, "load_cached_summary",
+                           return_value=sample_cache_record),
+        mock.patch.object(product_summary, "detect_local_llm",
+                           side_effect=AssertionError("cached path must not detect LLM")),
+        mock.patch.object(
+            app.st, "markdown",
+            side_effect=lambda *a, **k: captured_desc_md.append(a)),
+        mock.patch.object(
+            app.st, "caption",
+            side_effect=lambda *a, **k: captured_desc_caption.append(a)),
+        mock.patch.object(
+            app.st, "button",
+            side_effect=lambda *a, **k: (captured_desc_buttons.append((a, k)) or False)),
+        mock.patch.object(app.st, "info"),
+    ):
+        app.render_product_descriptions("AVGO")
+    desc_md_text = " ".join(str(arg) for args in captured_desc_md for arg in args)
+    desc_caption_text = " ".join(str(arg) for args in captured_desc_caption for arg in args)
+    check("Product descriptions UI cached: grouped bullets + source badge + update button offline",
+          app.PRODUCT_DESCRIPTION_HEADING in desc_md_text
+          and "Product / Service" in desc_md_text
+          and "Business Segments" in desc_md_text
+          and "Hyperion" in desc_md_text
+          and "ชิป AI accelerator" in desc_md_text
+          and "Infrastructure Software" in desc_md_text
+          and "อ้างอิงจาก 10-K / 20-F · สรุปด้วย Local AI" in desc_caption_text
+          and any(call[0] and call[0][0] == "อัปเดตคำอธิบาย (Local AI)"
+                  for call in captured_desc_buttons),
+          str((desc_md_text[:400], desc_caption_text, captured_desc_buttons)))
+    uncached_md, uncached_info, uncached_buttons = [], [], []
+    with (
+        mock.patch.object(app, "load_latest_annual_filing_metadata",
+                           return_value={"accession_number": "000AVGO-NEW",
+                                         "form_type": "10-K",
+                                         "filed_date": "2025-12-18"}),
+        mock.patch.object(product_summary, "load_cached_summary", return_value=None),
+        mock.patch.object(product_summary, "detect_local_llm", return_value=None),
+        mock.patch.object(
+            app.st, "markdown",
+            side_effect=lambda *a, **k: uncached_md.append(a)),
+        mock.patch.object(app.st, "caption"),
+        mock.patch.object(
+            app.st, "button",
+            side_effect=lambda *a, **k: (uncached_buttons.append((a, k)) or False)),
+        mock.patch.object(
+            app.st, "info",
+            side_effect=lambda *a, **k: uncached_info.append(a)),
+    ):
+        app.render_product_descriptions("AVGO")
+    check("Product descriptions UI uncached: generate button + clear offline message, no error",
+          app.PRODUCT_DESCRIPTION_HEADING in " ".join(
+              str(arg) for args in uncached_md for arg in args)
+          and any(call[0] and call[0][0] == "สรุปสินค้าจากรายงาน 10-K / 20-F (Local AI)"
+                  for call in uncached_buttons)
+          and any("LM Studio" in str(msg) and "Ollama" in str(msg)
+                  for args in uncached_info for msg in args),
+          str((uncached_buttons, uncached_info)))
 
     # ----------------------------------------------- saved assumptions CRUD
     with tempfile.TemporaryDirectory() as tmp:
@@ -2671,6 +3032,7 @@ def main() -> int:
         check("Revenue deep dive: sections 1–6 เรียงตามลำดับ",
               all(label in revenue_text for label in
                   ("สัดส่วนโครงสร้างรายได้ล่าสุด",
+                   "รายละเอียดสินค้าและบริการในแต่ละกลุ่ม (จากรายงาน 10-K / 20-F)",
                    "โครงสร้างรายได้แยกตามสินค้าและบริการ",
                    "โครงสร้างรายได้แยกตามสายธุรกิจ",
                    "กำไรจากการดำเนินงานและมาร์จิ้นแยกตามสายธุรกิจ (Segment Operating Income & Margin)",
@@ -2678,6 +3040,11 @@ def main() -> int:
                    "ตารางเปรียบเทียบยอดขายและมาร์จิ้นรายกลุ่ม",
                    "ตัวชี้วัดเชิงปริมาณรายกลุ่ม")),
               revenue_text[:1000])
+        check("Revenue deep dive: Product descriptions อยู่ใต้ Section 1 ก่อน Section 2",
+              revenue_text.index("1. สัดส่วนโครงสร้างรายได้ล่าสุด (Revenue Mix)")
+              < revenue_text.index("รายละเอียดสินค้าและบริการในแต่ละกลุ่ม (จากรายงาน 10-K / 20-F)")
+              < revenue_text.index("2. โครงสร้างรายได้แยกตามสินค้าและบริการ (Product / Service)"),
+              revenue_text[:1200])
         check("Revenue deep dive: Segment Operating Income & Margin อยู่หลัง Section 3 ก่อน Section 4",
               revenue_text.index("3. โครงสร้างรายได้แยกตามสายธุรกิจ (Business Segments)")
               < revenue_text.index("กำไรจากการดำเนินงานและมาร์จิ้นแยกตามสายธุรกิจ (Segment Operating Income & Margin)")
