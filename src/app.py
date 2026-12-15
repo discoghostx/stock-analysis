@@ -1068,6 +1068,7 @@ def load_dual_series(ticker: str, statement_type: str, view: str,
             ("Revenue", "revenue"),
             ("Gross Profit", "gross_profit"),
             ("Operating Income", "operating_income"),
+            ("Pretax Income", "pretax_income"),
             ("Net Income", "net_income"),
         ):
             left[label] = [((value("IS", item, period) or 0) / 1_000_000.0)
@@ -1107,7 +1108,7 @@ def load_dual_series(ticker: str, statement_type: str, view: str,
         for label, item in (
             ("Total Assets", "total_assets"),
             ("Total Liabilities", "total_liabilities"),
-            ("Stockholders' Equity", "total_equity"),
+            ("Total Equity", "total_equity"),
         ):
             left[label] = [((value("BS", item, period) or 0) / 1_000_000.0)
                            if value("BS", item, period) is not None else None
@@ -1115,6 +1116,8 @@ def load_dual_series(ticker: str, statement_type: str, view: str,
 
         cash_values = []
         debt_values = []
+        cash_usd_values = []
+        debt_usd_values = []
         de_values = []
         for period in dates:
             cash = local_value("BS", "cash_and_equivalents", period)
@@ -1128,9 +1131,24 @@ def load_dual_series(ticker: str, statement_type: str, view: str,
                 equity = value("BS", "total_equity", period)
             cash_values.append(cash / 1_000_000.0 if cash is not None else None)
             debt_values.append(debt / 1_000_000.0 if debt is not None else None)
+            cash_usd = value("BS", "cash_and_equivalents", period)
+            short_usd = value("BS", "short_term_debt", period)
+            long_usd = value("BS", "long_term_debt", period)
+            debt_usd = None
+            if short_usd is not None or long_usd is not None:
+                debt_usd = (short_usd or 0.0) + (long_usd or 0.0)
+            cash_usd_values.append(
+                cash_usd / 1_000_000.0 if cash_usd is not None else None
+            )
+            debt_usd_values.append(
+                debt_usd / 1_000_000.0 if debt_usd is not None else None
+            )
             de_values.append(_safe_ratio(debt, equity, 100) if debt is not None else None)
         cash_debt["Cash & Equivalents"] = cash_values
         cash_debt["Total Debt"] = debt_values
+        # Canonical main Balance Sheet chart: exact 5-series left-to-right order.
+        left["Cash & Equivalents"] = cash_usd_values
+        left["Total Debt"] = debt_usd_values
         debt_equity["Debt-to-Equity (%)"] = de_values
         right["Cash & Equivalents"] = cash_values
         right["Total Debt"] = debt_values
@@ -1138,9 +1156,11 @@ def load_dual_series(ticker: str, statement_type: str, view: str,
 
     else:  # CF
         for label, item in (
-            ("Operating Cash Flow (OCF)", "ocf"),
+            ("Operating Cash Flow", "ocf"),
+            ("Free Cash Flow", "fcf"),
             ("CapEx", "capex"),
-            ("Free Cash Flow (FCF)", "fcf"),
+            ("Investing Cash Flow", "investing_cash_flow"),
+            ("Financing Cash Flow", "financing_cash_flow"),
         ):
             left[label] = [((value("CF", item, period) or 0) / 1_000_000.0)
                            if value("CF", item, period) is not None else None
@@ -2102,14 +2122,98 @@ def _range_control(label: str, options, default: str, key: str,
     )
 
 
-def _draw_chart(frame: pd.DataFrame, chart_type: str) -> None:
+STATEMENT_CHART_COLORS = {
+    "Revenue": "#38BDF8",
+    "Gross Profit": "#22C55E",
+    "Operating Income": "#F59E0B",
+    "Pretax Income": "#A855F7",
+    "Net Income": "#EF4444",
+    "Gross Margin (%)": "#22C55E",
+    "Operating Margin (%)": "#F59E0B",
+    "Net Margin (%)": "#EF4444",
+    "Total Assets": "#38BDF8",
+    "Total Liabilities": "#F59E0B",
+    "Total Equity": "#22C55E",
+    "Cash & Equivalents": "#A855F7",
+    "Total Debt": "#EF4444",
+    "Operating Cash Flow": "#38BDF8",
+    "Free Cash Flow": "#22C55E",
+    "CapEx": "#F59E0B",
+    "Investing Cash Flow": "#A855F7",
+    "Financing Cash Flow": "#EF4444",
+}
+
+
+def build_statement_chart_figure(
+    frame: pd.DataFrame,
+    chart_type: str,
+    colors: dict[str, str] | None = None,
+    height: int = 280,
+) -> go.Figure:
+    """Build statement chart with exact series order, colors, and visible legend."""
+    palette = colors or STATEMENT_CHART_COLORS
+    color_cycle = ["#38BDF8", "#22C55E", "#F59E0B", "#A855F7", "#EF4444"]
+    figure = go.Figure()
+    series_columns = list(frame.columns)
+    for position, column in enumerate(series_columns):
+        color = palette.get(column, color_cycle[position % len(color_cycle)])
+        values = frame[column].tolist()
+        if chart_type == "กราฟแท่ง":
+            figure.add_trace(go.Bar(
+                x=[str(value) for value in frame.index],
+                y=values,
+                name=column,
+                legendgroup=column,
+                marker_color=color,
+            ))
+        else:
+            figure.add_trace(go.Scatter(
+                x=[str(value) for value in frame.index],
+                y=values,
+                name=column,
+                legendgroup=column,
+                mode="lines+markers",
+                line={"color": color, "width": 2.5},
+                marker={"color": color, "size": 5},
+            ))
+    figure.update_layout(
+        showlegend=True,
+        legend={
+            "orientation": "h",
+            "yanchor": "bottom",
+            "y": 1.02,
+            "xanchor": "left",
+            "x": 0,
+            "traceorder": "normal",
+            "bgcolor": "rgba(0,0,0,0)",
+        },
+        barmode="group",
+        height=height,
+        margin={"l": 8, "r": 8, "t": 36, "b": 8},
+        xaxis={
+            "type": "category",
+            "categoryorder": "array",
+            "categoryarray": [str(value) for value in frame.index],
+            "automargin": True,
+        },
+        yaxis={"automargin": True},
+        hovermode="x unified",
+    )
+    return figure
+
+
+def _draw_chart(frame: pd.DataFrame, chart_type: str,
+                colors: dict[str, str] | None = None,
+                height: int = 260) -> None:
     if frame.empty or frame.dropna(how="all").empty:
         st.info("ยังไม่พอข้อมูลสำหรับกราฟ")
         return
-    if chart_type == "กราฟแท่ง":
-        st.bar_chart(frame, height=260, stack=False, use_container_width=True)
-    else:
-        st.line_chart(frame, height=260, use_container_width=True)
+    figure = build_statement_chart_figure(
+        frame, chart_type, colors=colors, height=height
+    )
+    st.plotly_chart(
+        figure, use_container_width=True, config={"displayModeBar": False}
+    )
 
 
 def render_statement_section(data: dict, empty_message: str,
@@ -2131,22 +2235,20 @@ def render_dual_charts(ticker: str, statement_type: str, view: str,
                        years: int | None, quarters: int | None,
                        chart_type: str) -> None:
     series = load_dual_series(ticker, statement_type, view, years, quarters)
+    # Every statement starts with the USD Millions main chart directly under
+    # the main table. IS also renders the % Margin chart with matching colors.
     st.markdown("**USD Millions**")
-    _draw_chart(series["left"], chart_type)
+    _draw_chart(
+        series["left"], chart_type,
+        colors=STATEMENT_CHART_COLORS, height=280,
+    )
 
     if statement_type == "IS":
         st.markdown("**% Margin**")
-        _draw_chart(series["margin"], chart_type)
-        st.markdown("**Diluted EPS**")
-        _draw_chart(series["eps"], chart_type)
-    elif statement_type == "BS":
-        st.markdown(f"**{series['cash_debt_heading']}**")
-        _draw_chart(series["cash_debt"], chart_type)
-        st.markdown("**% Ratio**")
-        _draw_chart(series["debt_equity"], chart_type)
-    else:
-        st.markdown("**% Ratio**")
-        _draw_chart(series["right"], chart_type)
+        _draw_chart(
+            series["margin"], chart_type,
+            colors=STATEMENT_CHART_COLORS, height=280,
+        )
 
 
 def _metric_value(value) -> float | None:
@@ -2410,6 +2512,7 @@ def render_dividends_buybacks_vs_fcf(ticker: str, chart_type: str) -> None:
         f"ช่วงเวลารายปี: {annual_label} (ซิงก์กับตัวเลือกช่วงเวลารายปีของงบการเงิน)"
     )
     render_payout_section(ticker, years, chart_type)
+    render_share_trend(ticker)
 
 
 BS_SUPPLEMENTAL_ROWS = (
@@ -3032,6 +3135,8 @@ def render_supplemental_non_gaap(ticker: str, view: str = "annual",
                                  years: int | None = None,
                                  quarters: int | None = None) -> None:
     title = "ข้อมูลเสริมและตัวเลขปรับปรุง (Supplemental & Non-GAAP)"
+    if view == "quarterly":
+        title += " — รายไตรมาส"
     st.markdown("---")
     st.markdown(f"**{title}**")
     st.caption(
@@ -3066,16 +3171,16 @@ def render_statement_pair(ticker: str, statement_type: str, title: str,
         df = df.loc[:, ~df.columns.duplicated(keep="last")]
         annual["table"] = df
     render_statement_section(annual, "ไม่พบงบรายปีในช่วงเวลาที่เลือก")
-    if statement_type == "IS":
-        render_net_income_bridge(ticker, view="annual", years=annual_years)
-    if statement_type == "BS":
-        render_balance_sheet_supplemental(ticker, view="annual", years=annual_years)
-    if statement_type == "CF":
-        render_cash_flow_supplemental(ticker, view="annual", years=annual_years)
     if annual["has_data"]:
         render_dual_charts(ticker, statement_type, "annual", annual_years, None, chart_type)
-        if statement_type == "CF":
-            render_share_trend(ticker)
+    # 3-tier layout: main table -> primary chart(s) -> supplemental/bridge tables.
+    if statement_type == "IS":
+        render_net_income_bridge(ticker, view="annual", years=annual_years)
+        render_supplemental_non_gaap(ticker, view="annual", years=annual_years)
+    elif statement_type == "BS":
+        render_balance_sheet_supplemental(ticker, view="annual", years=annual_years)
+    elif statement_type == "CF":
+        render_cash_flow_supplemental(ticker, view="annual", years=annual_years)
 
     st.markdown("")
     quarter_label = _range_control(
@@ -3098,16 +3203,19 @@ def render_statement_pair(ticker: str, statement_type: str, title: str,
             st.info(_sixk_note(ticker))
         render_statement_section(quarterly, "ไม่พบงบรายไตรมาสในช่วงเวลาที่เลือก",
                                  show_warnings=False)
-        if statement_type == "IS":
-            render_net_income_bridge(ticker, view="quarterly", quarters=quarter_count)
-        if statement_type == "BS":
-            render_balance_sheet_supplemental(ticker, view="quarterly", quarters=quarter_count)
-        if statement_type == "CF":
-            render_cash_flow_supplemental(ticker, view="quarterly", quarters=quarter_count)
         render_dual_charts(ticker, statement_type, "quarterly", None,
                            quarter_count, chart_type)
-    if statement_type == "IS":
-        render_supplemental_non_gaap(ticker, view="annual", years=annual_years)
+        # 3-tier layout (quarterly): main table -> charts -> supplemental/bridge.
+        if statement_type == "IS":
+            render_net_income_bridge(ticker, view="quarterly", quarters=quarter_count)
+            render_supplemental_non_gaap(ticker, view="quarterly",
+                                         quarters=quarter_count)
+        elif statement_type == "BS":
+            render_balance_sheet_supplemental(ticker, view="quarterly",
+                                              quarters=quarter_count)
+        elif statement_type == "CF":
+            render_cash_flow_supplemental(ticker, view="quarterly",
+                                          quarters=quarter_count)
     st.divider()
 
 

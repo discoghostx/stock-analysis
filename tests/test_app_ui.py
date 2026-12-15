@@ -543,8 +543,10 @@ def main() -> int:
           and "render_supplemental_non_gaap" in ui_source
           and "ไม่ถูกใช้ใน DCF / P/E / Graham" in ui_source
           and "render_net_income_bridge" in ui_source
+          and ui_source.index("render_net_income_bridge(ticker, view=\"annual\"")
+          < ui_source.index("render_supplemental_non_gaap(ticker, view=\"annual\"")
           and ui_source.index("render_net_income_bridge(ticker, view=\"quarterly\"")
-          < ui_source.index("render_supplemental_non_gaap(ticker, view=\"annual\""),
+          < ui_source.index("render_supplemental_non_gaap(ticker, view=\"quarterly\""),
           str(supplemental_avgo["table"].shape))
     check("Supplemental & Non-GAAP: prototype never feeds valuation math",
           "non_gaap_prototype" not in calc_source
@@ -1083,11 +1085,11 @@ def main() -> int:
     check("safe ratio: NULL → None", app._safe_ratio(None, 10) is None)
     check("safe ratio: หารด้วย 0 → None", app._safe_ratio(10, 0) is None)
     dual_is = app.load_dual_series("AVGO", "IS", "annual", 10, None)
-    check("dual IS: ลำดับ Revenue→Gross Profit→Operating Income→Net Income",
+    check("dual IS: exact 5-series order Revenue→Gross Profit→Operating Income→Pretax Income→Net Income",
           list(dual_is["left"].columns) ==
-          ["Revenue", "Gross Profit", "Operating Income", "Net Income"],
+          ["Revenue", "Gross Profit", "Operating Income", "Pretax Income", "Net Income"],
           str(list(dual_is["left"].columns)))
-    check("dual IS: % Margin + Diluted EPS แยกกราฟ",
+    check("dual IS: % Margin exact 3-series order + Diluted EPS data preserved",
           list(dual_is["margin"].columns) ==
           ["Gross Margin (%)", "Operating Margin (%)", "Net Margin (%)"]
           and list(dual_is["eps"].columns) == ["Diluted EPS (USD)"],
@@ -1095,11 +1097,12 @@ def main() -> int:
     check("dual IS: margin อยู่ในช่วง -100..100%",
           dual_is["margin"].stack().dropna().between(-100, 100).all())
     dual_bs = app.load_dual_series("AVGO", "BS", "annual", 10, None)
-    check("dual BS: ลำดับ Assets→Liabilities→Stockholders' Equity",
+    check("dual BS: exact 5-series order Assets→Liabilities→Equity→Cash→Debt",
           list(dual_bs["left"].columns) ==
-          ["Total Assets", "Total Liabilities", "Stockholders' Equity"],
+          ["Total Assets", "Total Liabilities", "Total Equity",
+           "Cash & Equivalents", "Total Debt"],
           str(list(dual_bs["left"].columns)))
-    check("dual BS: Cash/Debt หน่วยเงิน + Debt-to-Equity (%)",
+    check("dual BS: Cash/Debt และ Debt-to-Equity data เดิมยังอยู่",
           list(dual_bs["cash_debt"].columns) == ["Cash & Equivalents", "Total Debt"]
           and list(dual_bs["debt_equity"].columns) == ["Debt-to-Equity (%)"]
           and dual_bs["cash_debt_heading"] == "USD Millions",
@@ -1108,14 +1111,59 @@ def main() -> int:
           app.load_dual_series("TSM", "BS", "annual", 10, None)["cash_debt_heading"]
           == "TWD Millions")
     dual_cf = app.load_dual_series("AVGO", "CF", "annual", 10, None)
-    check("dual CF: OCF→CapEx→FCF + Dividends/Buybacks/FCF",
+    check("dual CF: exact 5-series order OCF→FCF→CapEx→Investing→Financing",
           list(dual_cf["left"].columns) ==
-          ["Operating Cash Flow (OCF)", "CapEx", "Free Cash Flow (FCF)"]
+          ["Operating Cash Flow", "Free Cash Flow", "CapEx",
+           "Investing Cash Flow", "Financing Cash Flow"]
           and list(dual_cf["shareholder"].columns) ==
           ["Dividends Paid", "Buybacks", "Free Cash Flow (FCF)"]
           and {"FCF Margin (%)", "FCF Conversion (%)"} <= set(dual_cf["right"].columns)
           and "Net Income" in dual_cf["payout"].columns,
           f"{list(dual_cf['left'].columns)} | {list(dual_cf['shareholder'].columns)}")
+    # Chart builder: exact trace order, visible legend, matching palette (annual + quarterly)
+    is_colors = app.STATEMENT_CHART_COLORS
+    for view, kw in (("annual", {"years": 10}), ("quarterly", {"quarters": 4})):
+        is_data = app.load_dual_series("AVGO", "IS", view, **kw)
+        is_bar = app.build_statement_chart_figure(
+            is_data["left"], "กราฟแท่ง", colors=is_colors
+        )
+        is_margin = app.build_statement_chart_figure(
+            is_data["margin"], "กราฟเส้น", colors=is_colors
+        )
+        bar_colors = {trace.name: trace.marker.color for trace in is_bar.data}
+        margin_colors = {trace.name: trace.line.color for trace in is_margin.data}
+        check(f"IS {view}: Chart 1/2 exact trace order + visible legend + matching palette",
+              [trace.name for trace in is_bar.data]
+              == ["Revenue", "Gross Profit", "Operating Income",
+                  "Pretax Income", "Net Income"]
+              and [trace.name for trace in is_margin.data]
+              == ["Gross Margin (%)", "Operating Margin (%)", "Net Margin (%)"]
+              and bool(is_bar.layout.showlegend)
+              and bool(is_margin.layout.showlegend)
+              and is_bar.layout.legend.traceorder == "normal"
+              and margin_colors["Gross Margin (%)"] == bar_colors["Gross Profit"]
+              and margin_colors["Operating Margin (%)"] == bar_colors["Operating Income"]
+              and margin_colors["Net Margin (%)"] == bar_colors["Net Income"],
+              f"{[t.name for t in is_bar.data]} | {margin_colors}")
+        bs_data = app.load_dual_series("AVGO", "BS", view, **kw)
+        bs_figure = app.build_statement_chart_figure(
+            bs_data["left"], "กราฟแท่ง", colors=is_colors
+        )
+        check(f"BS {view}: main chart exact 5-series order",
+              [trace.name for trace in bs_figure.data]
+              == ["Total Assets", "Total Liabilities", "Total Equity",
+                  "Cash & Equivalents", "Total Debt"]
+              and bool(bs_figure.layout.showlegend),
+              str([trace.name for trace in bs_figure.data]))
+        cf_data = app.load_dual_series("AVGO", "CF", view, **kw)
+        cf_figure = app.build_statement_chart_figure(
+            cf_data["left"], "กราฟแท่ง", colors=is_colors
+        )
+        check(f"CF {view}: main chart exact 5-series order",
+              [trace.name for trace in cf_figure.data]
+              == ["Operating Cash Flow", "Free Cash Flow", "CapEx",
+                  "Investing Cash Flow", "Financing Cash Flow"],
+              str([trace.name for trace in cf_figure.data]))
 
     # ------------------------------------------- check_sec_updates (mocked)
     class FakeFiling:
@@ -2861,13 +2909,78 @@ def main() -> int:
         check("กราฟงบการเงิน: หัวข้อ USD Millions",
               any("USD Millions" in value for value in markdown_values),
               str(markdown_values[:8]))
-        check("กราฟงบการเงิน: หัวข้อ % Ratio",
-              any("% Ratio" in value for value in markdown_values),
-              str(markdown_values[:8]))
-        check("กราฟงบการเงิน: หัวข้อ % Margin + Diluted EPS",
-              any("% Margin" in value for value in markdown_values)
-              and any("Diluted EPS" in value for value in markdown_values),
-              str([value for value in markdown_values if "Margin" in value or "EPS" in value]))
+        check("กราฟงบการเงิน: USD Millions + % Margin เท่านั้น (ไม่มี % Ratio / EPS chart เกิน)",
+              any("**USD Millions**" in value for value in markdown_values)
+              and any("**% Margin**" in value for value in markdown_values)
+              and not any("**% Ratio**" in value for value in markdown_values)
+              and not any("**Diluted EPS**" in value for value in markdown_values),
+              str([value for value in markdown_values
+                   if "Margin" in value or "EPS" in value or "Ratio" in value]))
+        def _markdown_section(values, start_marker, end_marker):
+            start = next(i for i, value in enumerate(values) if start_marker in value)
+            end = next(i for i, value in enumerate(values[start + 1:], start + 1)
+                       if end_marker in value)
+            return values[start:end]
+        def _layout_sequence(section, patterns):
+            sequence = []
+            for value in section:
+                text = str(value)
+                for tag, pattern in patterns:
+                    if pattern in text:
+                        sequence.append(tag)
+                        break
+            return sequence
+        is_md = _markdown_section(markdown_values, "#### • งบกำไรขาดทุน", "#### • งบดุล")
+        is_seq = _layout_sequence(is_md, [
+            ("usd", "**USD Millions**"),
+            ("margin", "**% Margin**"),
+            ("bridge", "GAAP Net Income Bridge"),
+            ("ngaap", "Supplemental & Non-GAAP"),
+        ])
+        check("Layout IS annual+quarterly: table -> Chart1 -> Chart2 -> Bridge -> Supplemental",
+              is_seq == ["usd", "margin", "bridge", "ngaap"] * 2,
+              str(is_seq))
+        bs_md = _markdown_section(markdown_values, "#### • งบดุล", "#### • งบกระแสเงินสด")
+        bs_seq = _layout_sequence(bs_md, [
+            ("usd", "**USD Millions**"),
+            ("supp", "Balance Sheet Supplemental"),
+        ])
+        check("Layout BS annual+quarterly: table -> main chart -> Supplemental",
+              bs_seq == ["usd", "supp"] * 2,
+              str(bs_seq))
+        cf_md = _markdown_section(markdown_values, "#### • งบกระแสเงินสด",
+                                  "#### Dividends + Buybacks vs FCF")
+        cf_seq = _layout_sequence(cf_md, [
+            ("usd", "**USD Millions**"),
+            ("supp", "Cash Flow Supplemental"),
+        ])
+        check("Layout CF annual+quarterly: table -> main chart -> Supplemental (no extra chart)",
+              cf_seq == ["usd", "supp"] * 2
+              and not any("Diluted Shares Trend" in value for value in cf_md),
+              str(cf_seq))
+        pair_layout_src = app_source[
+            app_source.index("def render_statement_pair("):
+            app_source.index("def format_enterprise_value(")
+        ]
+        check("render_statement_pair source: annual+quarterly table < charts < supplemental",
+              pair_layout_src.index("render_statement_section(annual")
+              < pair_layout_src.index('render_dual_charts(ticker, statement_type, "annual"')
+              < pair_layout_src.index('render_net_income_bridge(ticker, view="annual"')
+              < pair_layout_src.index('render_supplemental_non_gaap(ticker, view="annual"')
+              and pair_layout_src.index('render_dual_charts(ticker, statement_type, "annual"')
+              < pair_layout_src.index('render_balance_sheet_supplemental(ticker, view="annual"')
+              and pair_layout_src.index('render_dual_charts(ticker, statement_type, "annual"')
+              < pair_layout_src.index('render_cash_flow_supplemental(ticker, view="annual"')
+              and pair_layout_src.index("render_statement_section(quarterly")
+              < pair_layout_src.index('render_dual_charts(ticker, statement_type, "quarterly"')
+              < pair_layout_src.index('render_net_income_bridge(ticker, view="quarterly"')
+              < pair_layout_src.index('render_supplemental_non_gaap(ticker, view="quarterly"')
+              and pair_layout_src.index('render_dual_charts(ticker, statement_type, "quarterly"')
+              < pair_layout_src.index('render_balance_sheet_supplemental(ticker, view="quarterly"')
+              and pair_layout_src.index('render_dual_charts(ticker, statement_type, "quarterly"')
+              < pair_layout_src.index('render_cash_flow_supplemental(ticker, view="quarterly"')
+              and "render_share_trend(ticker)" not in pair_layout_src,
+              "statement pair layout order")
         check("กราฟ CF: Dividends + Buybacks vs FCF",
               any("Dividends + Buybacks vs FCF" in value for value in markdown_values),
               str([value for value in markdown_values if "Dividends" in value]))
