@@ -2599,6 +2599,237 @@ def compute_fundamental_metrics(ticker: str, capital_model: str, facts) -> tuple
 # ---------------------------------------------------------------------------
 
 
+SEC_ANNUAL_ACCESSION_FORMS = ("10-K", "20-F", "40-F")
+SEC_QUARTERLY_ACCESSION_FORMS = ("10-Q", "6-K")
+
+
+def _filing_accession_number(filing) -> str:
+    value = (
+        getattr(filing, "accession_no", None)
+        or getattr(filing, "accession_number", None)
+        or ""
+    )
+    return str(value or "").strip()
+
+
+def fetch_latest_sec_filing_accessions(
+    ticker: str,
+    conn: sqlite3.Connection | None = None,
+    db_path: str | Path | None = None,
+) -> dict:
+    """Fetch only EDGAR filing metadata (latest annual + quarterly accessions).
+
+    Deliberately does NOT call filing.xbrl()/html()/text() so no heavy XBRL or
+    HTML downloads occur during the Phase 1 up-to-date check.
+    """
+    ticker = str(ticker or "").strip().upper()
+    if not ticker:
+        return {"ok": False, "ticker": ticker, "error": "ticker is required",
+                "latest_accessions": {}}
+    local_conn = conn
+    owns = False
+    try:
+        if local_conn is None:
+            if db_path is not None:
+                local_conn = sqlite3.connect(str(db_path))
+                local_conn.row_factory = sqlite3.Row
+            else:
+                local_conn = get_connection()
+            owns = True
+        try:
+            local_conn.row_factory = sqlite3.Row
+        except Exception:
+            pass
+        row = local_conn.execute(
+            "SELECT security_type FROM companies WHERE upper(ticker)=?",
+            (ticker,),
+        ).fetchone()
+        security_type = str(
+            (row["security_type"] if row is not None else "") or "US"
+        ).strip().upper()
+    except Exception:
+        security_type = "US"
+    finally:
+        if owns and local_conn is not None:
+            try:
+                local_conn.close()
+            except Exception:
+                pass
+    annual_form = ANNUAL_FORMS.get(security_type, "10-K")
+    quarter_form = QUARTER_FORMS.get(security_type, "10-Q")
+    latest: dict[str, str] = {}
+    try:
+        _ensure_identity()
+        _count("edgar")
+        edgar_company = EdgarCompany(ticker)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "ticker": ticker,
+            "security_type": security_type,
+            "error": f"{type(exc).__name__}: {exc}",
+            "latest_accessions": {},
+        }
+    annual_used = annual_form
+    try:
+        filings = _recent_filings(edgar_company, annual_form, 1)
+        accession = _filing_accession_number(filings[0]) if filings else ""
+        if accession:
+            latest[annual_form] = accession
+        else:
+            for candidate in SEC_ANNUAL_ACCESSION_FORMS:
+                if candidate == annual_form:
+                    continue
+                alt = _recent_filings(edgar_company, candidate, 1)
+                alt_accession = _filing_accession_number(alt[0]) if alt else ""
+                if alt_accession:
+                    latest[candidate] = alt_accession
+                    annual_used = candidate
+                    break
+        quarter_filings = _recent_filings(edgar_company, quarter_form, 1)
+        quarter_accession = (
+            _filing_accession_number(quarter_filings[0]) if quarter_filings else ""
+        )
+        if quarter_accession:
+            latest[quarter_form] = quarter_accession
+        else:
+            for candidate in SEC_QUARTERLY_ACCESSION_FORMS:
+                if candidate == quarter_form:
+                    continue
+                alt = _recent_filings(edgar_company, candidate, 1)
+                alt_accession = _filing_accession_number(alt[0]) if alt else ""
+                if alt_accession:
+                    latest[candidate] = alt_accession
+                    break
+    except Exception as exc:
+        return {
+            "ok": False,
+            "ticker": ticker,
+            "security_type": security_type,
+            "error": f"{type(exc).__name__}: {exc}",
+            "latest_accessions": latest,
+        }
+    return {
+        "ok": True,
+        "ticker": ticker,
+        "security_type": security_type,
+        "annual_form": annual_used,
+        "quarterly_form": quarter_form,
+        "latest_accessions": latest,
+    }
+
+
+def check_sec_accessions_up_to_date(
+    ticker: str,
+    conn: sqlite3.Connection | None = None,
+    db_path: str | Path | None = None,
+) -> dict:
+    """Compare latest EDGAR metadata accessions with complete SQLite filings.
+
+    Returns ``up_to_date=True`` only when company ``sec_sync_status`` is
+    ``complete`` and every latest EDGAR accession_number already exists in
+    ``sec_filings``. Performs no SQLite writes.
+    """
+    ticker = str(ticker or "").strip().upper()
+    local_conn = conn
+    owns = False
+    try:
+        if local_conn is None:
+            if db_path is not None:
+                local_conn = sqlite3.connect(str(db_path))
+            else:
+                local_conn = get_connection()
+            local_conn.row_factory = sqlite3.Row
+            owns = True
+        try:
+            local_conn.row_factory = sqlite3.Row
+        except Exception:
+            pass
+        row = local_conn.execute(
+            "SELECT ticker, sec_sync_status FROM companies WHERE upper(ticker)=?",
+            (ticker,),
+        ).fetchone()
+        if row is None:
+            return {
+                "ticker": ticker, "up_to_date": False,
+                "reason": "company_not_found", "sec_sync_status": None,
+                "latest_accessions": {}, "missing": {},
+                "existing_accessions": [],
+            }
+        sync_status = str(row["sec_sync_status"] or "").strip()
+        existing_rows = local_conn.execute(
+            "SELECT accession_number FROM sec_filings"
+            " WHERE upper(ticker)=? AND accession_number IS NOT NULL",
+            (ticker,),
+        ).fetchall()
+        existing = {
+            str(r["accession_number"] or "").strip()
+            for r in existing_rows
+            if str(r["accession_number"] or "").strip()
+        }
+        if sync_status != "complete":
+            return {
+                "ticker": ticker, "up_to_date": False,
+                "reason": "sec_sync_status_not_complete",
+                "sec_sync_status": sync_status,
+                "latest_accessions": {}, "missing": {},
+                "existing_accessions": sorted(existing),
+            }
+        meta = fetch_latest_sec_filing_accessions(
+            ticker, conn=local_conn, db_path=db_path
+        )
+        if not meta.get("ok"):
+            return {
+                "ticker": ticker, "up_to_date": False,
+                "reason": "sec_metadata_fetch_failed",
+                "sec_sync_status": sync_status,
+                "error": meta.get("error"),
+                "latest_accessions": meta.get("latest_accessions") or {},
+                "missing": {}, "existing_accessions": sorted(existing),
+            }
+        latest = {
+            str(form): str(acc)
+            for form, acc in (meta.get("latest_accessions") or {}).items()
+            if str(acc or "").strip()
+        }
+        missing = {
+            form: acc for form, acc in latest.items()
+            if acc not in existing
+        }
+        up_to_date = bool(latest) and not missing
+        return {
+            "ticker": ticker,
+            "up_to_date": up_to_date,
+            "reason": (
+                "all_latest_accessions_present" if up_to_date
+                else ("newer_accession_found" if missing else "no_edgar_filings")
+            ),
+            "sec_sync_status": sync_status,
+            "annual_form": meta.get("annual_form"),
+            "quarterly_form": meta.get("quarterly_form"),
+            "latest_accessions": latest,
+            "missing": missing,
+            "existing_accessions": sorted(existing),
+        }
+    except Exception as exc:
+        return {
+            "ticker": ticker, "up_to_date": False,
+            "reason": "sec_check_error",
+            "error": f"{type(exc).__name__}: {exc}",
+            "latest_accessions": {}, "missing": {},
+            "existing_accessions": [],
+        }
+    finally:
+        if owns and local_conn is not None:
+            try:
+                local_conn.close()
+            except Exception:
+                pass
+
+
+check_sec_filing_accessions_up_to_date = check_sec_accessions_up_to_date
+
+
 def pipeline_registry_sec(ticker: str, force_refresh: bool = False) -> dict:
     ticker = ticker.upper()
     init_db()

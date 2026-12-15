@@ -1601,19 +1601,107 @@ def ranking_frame(rows: list[dict], criterion: str) -> pd.DataFrame:
     return pd.DataFrame(display)
 
 
+def _log_product_summary_failure(
+    ticker: str,
+    stage: str,
+    reason: str | None = None,
+    exc: Exception | None = None,
+    accession_number: str | None = None,
+) -> None:
+    logger = getattr(product_summary, "log_product_summary_error", None)
+    if not callable(logger):
+        return
+    try:
+        logger(
+            ticker=ticker, stage=stage, reason=reason, exc=exc,
+            accession_number=accession_number,
+        )
+    except Exception:
+        pass
+
+
+def _has_current_product_summary(ticker: str) -> bool:
+    """True when a valid cache record exists for the latest annual accession."""
+    normalized = str(ticker or "").strip().upper()
+    try:
+        record = getattr(product_summary, "_cached_current_summary", None)
+        if callable(record):
+            cached = record(normalized)
+        else:
+            meta = filing_text.get_latest_annual_filing_metadata(normalized) or {}
+            accession = str(meta.get("accession_number") or "").strip()
+            cached = (
+                product_summary.load_cached_summary(normalized, accession)
+                if accession else None
+            )
+        if not isinstance(cached, dict) or not cached:
+            return False
+        summaries = cached.get("summaries") or {}
+        if not isinstance(summaries, dict):
+            return False
+        return any(
+            isinstance(groups, dict) and any(bool(bullets) for bullets in groups.values())
+            for groups in summaries.values()
+        )
+    except Exception:
+        return False
+
+
+def _emit_phase1_progress(
+    progress_callback, index: int, total: int, ticker: str, message: str
+) -> None:
+    if progress_callback is None:
+        return
+    try:
+        progress_callback(index, total, ticker, message)
+    except TypeError:
+        try:
+            progress_callback(index, total, ticker)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 def ingest_ticker(ticker: str, force_refresh: bool = False) -> tuple[dict, dict]:
     """Single-ticker unified refresh: SEC filings then market + dividends."""
-    stats = pipeline_registry_sec(ticker, force_refresh=force_refresh)
-    if isinstance(stats, dict) and "product_summary" not in stats:
-        try:
-            stats["product_summary"] = product_summary.generate_product_description(
-                ticker, force=bool(force_refresh)
-            )
-        except Exception as exc:
-            stats["product_summary"] = {
-                "ok": False, "error": f"{type(exc).__name__}: {exc}",
-            }
-    market = pipeline_market_daily([ticker])
+    normalized = str(ticker or "").strip().upper()
+    stats = pipeline_registry_sec(normalized, force_refresh=force_refresh)
+    if isinstance(stats, dict):
+        gate = str(stats.get("gate") or "").strip().upper()
+        deferred = bool(product_summary.ingest_summaries_deferred())
+        if (
+            gate == "ALREADY"
+            and stats.get("product_summary") is None
+            and not deferred
+            and not _has_current_product_summary(normalized)
+        ):
+            try:
+                stats["product_summary"] = product_summary.generate_product_description(
+                    normalized, force=False
+                )
+            except Exception as exc:
+                stats["product_summary"] = {
+                    "ok": False, "error": f"{type(exc).__name__}: {exc}",
+                }
+                _log_product_summary_failure(
+                    normalized, "already_auto_summarize",
+                    reason=str(exc), exc=exc,
+                )
+        elif "product_summary" not in stats:
+            try:
+                stats["product_summary"] = product_summary.generate_product_description(
+                    normalized, force=bool(force_refresh)
+                )
+            except Exception as exc:
+                stats["product_summary"] = {
+                    "ok": False, "error": f"{type(exc).__name__}: {exc}",
+                }
+                _log_product_summary_failure(
+                    normalized, "ingest_auto_summarize",
+                    reason=str(exc), exc=exc,
+                )
+    market = pipeline_market_daily([normalized])
     st.cache_data.clear()
     try:
         cached_ai_preview_context.clear()
@@ -1678,28 +1766,77 @@ def perform_add_or_load_ticker(target: str, state=None) -> tuple[dict, dict, dic
 
 
 def refresh_all_tickers(
-    tickers: list[str], progress_callback=None, process_ai: bool = True
+    tickers: list[str], progress_callback=None, process_ai: bool = True,
+    db_path=None,
 ) -> dict:
-    """Refresh every ticker sequentially: SEC force_refresh then market/dividends.
+    """Refresh every ticker sequentially: SEC strict-accession check then market.
 
-    ``process_ai=False`` is used by the two-phase bulk Refresh SEC pipeline so
-    Phase 1 completes every SEC/Yahoo update before any Local AI call starts.
+    Phase 1 skips SEC ingestion entirely when all latest EDGAR accession_numbers
+    already exist in SQLite for a company with sec_sync_status='complete'
+    (preserving SEC tables and timestamps). Yahoo market/dividend refresh still
+    runs for every ticker. ``process_ai=False`` is used by the bulk two-phase
+    pipeline so no Local AI runs during Phase 1.
     """
     results: list[dict] = []
     errors: list[str] = []
+    phase1_logs: list[str] = []
     total = len(tickers)
     normalized_tickers = [str(ticker).upper() for ticker in tickers]
     batch_summary = None
     with product_summary.defer_ingest_summaries():
         for index, ticker in enumerate(normalized_tickers, start=1):
-            if progress_callback is not None:
-                progress_callback(index, total, ticker)
-            stats = pipeline_registry_sec(ticker, force_refresh=True)
+            sec_check: dict = {}
+            try:
+                if db_path is not None:
+                    try:
+                        sec_check = ingestor.check_sec_accessions_up_to_date(
+                            ticker, db_path=db_path
+                        )
+                    except TypeError:
+                        sec_check = ingestor.check_sec_accessions_up_to_date(ticker)
+                else:
+                    sec_check = ingestor.check_sec_accessions_up_to_date(ticker)
+            except Exception as exc:
+                sec_check = {
+                    "ticker": ticker, "up_to_date": False,
+                    "reason": "sec_check_error",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            sec_up_to_date = bool(sec_check.get("up_to_date"))
+            if sec_up_to_date:
+                stats = {
+                    "pipeline": "registry_sec",
+                    "ticker": ticker,
+                    "gate": "UP_TO_DATE",
+                    "sec_skipped": True,
+                    "filings": 0,
+                    "canonical_rows": 0,
+                    "metrics": 0,
+                    "product_summary": None,
+                    "errors": [],
+                    "api": {},
+                }
+                sec_message = f"{ticker}: SEC: up-to-date (skipped)"
+            else:
+                stats = pipeline_registry_sec(ticker, force_refresh=True)
+                sec_message = f"{ticker}: SEC: updated"
+            phase1_logs.append(sec_message)
+            _emit_phase1_progress(
+                progress_callback, index, total, ticker, sec_message
+            )
             market = pipeline_market_daily([ticker])
+            yahoo_message = f"{ticker}: Yahoo: refreshed"
+            phase1_logs.append(yahoo_message)
+            _emit_phase1_progress(
+                progress_callback, index, total, ticker, yahoo_message
+            )
             results.append({
                 "ticker": ticker,
                 "stats": stats,
                 "market": market,
+                "sec_skipped": sec_up_to_date,
+                "sec_check": sec_check,
+                "logs": [sec_message, yahoo_message],
             })
             for message in (stats or {}).get("errors", []) or []:
                 errors.append(f"{ticker}: {message}")
@@ -1737,6 +1874,10 @@ def refresh_all_tickers(
                 "errors": [f"{type(exc).__name__}: {exc}"],
             }
             errors.append(f"product_summary: {type(exc).__name__}: {exc}")
+            _log_product_summary_failure(
+                ",".join(normalized_tickers), "refresh_all_batch",
+                reason=str(exc), exc=exc,
+            )
     st.cache_data.clear()
     try:
         cached_ai_preview_context.clear()
@@ -1746,6 +1887,8 @@ def refresh_all_tickers(
         "tickers": total,
         "results": results,
         "errors": errors,
+        "logs": phase1_logs,
+        "phase1_logs": phase1_logs,
         "product_summary": batch_summary,
     }
 
@@ -1819,6 +1962,23 @@ def latest_annual_accessions(tickers: list[str], db_path=None) -> dict[str, str]
                     normalized, conn=conn
                 )
                 accession = str((meta or {}).get("accession_number") or "").strip()
+                if not accession:
+                    try:
+                        row_40f = conn.execute(
+                            "SELECT accession_number FROM sec_filings"
+                            " WHERE upper(ticker)=? AND upper(form_type) IN"
+                            " ('10-K', '20-F', '40-F')"
+                            " ORDER BY coalesce(filed_date, '') DESC,"
+                            " accession_number DESC LIMIT 1",
+                            (normalized,),
+                        ).fetchone()
+                    except Exception:
+                        row_40f = None
+                    if row_40f is not None:
+                        try:
+                            accession = str(row_40f["accession_number"] or "").strip()
+                        except Exception:
+                            accession = str(row_40f[0] or "").strip()
             except Exception:
                 accession = ""
             result[normalized] = accession
@@ -1846,18 +2006,21 @@ def build_phase2_ai_queue(
             continue
         old_acc = str((old_accessions or {}).get(ticker) or "").strip()
         new_acc = str((new_accessions or {}).get(ticker) or "").strip()
+        if not new_acc:
+            # Exclude tickers lacking a 10-K/20-F/40-F annual filing (e.g. SPCX)
+            # from the AI queue; they must never trigger a Local AI wake-up.
+            continue
         cached = None
-        if new_acc:
-            try:
-                cached = product_summary.load_cached_summary(
-                    ticker, new_acc, path=cache_path
-                )
-            except TypeError:
-                cached = product_summary.load_cached_summary(ticker, new_acc)
-            except Exception:
-                cached = None
-        has_newer_filing = bool(new_acc and new_acc != old_acc)
-        lacks_cache = not bool(new_acc and cached is not None)
+        try:
+            cached = product_summary.load_cached_summary(
+                ticker, new_acc, path=cache_path
+            )
+        except TypeError:
+            cached = product_summary.load_cached_summary(ticker, new_acc)
+        except Exception:
+            cached = None
+        has_newer_filing = bool(new_acc != old_acc)
+        lacks_cache = cached is None
         if has_newer_filing or lacks_cache:
             queue.append(ticker)
             if has_newer_filing and lacks_cache:
@@ -1889,7 +2052,8 @@ def bulk_refresh_sec_two_phase(
     all_tickers = deduped
     old_accessions = latest_annual_accessions(all_tickers, db_path=db_path)
     phase1_result = refresh_all_tickers(
-        all_tickers, progress_callback=progress_callback, process_ai=False
+        all_tickers, progress_callback=progress_callback, process_ai=False,
+        **({"db_path": db_path} if db_path is not None else {}),
     )
     new_accessions = latest_annual_accessions(all_tickers, db_path=db_path)
     queue, reasons = build_phase2_ai_queue(
@@ -1912,6 +2076,7 @@ def bulk_refresh_sec_two_phase(
     if queue:
         reachable = False
         wake_session: dict = {}
+        prepared_sessions: list[dict] = []
         wake_attempted = False
         try:
             wake_fn = getattr(product_summary, "ensure_local_llm_awake", None)
@@ -1919,97 +2084,140 @@ def bulk_refresh_sec_two_phase(
                 wake_fn = getattr(product_summary, "_prepare_headless_session", None)
             if callable(wake_fn):
                 wake_attempted = True
-                woke = wake_fn()
+                try:
+                    woke = wake_fn(
+                        context_length=int(product_summary.BULK_AI_CONTEXT_TOKENS)
+                    )
+                except TypeError:
+                    woke = wake_fn()
                 if isinstance(woke, dict):
                     wake_session = woke
+                    prepared_sessions.append(woke)
             reachable = bool(isinstance(wake_session, dict)
                              and wake_session.get("ready"))
-        except Exception:
+        except Exception as exc:
             reachable = False
-        if not reachable:
-            # Fallback probe after wake attempt (external/headless endpoint).
-            try:
-                detector = getattr(product_summary, "detect_local_llm", None)
-                detected = detector() if callable(detector) else None
-                if isinstance(detected, dict) and detected:
-                    provider = str(detected.get("provider") or "lmstudio")
-                    base_url = str(detected.get("base_url") or "")
-                    wake_session = {
-                        "provider": provider,
-                        "base_url": base_url,
-                        "ollama_base_url": base_url,
-                        "model": str(detected.get("model") or ""),
-                        "max_tokens": int(getattr(
-                            product_summary, "LOCAL_MAX_TOKENS", 2500
-                        )),
-                        "context_length": int(getattr(
-                            product_summary, "LOCAL_CONTEXT_LENGTH", 9600
-                        )),
-                        "ready": True,
-                        "lms_attempted": provider != "ollama",
-                        "lms_available": False,
-                        "lms_started_by_app": False,
-                        "ollama_started": False,
-                        "ollama_process": None,
-                        "started_by_app": False,
-                        "started_commands": [],
-                    }
-                    reachable = True
-            except Exception:
-                reachable = False
-        phase2["wake_attempted"] = wake_attempted
-        if not reachable:
-            offline_message = str(
-                getattr(product_summary, "OFFLINE_MESSAGE", "")
-                or "Local LLM offline — skipped Phase 2"
+            _log_product_summary_failure(
+                ",".join(queue), "phase2_wake",
+                reason=str(exc), exc=exc,
             )
-            phase2.update({
-                "status": "offline",
-                "reason": "local_llm_offline",
-                "skipped": list(queue),
-                "message": offline_message,
-                "offline": True,
-            })
-            batch_summary = {
-                "ok": True, "processed": [], "skipped": list(queue),
-                "errors": [], "batches": [], "offline": True,
-                "message": offline_message,
-            }
-        else:
-            try:
-                _batch_kwargs = {
-                    "batch_size": batch_size,
-                    "progress_callback": phase2_progress_callback,
-                    "llm_info": wake_session if wake_session else None,
-                }
-                if cache_path is not None:
-                    _batch_kwargs["cache_path"] = cache_path
-                batch_summary = product_summary.summarize_tickers_batch(
-                    queue, **_batch_kwargs
+        try:
+            if not reachable:
+                # Fallback probe after wake attempt (external/headless endpoint).
+                try:
+                    detector = getattr(product_summary, "detect_local_llm", None)
+                    detected = detector() if callable(detector) else None
+                    if isinstance(detected, dict) and detected:
+                        provider = str(detected.get("provider") or "lmstudio")
+                        base_url = str(detected.get("base_url") or "")
+                        wake_session = {
+                            "provider": provider,
+                            "base_url": base_url,
+                            "ollama_base_url": base_url,
+                            "model": str(detected.get("model") or ""),
+                            "max_tokens": int(getattr(
+                                product_summary, "BULK_AI_MAX_TOKENS", 2500
+                            )),
+                            "context_length": int(getattr(
+                                product_summary, "BULK_AI_CONTEXT_TOKENS", 12288
+                            )),
+                            "ready": True,
+                            "lms_attempted": provider != "ollama",
+                            "lms_available": False,
+                            "lms_started_by_app": False,
+                            "ollama_started": False,
+                            "ollama_process": None,
+                            "started_by_app": False,
+                            "started_commands": [],
+                        }
+                        prepared_sessions.append(wake_session)
+                        reachable = True
+                except Exception:
+                    reachable = False
+            phase2["wake_attempted"] = wake_attempted
+            if not reachable:
+                offline_message = str(
+                    getattr(product_summary, "OFFLINE_MESSAGE", "")
+                    or "Local LLM offline — skipped Phase 2"
                 )
                 phase2.update({
-                    "status": "complete" if batch_summary.get("ok") else "error",
-                    "reason": "processed" if batch_summary.get("ok") else "batch_error",
-                    "processed": list(batch_summary.get("processed") or []),
-                    "skipped": list(batch_summary.get("skipped") or []),
-                    "errors": list(batch_summary.get("errors") or []),
-                    "batches": list(batch_summary.get("batches") or []),
-                    "message": str(batch_summary.get("message") or ""),
-                    "product_summary": batch_summary,
-                })
-            except Exception as exc:
-                error_text = f"{type(exc).__name__}: {exc}"
-                phase2.update({
-                    "status": "error",
-                    "reason": "phase2_exception",
-                    "errors": [error_text],
-                    "message": error_text,
+                    "status": "offline",
+                    "reason": "local_llm_offline",
+                    "skipped": list(queue),
+                    "message": offline_message,
+                    "offline": True,
                 })
                 batch_summary = {
-                    "ok": False, "processed": [], "skipped": [],
-                    "errors": [error_text], "batches": [],
+                    "ok": True, "processed": [], "skipped": list(queue),
+                    "errors": [], "batches": [], "offline": True,
+                    "message": offline_message,
                 }
-                phase2["product_summary"] = batch_summary
+                _log_product_summary_failure(
+                    ",".join(queue), "phase2_local_llm_offline",
+                    reason=offline_message,
+                )
+            else:
+                try:
+                    _batch_kwargs = {
+                        "batch_size": batch_size,
+                        "progress_callback": phase2_progress_callback,
+                        "llm_info": wake_session if wake_session else None,
+                    }
+                    if cache_path is not None:
+                        _batch_kwargs["cache_path"] = cache_path
+                    batch_summary = product_summary.summarize_tickers_batch(
+                        queue, **_batch_kwargs
+                    )
+                    phase2.update({
+                        "status": "complete" if batch_summary.get("ok") else "error",
+                        "reason": "processed" if batch_summary.get("ok") else "batch_error",
+                        "processed": list(batch_summary.get("processed") or []),
+                        "skipped": list(batch_summary.get("skipped") or []),
+                        "errors": list(batch_summary.get("errors") or []),
+                        "batches": list(batch_summary.get("batches") or []),
+                        "message": str(batch_summary.get("message") or ""),
+                        "product_summary": batch_summary,
+                    })
+                except Exception as exc:
+                    error_text = f"{type(exc).__name__}: {exc}"
+                    phase2.update({
+                        "status": "error",
+                        "reason": "phase2_exception",
+                        "errors": [error_text],
+                        "message": error_text,
+                    })
+                    batch_summary = {
+                        "ok": False, "processed": [], "skipped": [],
+                        "errors": [error_text], "batches": [],
+                    }
+                    phase2["product_summary"] = batch_summary
+                    _log_product_summary_failure(
+                        ",".join(queue), "phase2_batch",
+                        reason=error_text, exc=exc,
+                    )
+        finally:
+            cleanup_fn = getattr(
+                product_summary, "_cleanup_headless_session", None
+            )
+            if callable(cleanup_fn):
+                seen_session_ids: set[int] = set()
+                candidates = list(prepared_sessions)
+                if isinstance(wake_session, dict) and wake_session:
+                    candidates.append(wake_session)
+                for prepared_session in candidates:
+                    if not isinstance(prepared_session, dict) or not prepared_session:
+                        continue
+                    if id(prepared_session) in seen_session_ids:
+                        continue
+                    seen_session_ids.add(id(prepared_session))
+                    if prepared_session.get("_cleanup_done"):
+                        continue
+                    try:
+                        cleanup_fn(prepared_session)
+                    except Exception:
+                        pass
+                    finally:
+                        prepared_session["_cleanup_done"] = True
     phase2_errors = list(phase2.get("errors") or [])
     not_queued = [ticker for ticker in all_tickers if ticker not in queue]
     try:
@@ -2020,12 +2228,14 @@ def bulk_refresh_sec_two_phase(
         cached_ai_preview_context.clear()
     except Exception:
         pass
+    phase1_logs = list(phase1_result.get("logs") or [])
     phase1_payload = {
         "tickers": list(all_tickers),
         "updated": list(all_tickers),
         "updated_count": len(all_tickers),
         "results": list(phase1_result.get("results") or []),
         "errors": phase1_errors,
+        "logs": phase1_logs,
         "completed_before_phase2": True,
     }
     return {
@@ -2035,6 +2245,7 @@ def bulk_refresh_sec_two_phase(
         "skipped": not_queued,
         "results": list(phase1_result.get("results") or []),
         "errors": phase1_errors + phase2_errors,
+        "logs": phase1_logs,
         "queue": list(queue),
         "ai_queue": list(queue),
         "queue_reasons": reasons,
@@ -3744,11 +3955,18 @@ def render_refresh_sec_button() -> None:
         "Phase 1 · กำลังอัปเดต SEC + Yahoo ของทุก ticker ใน companies...",
         expanded=True,
     ) as status:
-        def _phase1_progress(index: int, total: int, ticker: str) -> None:
-            st.write(
-                f"[Phase 1 · SEC & Yahoo Updates] [{index}/{total}] {ticker}: "
-                "กำลังอัปเดต SEC + Market/Dividends"
-            )
+        def _phase1_progress(
+            index: int, total: int, ticker: str, status_message: str | None = None
+        ) -> None:
+            if status_message:
+                st.write(
+                    f"[Phase 1 · SEC & Yahoo Updates] [{index}/{total}] {status_message}"
+                )
+            else:
+                st.write(
+                    f"[Phase 1 · SEC & Yahoo Updates] [{index}/{total}] {ticker}: "
+                    "กำลังอัปเดต SEC + Market/Dividends"
+                )
 
         def _phase2_progress(label: str) -> None:
             st.write(f"[Phase 2 · Local AI] {label}")
@@ -6031,6 +6249,10 @@ def render_dimension_description_block(
     if record is None:
         return
     allowed = get_active_description_categories(ticker, dimension)
+    if not (allowed.get(dimension) or []):
+        record_categories = record.get("categories") or {}
+        if isinstance(record_categories, dict) and record_categories.get(dimension):
+            allowed = {dimension: list(record_categories.get(dimension) or [])}
     groups = _product_description_groups(record, allowed)
     if not groups:
         return
@@ -7418,6 +7640,13 @@ def render_bank_revenue_margin(ticker: str) -> None:
     render_bank_spread(breakdown, currency)
     render_geographical_revenue(ticker)
     render_bank_income_table(breakdown, currency)
+    render_product_descriptions(ticker)
+    render_dimension_description_block(
+        ticker, "PRODUCT_SERVICE", PRODUCT_SERVICE_DESCRIPTION_HEADING
+    )
+    render_dimension_description_block(
+        ticker, "SEGMENT", SEGMENT_DESCRIPTION_HEADING
+    )
 
 
 _NARRATIVE_CURRENCY_MAP = {

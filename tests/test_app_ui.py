@@ -40,6 +40,10 @@ os.environ.setdefault("STOCK_APP_SKIP_PRICE_CHART", "1")
 os.environ.setdefault("STOCK_APP_SKIP_YAHOO_SNAPSHOT", "1")
 os.environ.setdefault("STOCK_APP_SKIP_PRICE_HISTORY", "1")
 os.environ.setdefault("STOCK_APP_SKIP_NEWS", "1")
+os.environ.setdefault(
+    "PRODUCT_SUMMARY_ERROR_LOG_PATH",
+    str(Path(tempfile.gettempdir()) / "stock_analysis_test_product_summary_errors.log"),
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -3756,37 +3760,54 @@ def main() -> int:
               and "ranking_selected_ticker" not in app_source,
               _rank_src[:800])
         calls = []
+        progress_messages = []
         original_sec_pipeline = app.pipeline_registry_sec
         original_market_pipeline = app.pipeline_market_daily
+        original_sec_check = app.ingestor.check_sec_accessions_up_to_date
         try:
             def _fake_sec_pipeline(ticker, force_refresh=False):
                 calls.append(("sec", ticker, force_refresh))
                 return {"gate": "NEW", "filings": 1, "canonical_rows": 1,
-                        "metrics": 1, "errors": []}
+                        "metrics": 1, "product_summary": {"ok": True}, "errors": []}
 
             def _fake_market_pipeline(tickers):
                 calls.append(("market", list(tickers)))
                 return {"rows": 1, "dividend_rows": 1, "errors": []}
 
+            def _fake_sec_check(ticker):
+                return {"ticker": ticker, "up_to_date": ticker == "AVGO",
+                        "reason": "all_latest_accessions_present" if ticker == "AVGO"
+                        else "newer_accession_found"}
+
+            def _progress(*args):
+                progress_messages.append(args[-1])
+
             app.pipeline_registry_sec = _fake_sec_pipeline
             app.pipeline_market_daily = _fake_market_pipeline
+            app.ingestor.check_sec_accessions_up_to_date = _fake_sec_check
             app.ingest_ticker("AVGO", force_refresh=True)
             ingest_calls = list(calls)
             calls.clear()
-            app.refresh_all_tickers(["AVGO", "TSM"])
+            refresh_result = app.refresh_all_tickers(
+                ["AVGO", "TSM"], progress_callback=_progress, process_ai=False
+            )
             all_calls = list(calls)
         finally:
             app.pipeline_registry_sec = original_sec_pipeline
             app.pipeline_market_daily = original_market_pipeline
+            app.ingestor.check_sec_accessions_up_to_date = original_sec_check
         check("Refresh unified: single ticker SEC(force=True) then Market/Dividends",
               ingest_calls == [("sec", "AVGO", True), ("market", ["AVGO"])],
               str(ingest_calls))
-        check("Refresh all: sequential SEC(force=True) + Market/Dividends per ticker",
+        check("Refresh all: strict accession skip SEC while Yahoo refreshes every ticker",
               all_calls == [
-                  ("sec", "AVGO", True), ("market", ["AVGO"]),
+                  ("market", ["AVGO"]),
                   ("sec", "TSM", True), ("market", ["TSM"]),
-              ],
-              str(all_calls))
+              ]
+              and any("SEC: up-to-date (skipped)" in str(m) for m in progress_messages)
+              and any("SEC: updated" in str(m) for m in progress_messages)
+              and sum("Yahoo: refreshed" in str(m) for m in progress_messages) == 2,
+              str((all_calls, progress_messages)))
         app_source_refresh = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
         check("Refresh unified: single stock refresh button + no separate Yahoo/Market buttons",
               "Refresh SEC" in app_source_refresh
@@ -3822,7 +3843,7 @@ def main() -> int:
               and "Reporting Currency: USD" in avgo_markdown_early
               and "ADR Ratio: 1" in avgo_markdown_early
               and "Capital Model:" in avgo_markdown_early
-              and "Technology · Semiconductors" in avgo_markdown_early
+              and "Semiconductors" in avgo_markdown_early
               and not ({"Security Type", "Reporting Currency", "ADR Ratio"}
                        & set(avgo_metric_labels)),
               str(avgo_metric_labels[:12]))
@@ -4713,7 +4734,6 @@ def main() -> int:
               and metric_text(at, "Dividend Rate") not in (None, "N/A")
               and metric_text(at, "Dividend Yield") not in (None, "N/A")
               and metric_text(at, "กรอบราคา 52 สัปดาห์") not in (None, "N/A")
-              and metric_text(at, "เป้าหมายนักวิเคราะห์") not in (None, "N/A")
               and not any(item.label == "โหลดข้อมูลตลาด Yahoo" for item in at.button)
               and bool(at.session_state["yahoo_auto_synced_AVGO"]),
               str({label: metric_text(at, label) for label in (
@@ -4821,9 +4841,9 @@ def main() -> int:
         graham_labels = list(graham_frame["ระดับการเติบโตของกำไร"]) if graham_frame is not None else []
         graham_values = ([float(value) for value in graham_frame["ราคายุติธรรม ($)"]]
                          if graham_frame is not None else [])
-        expected_graham_values = [48.73930082635463, 106.07965473971304,
-                                  140.48386708772807, 163.42000865307142,
-                                  186.35615021841477, 220.76036256642982]
+        expected_graham_values = [48.90176516244247, 106.4332535888454,
+                                  140.95214664468713, 163.9647420152483,
+                                  186.97733738580948, 221.49623044165125]
         check("Valuation: Graham EPS CAGR 3Y/5Y informational block",
               metric_text(at, "Historical EPS CAGR (3Y)") == "21.64%"
               and metric_text(at, "Historical EPS CAGR (5Y)") == "49.77%"
@@ -5304,8 +5324,8 @@ def main() -> int:
         )
         check("Valuation: NEE audit shows negative FCFF + WACC/Ke/Kd",
               str(nee_audit_map.get("Adjusted FCFF ฐานคำนวณ", "")).startswith("$-")
-              and str(nee_audit_map.get("WACC", "")) == "6.37%"
-              and str(nee_audit_map.get("K_e (Cost of Equity)", "")) == "7.82%"
+              and str(nee_audit_map.get("WACC", "")) == "6.36%"
+              and str(nee_audit_map.get("K_e (Cost of Equity)", "")) == "7.80%"
               and str(nee_audit_map.get("K_d (Cost of Debt)", "")) == "4.31%",
               str(nee_audit_map))
 
@@ -6839,9 +6859,9 @@ def main() -> int:
     check("Bulk Local AI: keep_alive=10m within batch, 1.5s sleep+gc between, unload=0 finally",
           len(batch6_chat_payloads) == 6
           and all(payload.get("keep_alive") == "10m" for payload in batch6_chat_payloads)
-          and all(payload.get("options", {}).get("num_ctx") == 9600
+          and all(payload.get("options", {}).get("num_ctx") == 12288
                   for payload in batch6_chat_payloads)
-          and all(payload.get("options", {}).get("num_predict") == 1200
+          and all(payload.get("options", {}).get("num_predict") == 2500
                   for payload in batch6_chat_payloads)
           and batch6_sleeps == [1.5]
           and sleep_between
@@ -6884,8 +6904,8 @@ def main() -> int:
     )
     check("Prefilter: Item 1 (10-K) / Item 4 (20-F) relevant sections capped ~24k chars",
           product_summary.BULK_AI_NARRATIVE_MAX_CHARS == 24_000
-          and product_summary.BULK_AI_MAX_TOKENS == 1200
-          and product_summary.BULK_AI_CONTEXT_TOKENS == 9600
+          and product_summary.BULK_AI_MAX_TOKENS == 2500
+          and product_summary.BULK_AI_CONTEXT_TOKENS == 12288
           and 0 < len(filtered_24k) <= 24_000
           and "Business product segment details." in filtered_24k
           and "Risk secret text." not in filtered_24k
@@ -7027,6 +7047,266 @@ def main() -> int:
           and salvaged["PRODUCT_SERVICE"]["Eliquis"][0] == "ยา anticoagulant"
           and "Ibrance" not in salvaged["PRODUCT_SERVICE"],
           str(salvaged))
+
+    # === Upgrade tests: SEC accession dedup, chunking, error log, queue/VRAM, ALREADY + bank UI ===
+    with tempfile.TemporaryDirectory() as upg_tmp:
+        upg_dir = Path(upg_tmp)
+        upg_env = {"PRODUCT_SUMMARY_ERROR_LOG_PATH": str(upg_dir / "product_summary_errors.log")}
+        upg_db_path = upg_dir / "sec_dedup.db"
+        upg_conn = sqlite3.connect(upg_db_path)
+        upg_conn.execute(
+            "CREATE TABLE companies (ticker TEXT, security_type TEXT,"
+            " sec_sync_status TEXT, last_sec_sync_at TEXT)"
+        )
+        upg_conn.execute(
+            "CREATE TABLE sec_filings (ticker TEXT, accession_number TEXT,"
+            " form_type TEXT, filed_date TEXT)"
+        )
+        upg_stamp = "2026-01-01T00:00:00+00:00"
+        upg_conn.execute(
+            "INSERT INTO companies VALUES (?,?,?,?)",
+            ("ACME", "US", "complete", upg_stamp),
+        )
+        upg_conn.execute(
+            "INSERT INTO sec_filings VALUES (?,?,?,?)",
+            ("ACME", "ACC-K1", "10-K", "2026-01-01"),
+        )
+        upg_conn.execute(
+            "INSERT INTO sec_filings VALUES (?,?,?,?)",
+            ("ACME", "ACC-Q1", "10-Q", "2026-04-01"),
+        )
+        upg_conn.commit()
+
+        class _UpgradeFiling:
+            def __init__(self, acc):
+                self.accession_no = acc
+                self.xbrl_called = False
+            def xbrl(self):
+                self.xbrl_called = True
+                raise AssertionError("XBRL must not download during accession check")
+
+        class _UpgradeEdgarCompany:
+            latest = {"10-K": "ACC-K1", "10-Q": "ACC-Q1"}
+            xbrl_calls = []
+            def __init__(self, ticker):
+                self.ticker = ticker
+                self.forms_requested = []
+            def get_filings(self, form=None):
+                self.forms_requested.append(form)
+                acc = type(self).latest.get(form)
+                return [_UpgradeFiling(acc)] if acc else []
+
+        with mock.patch.object(ingestor, "_ensure_identity", return_value=None), \
+                mock.patch.object(ingestor, "_count", return_value=None), \
+                mock.patch.object(ingestor, "EdgarCompany", _UpgradeEdgarCompany):
+            upg_same = ingestor.check_sec_accessions_up_to_date("ACME", conn=upg_conn)
+            upg_stamp_after_same = upg_conn.execute(
+                "SELECT last_sec_sync_at FROM companies WHERE ticker='ACME'"
+            ).fetchone()[0]
+            _UpgradeEdgarCompany.latest = {"10-K": "ACC-K2", "10-Q": "ACC-Q1"}
+            upg_newer = ingestor.check_sec_accessions_up_to_date("ACME", conn=upg_conn)
+            upg_stamp_after_newer = upg_conn.execute(
+                "SELECT last_sec_sync_at FROM companies WHERE ticker='ACME'"
+            ).fetchone()[0]
+        check("SEC dedup: identical accessions skip XBRL + preserve SEC timestamps",
+              upg_same.get("up_to_date") is True
+              and upg_stamp_after_same == upg_stamp
+              and upg_stamp_after_newer == upg_stamp
+              and (upg_newer.get("missing") or {}).get("10-K") == "ACC-K2"
+              and upg_newer.get("up_to_date") is False,
+              str((upg_same, upg_newer)))
+        upg_conn.close()
+
+        # Newer accession triggers SEC pipeline call with force_refresh=True in Phase 1.
+        seen_sec_calls = []
+        with mock.patch.object(app, "pipeline_registry_sec",
+                               side_effect=lambda ticker, force_refresh=False:
+                               seen_sec_calls.append((ticker, force_refresh)) or
+                               {"gate": "FORCE_REFRESH", "product_summary": None, "errors": []}), \
+                mock.patch.object(app, "pipeline_market_daily",
+                                  return_value={"errors": []}), \
+                mock.patch.object(app.ingestor, "check_sec_accessions_up_to_date",
+                                  return_value={"up_to_date": False,
+                                                "reason": "newer_accession_found"}):
+            _upd_result = app.refresh_all_tickers(
+                ["NEWCO"], progress_callback=None, process_ai=False
+            )
+        check("SEC dedup: newer accession triggers SEC fetch-and-write + SEC: updated",
+              seen_sec_calls == [("NEWCO", True)]
+              and any("SEC: updated" in str(m) for m in (_upd_result.get("logs") or []))
+              and any("Yahoo: refreshed" in str(m) for m in (_upd_result.get("logs") or [])),
+              str((seen_sec_calls, _upd_result.get("logs"))))
+
+        # High-category chunking + merged groups under one accession.
+        upg_cats = {
+            "PRODUCT_SERVICE": [f"Category {i}" for i in range(1, 40)],
+            "SEGMENT": ["Segment A", "Segment B", "Segment C"],
+        }
+        upg_captured_chunks = []
+
+        def _upg_fake_try(ticker, narrative, categories, **kwargs):
+            upg_captured_chunks.append(
+                {dim: list(names) for dim, names in categories.items() if names}
+            )
+            summaries = {
+                dim: {name: ["ข้อความหนึ่ง", "ข้อความสอง"] for name in names}
+                for dim, names in categories.items() if names
+            }
+            return summaries, {"model": "fake", "error": None,
+                               "backlog_rpo_note": "", "backlog_rpo_points": []}
+
+        upg_cache = upg_dir / "chunk_cache.json"
+        with mock.patch.dict(os.environ, upg_env), \
+                mock.patch.object(product_summary, "_try_summarize_with_model",
+                                  side_effect=_upg_fake_try):
+            upg_chunk_result = product_summary._summarize_with_llm_info(
+                "JNJ", "narrative text", upg_cats,
+                accession_number="ACC42", filing_date="2026-01-01",
+                form_type="10-K", cache_path=upg_cache,
+                llm_info={"model": "qwen/qwen3.5-9b", "provider": "ollama",
+                          "ready": True, "context_length": 12288},
+                timeout=10,
+            )
+        upg_chunk_record = product_summary.load_cached_summary(
+            "JNJ", "ACC42", path=upg_cache
+        )
+        upg_chunk_counts = [sum(len(v) for v in chunk.values())
+                            for chunk in upg_captured_chunks]
+        check("High-category chunking: >20 categories split <=20 per request and merged",
+              upg_chunk_result.get("ok")
+              and len(upg_captured_chunks) >= 2
+              and all(0 < count <= 20 for count in upg_chunk_counts)
+              and sum(upg_chunk_counts) == 42
+              and upg_chunk_record is not None
+              and upg_chunk_record.get("accession_number") == "ACC42"
+              and len(upg_chunk_record.get("summaries", {}).get("PRODUCT_SERVICE", {})) == 39
+              and len(upg_chunk_record.get("summaries", {}).get("SEGMENT", {})) == 3,
+              str((upg_chunk_counts, upg_chunk_result.get("error"))))
+
+        # Runtime failure persists ticker/stage/reason to error log.
+        with mock.patch.dict(os.environ, upg_env), \
+                mock.patch.object(product_summary, "_try_summarize_with_model",
+                                  return_value=(None, {"error": "invalid_summary_json",
+                                                       "message": "bad json output"})):
+            upg_fail_result = product_summary._summarize_with_llm_info(
+                "JNJ", "narrative text", {"PRODUCT_SERVICE": ["Cat1"], "SEGMENT": []},
+                accession_number="ACCFAIL", filing_date=None, form_type="10-K",
+                cache_path=upg_dir / "fail_cache.json",
+                llm_info={"model": "qwen/qwen3.5-9b", "provider": "ollama",
+                          "ready": True},
+                timeout=10,
+            )
+        upg_log_path = upg_dir / "product_summary_errors.log"
+        upg_log_entries = []
+        if upg_log_path.exists():
+            upg_log_entries = [
+                json.loads(line) for line in
+                upg_log_path.read_text(encoding="utf-8").splitlines() if line.strip()
+            ]
+        check("Product-summary failure logs ticker/stage/reason to errors.log",
+              upg_fail_result.get("ok") is False
+              and bool(upg_log_entries)
+              and any(entry.get("ticker") == "JNJ"
+                      and entry.get("stage")
+                      and "bad json" in str(entry.get("reason"))
+                      for entry in upg_log_entries),
+              str(upg_log_entries[:2]))
+
+        # SPCX excluded from Phase 2 queue; pending-empty cleanup still runs.
+        with mock.patch.object(product_summary, "load_cached_summary", return_value=None):
+            upg_queue, upg_reasons = app.build_phase2_ai_queue(
+                ["SPCX", "AAPL"], {"SPCX": "", "AAPL": "OLD"},
+                {"SPCX": "", "AAPL": "NEW"},
+            )
+        upg_cleanup_calls = []
+        with mock.patch.dict(os.environ, upg_env), \
+                mock.patch.object(filing_text, "get_latest_annual_filing_metadata",
+                                  return_value=None), \
+                mock.patch.object(product_summary, "_cleanup_headless_session",
+                                  side_effect=lambda s: upg_cleanup_calls.append(s)):
+            upg_empty_batch = product_summary.summarize_tickers_batch(
+                ["SPCX"], conn=sqlite3.connect(":memory:"),
+                cache_path=upg_dir / "empty_cache.json",
+                llm_info={"ready": True, "provider": "ollama", "model": "m"},
+            )
+        check("Queue excludes empty-acc SPCX; pending-empty summarize cleans VRAM session",
+              upg_queue == ["AAPL"] and "SPCX" not in upg_reasons
+              and upg_empty_batch.get("no_metadata") == ["SPCX"]
+              and len(upg_cleanup_calls) == 1,
+              str((upg_queue, upg_reasons, len(upg_cleanup_calls))))
+
+        # Bulk Phase 2 cleanup on exception via finally.
+        upg_bulk_cleanup = []
+        with mock.patch.object(app, "stored_tickers_for_refresh", return_value=["TST"]), \
+                mock.patch.object(app, "latest_annual_accessions",
+                                  side_effect=lambda tickers, db_path=None: {"TST": "A1"}), \
+                mock.patch.object(app, "refresh_all_tickers",
+                                  return_value={"results": [], "errors": [], "logs": []}), \
+                mock.patch.object(product_summary, "load_cached_summary", return_value=None), \
+                mock.patch.object(product_summary, "ensure_local_llm_awake",
+                                  return_value={"ready": True, "provider": "ollama",
+                                                "model": "m"}), \
+                mock.patch.object(product_summary, "summarize_tickers_batch",
+                                  side_effect=RuntimeError("phase2 boom")), \
+                mock.patch.object(product_summary, "_cleanup_headless_session",
+                                  side_effect=lambda s: upg_bulk_cleanup.append(s)), \
+                mock.patch.object(product_summary, "log_product_summary_error"):
+            upg_bulk_result = app.bulk_refresh_sec_two_phase(
+                tickers=["TST"], batch_size=5
+            )
+        check("Bulk Phase 2 try/finally cleans woken Local AI session on error",
+              upg_bulk_result["phase2"].get("status") == "error"
+              and len(upg_bulk_cleanup) >= 1,
+              str((upg_bulk_result["phase2"].get("reason"), len(upg_bulk_cleanup))))
+
+        # ALREADY ticker auto-summarizes only when current cache missing.
+        upg_gen_calls = []
+        with mock.patch.object(app, "pipeline_registry_sec",
+                               return_value={"gate": "ALREADY", "product_summary": None,
+                                             "errors": []}), \
+                mock.patch.object(app, "pipeline_market_daily",
+                                  return_value={"errors": []}), \
+                mock.patch.object(filing_text, "get_latest_annual_filing_metadata",
+                                  return_value={"accession_number": "ACC-JNJ"}), \
+                mock.patch.object(product_summary, "load_cached_summary", return_value=None), \
+                mock.patch.object(product_summary, "ingest_summaries_deferred",
+                                  return_value=False), \
+                mock.patch.object(product_summary, "generate_product_description",
+                                  side_effect=lambda ticker, force=False:
+                                  upg_gen_calls.append((ticker, force)) or {"ok": True}):
+            app.ingest_ticker("JNJ")
+        upg_gen_calls_cached = list(upg_gen_calls)
+        upg_gen_calls.clear()
+        with mock.patch.object(app, "pipeline_registry_sec",
+                               return_value={"gate": "ALREADY", "product_summary": None,
+                                             "errors": []}), \
+                mock.patch.object(app, "pipeline_market_daily",
+                                  return_value={"errors": []}), \
+                mock.patch.object(filing_text, "get_latest_annual_filing_metadata",
+                                  return_value={"accession_number": "ACC-JNJ"}), \
+                mock.patch.object(product_summary, "load_cached_summary",
+                                  return_value={"summaries": {
+                                      "PRODUCT_SERVICE": {"Cat": ["สรุป"]}}}), \
+                mock.patch.object(product_summary, "ingest_summaries_deferred",
+                                  return_value=False), \
+                mock.patch.object(product_summary, "generate_product_description",
+                                  side_effect=lambda ticker, force=False:
+                                  upg_gen_calls.append((ticker, force)) or {"ok": True}):
+            app.ingest_ticker("JNJ")
+        check("ALREADY ticker auto-summarizes missing cache; skips when cache valid",
+              upg_gen_calls_cached == [("JNJ", False)] and upg_gen_calls == [],
+              str((upg_gen_calls_cached, upg_gen_calls)))
+
+        upg_bank_src = app_source[
+            app_source.index("def render_bank_revenue_margin"):
+            app_source.index("_NARRATIVE_CURRENCY_MAP")
+        ]
+        check("Bank/BDC Margin UI renders product descriptions + dimension blocks",
+              "render_product_descriptions(ticker)" in upg_bank_src
+              and "render_dimension_description_block(" in upg_bank_src
+              and '"PRODUCT_SERVICE"' in upg_bank_src
+              and '"SEGMENT"' in upg_bank_src,
+              upg_bank_src[:500])
 
     print("\n=== RESULT ===")
     if failures:

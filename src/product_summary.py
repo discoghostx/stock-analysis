@@ -52,13 +52,15 @@ OFFLINE_MESSAGE = (
 # Two-phase bulk refresh / micro-batched Local AI queue settings.
 BULK_AI_BATCH_SIZE = 5
 BATCH_SIZE = BULK_AI_BATCH_SIZE
-BULK_AI_MAX_TOKENS = 1200
-BULK_AI_CONTEXT_TOKENS = LOCAL_CONTEXT_LENGTH
+BULK_AI_MAX_TOKENS = 2500
+BULK_AI_CONTEXT_TOKENS = 12288
 BULK_AI_NARRATIVE_MAX_CHARS = 24_000
 BULK_AI_KEEP_ALIVE = "10m"
 BULK_AI_UNLOAD_KEEP_ALIVE = 0
 BULK_AI_INTER_BATCH_DELAY_SECONDS = 1.5
 BATCH_PROGRESS_TEMPLATE = "[Batch {batch}/{total_batches} · Ticker {index}/{batch_count}: {ticker}]"
+CATEGORY_CHUNK_SIZE = 20
+ERROR_LOG_PATH = PROJECT_ROOT / "data" / "product_summary_errors.log"
 
 
 def prefilter_annual_narrative(
@@ -143,6 +145,71 @@ PROGRESS_70 = "70% · กำลังวิเคราะห์และสร�
 PROGRESS_75 = "75% · สลับใช้โมเดลสำรอง google/gemma-4-12b-qat..."
 PROGRESS_90 = "90% · กำลังบันทึกแคชและเคลียร์หน่วยความจำ GPU/RAM..."
 PROGRESS_100 = "100% · สรุปข้อมูลและเคลียร์ทรัพยากรเสร็จสมบูรณ์"
+
+
+def get_error_log_path() -> Path:
+    env_path = os.environ.get("PRODUCT_SUMMARY_ERROR_LOG_PATH")
+    return Path(env_path) if env_path else Path(ERROR_LOG_PATH)
+
+
+def log_product_summary_error(
+    ticker: str,
+    stage: str,
+    reason: str | None = None,
+    exc: Exception | None = None,
+    accession_number: str | None = None,
+) -> None:
+    """Append a runtime product-summary failure as one JSON line (best-effort)."""
+    try:
+        path = get_error_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "ticker": str(ticker or "").strip().upper(),
+            "stage": str(stage or ""),
+            "reason": str(reason or "").strip()
+            or (f"{type(exc).__name__}: {exc}" if exc is not None else ""),
+            "exception": (
+                f"{type(exc).__name__}: {exc}" if exc is not None else ""
+            ),
+            "accession_number": str(accession_number or "").strip(),
+        }
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _split_categories_for_chunks(
+    categories: dict[str, list[str]],
+    max_items: int = CATEGORY_CHUNK_SIZE,
+) -> list[dict[str, list[str]]]:
+    """Split categories into chunks of at most ``max_items`` entries."""
+    limit = max(1, int(max_items or CATEGORY_CHUNK_SIZE))
+    entries: list[tuple[str, str]] = []
+    for dimension, names in (categories or {}).items():
+        for name in names or []:
+            text_name = str(name or "").strip()
+            if text_name:
+                entries.append((str(dimension), text_name))
+    if not entries:
+        return [{}]
+    chunks: list[dict[str, list[str]]] = []
+    current: dict[str, list[str]] = {}
+    count = 0
+    for dimension, name in entries:
+        if count >= limit:
+            chunks.append(current)
+            current = {}
+            count = 0
+        current.setdefault(dimension, []).append(name)
+        count += 1
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+split_categories_for_chunks = _split_categories_for_chunks
 
 
 def _emit_progress(progress_callback, percent: int, label: str) -> None:
@@ -648,12 +715,14 @@ def _candidate_models(available_ids: list[str], preferred_model: str | None = No
 def _prepare_headless_session(
     preferred_model: str | None = None,
     timeout: float = DETECT_TIMEOUT,
+    context_length: int | None = None,
 ) -> dict:
     """Start headless LM Studio (or Ollama) and load preferred model.
 
     Returns a session dict; never raises. Callers MUST pass it to
     ``_cleanup_headless_session`` in a finally block.
     """
+    effective_context = int(context_length or LOCAL_CONTEXT_LENGTH)
     lm_base = _normalize_base(
         os.environ.get("LMSTUDIO_BASE_URL") or LMSTUDIO_DEFAULT_BASE_URL
     )
@@ -667,7 +736,7 @@ def _prepare_headless_session(
         "model": None,
         "max_tokens": LOCAL_MAX_TOKENS,
         "temperature": LOCAL_TEMPERATURE,
-        "context_length": LOCAL_CONTEXT_LENGTH,
+        "context_length": effective_context,
         "started_by_app": False,
         "lms_started_by_app": False,
         "lms_attempted": True,
@@ -704,12 +773,12 @@ def _prepare_headless_session(
             for model in candidates:
                 if _run_lms([
                     "load", model, "--gpu", "max",
-                    "--context-length", str(LOCAL_CONTEXT_LENGTH), "-y",
+                    "--context-length", str(effective_context), "-y",
                 ], timeout=120.0):
                     loaded_model = model
                     session["started_commands"].append([
                         "lms", "load", model, "--gpu", "max",
-                        "--context-length", str(LOCAL_CONTEXT_LENGTH), "-y",
+                        "--context-length", str(effective_context), "-y",
                     ])
                     break
         if loaded_model:
@@ -762,6 +831,7 @@ def _prepare_headless_session(
 def ensure_local_llm_awake(
     preferred_model: str | None = None,
     timeout: float = DETECT_TIMEOUT,
+    context_length: int | None = None,
 ) -> dict:
     """Auto-wake/launch Local LLM using the single-ticker headless helper.
 
@@ -771,7 +841,8 @@ def ensure_local_llm_awake(
     """
     try:
         return _prepare_headless_session(
-            preferred_model=preferred_model, timeout=timeout
+            preferred_model=preferred_model, timeout=timeout,
+            context_length=context_length,
         )
     except Exception as exc:
         return {"ready": False, "error": str(exc)}
@@ -800,6 +871,10 @@ def _unload_ollama_model(base_url: str, model: str | None) -> None:
 def _cleanup_headless_session(session: dict | None) -> None:
     """Always unload models/stop app-started server and collect GC."""
     session = session or {}
+    if isinstance(session, dict) and session.get("_cleanup_done"):
+        return
+    if isinstance(session, dict):
+        session["_cleanup_done"] = True
     try:
         if session.get("lms_attempted"):
             try:
@@ -1487,6 +1562,7 @@ def call_local_llm(
     provider: str = "lmstudio",
     response_format: dict | None = None,
     keep_alive: Any = None,
+    context_length: int = LOCAL_CONTEXT_LENGTH,
 ) -> str:
     """Call local OpenAI-compatible or Ollama chat endpoint."""
     prompt = _append_no_think(prompt, model)
@@ -1511,7 +1587,7 @@ def call_local_llm(
             "keep_alive": keep_alive if keep_alive is not None else 0,
             "options": {
                 "temperature": LOCAL_TEMPERATURE,
-                "num_ctx": LOCAL_CONTEXT_LENGTH,
+                "num_ctx": int(context_length or LOCAL_CONTEXT_LENGTH),
                 "num_gpu": OLLAMA_NUM_GPU,
                 "num_predict": max_tokens,
             },
@@ -1691,6 +1767,9 @@ def _try_summarize_with_model(
             provider=llm_info.get("provider", "lmstudio"),
             response_format=response_format,
             keep_alive=keep_alive,
+            context_length=int(
+                llm_info.get("context_length") or LOCAL_CONTEXT_LENGTH
+            ),
         )
     except Exception as exc:
         return None, {
@@ -1717,27 +1796,18 @@ def _try_summarize_with_model(
     }
 
 
-def _summarize_with_llm_info(
+def _summarize_categories_once(
     ticker: str,
     narrative_text: str,
     categories: dict[str, list[str]],
     *,
-    accession_number: str,
-    filing_date: str | None,
     form_type: str,
-    cache_path: str | Path | None,
     llm_info: dict,
     timeout: float,
-    progress_callback=None,
     backlog_rpo_text: str = "",
-    backlog_rpo_points: list | None = None,
     keep_alive: Any = None,
+    progress_callback=None,
 ) -> dict:
-    ticker = str(ticker or "").strip().upper()
-    if not narrative_text or not str(narrative_text).strip():
-        return {"ok": False, "error": "empty_filing_text",
-                "message": "ไม่สามารถดึงข้อความรายงานประจำปีได้"}
-    _emit_progress(progress_callback, 70, PROGRESS_70)
     primary_model = str(llm_info.get("model") or LOCAL_MODEL_PRIMARY)
     summaries, attempt_info = _try_summarize_with_model(
         ticker, narrative_text, categories,
@@ -1758,12 +1828,13 @@ def _summarize_with_llm_info(
             provider = str(llm_info.get("provider") or "lmstudio").lower()
             lms_available = llm_info.get("lms_available")
             if provider == "lmstudio" and lms_available is True:
-                # True fallback: flush qwen VRAM before loading gemma.
                 _emit_progress(progress_callback, 75, PROGRESS_75)
                 _run_lms(["unload", "--all"], timeout=30.0)
                 loaded = _run_lms([
                     "load", retry_model, "--gpu", "max",
-                    "--context-length", str(LOCAL_CONTEXT_LENGTH), "-y",
+                    "--context-length", str(int(
+                        llm_info.get("context_length") or LOCAL_CONTEXT_LENGTH
+                    )), "-y",
                 ], timeout=120.0)
                 if not loaded:
                     raw_snippet = str(
@@ -1784,13 +1855,12 @@ def _summarize_with_llm_info(
                 llm_info["model"] = retry_model
             elif provider == "lmstudio":
                 _emit_progress(progress_callback, 75, PROGRESS_75)
-                # Explicit/external server path: still issue unload + gemma
-                # load when CLI is available; allow direct HTTP retry if CLI
-                # is absent (tests/external server managed by caller).
                 _run_lms(["unload", "--all"], timeout=30.0)
                 loaded = _run_lms([
                     "load", retry_model, "--gpu", "max",
-                    "--context-length", str(LOCAL_CONTEXT_LENGTH), "-y",
+                    "--context-length", str(int(
+                        llm_info.get("context_length") or LOCAL_CONTEXT_LENGTH
+                    )), "-y",
                 ], timeout=120.0)
                 if loaded:
                     llm_info["model"] = retry_model
@@ -1830,18 +1900,130 @@ def _summarize_with_llm_info(
                 "attempts": attempts,
                 "raw_snippet": raw_snippet,
             }
-    summary_note = str(
-        (attempt_info.get("backlog_rpo_note") if attempts else "")
-        or (attempts[-1].get("backlog_rpo_note") if attempts else "")
-        or ""
-    ).strip()
+    return {
+        "ok": True,
+        "summaries": summaries,
+        "used_model": used_model,
+        "fallback_used": fallback_used,
+        "attempts": attempts,
+        "attempt_info": attempt_info,
+    }
+
+
+def _summarize_with_llm_info(
+    ticker: str,
+    narrative_text: str,
+    categories: dict[str, list[str]],
+    *,
+    accession_number: str,
+    filing_date: str | None,
+    form_type: str,
+    cache_path: str | Path | None,
+    llm_info: dict,
+    timeout: float,
+    progress_callback=None,
+    backlog_rpo_text: str = "",
+    backlog_rpo_points: list | None = None,
+    keep_alive: Any = None,
+) -> dict:
+    ticker = str(ticker or "").strip().upper()
+    if not narrative_text or not str(narrative_text).strip():
+        log_product_summary_error(
+            ticker, "filing_text", "empty_filing_text",
+            accession_number=accession_number,
+        )
+        return {"ok": False, "error": "empty_filing_text",
+                "message": "ไม่สามารถดึงข้อความรายงานประจำปีได้"}
+    _emit_progress(progress_callback, 70, PROGRESS_70)
+    chunks = _split_categories_for_chunks(categories, CATEGORY_CHUNK_SIZE)
+    merged_summaries: dict[str, dict[str, list[str]]] = {}
+    total_attempts = 0
+    used_model = str(llm_info.get("model") or LOCAL_MODEL_PRIMARY)
+    fallback_used = False
+    notes: list[str] = []
+    response_points: list[dict] = []
+    try:
+        for chunk_index, chunk_categories in enumerate(chunks, start=1):
+            chunk_result = _summarize_categories_once(
+                ticker, narrative_text, chunk_categories,
+                form_type=form_type, llm_info=llm_info,
+                timeout=timeout,
+                backlog_rpo_text=backlog_rpo_text,
+                keep_alive=keep_alive,
+                progress_callback=progress_callback,
+            )
+            attempts = chunk_result.get("attempts") or []
+            total_attempts += len(attempts)
+            if not chunk_result.get("ok"):
+                error_code = str(chunk_result.get("error") or "invalid_summary_json")
+                message = str(chunk_result.get("message") or error_code)
+                log_product_summary_error(
+                    ticker,
+                    f"llm_chunk_{chunk_index}" if len(chunks) > 1 else "llm_summarize",
+                    reason=message,
+                    accession_number=accession_number,
+                )
+                if len(chunks) == 1:
+                    return chunk_result
+                return {
+                    "ok": False,
+                    "error": error_code,
+                    "message": (
+                        f"chunk {chunk_index}/{len(chunks)}: {message}"
+                    ),
+                    "attempts": attempts,
+                    "raw_snippet": chunk_result.get("raw_snippet", ""),
+                    "chunk_index": chunk_index,
+                    "chunks": len(chunks),
+                }
+            used_model = str(chunk_result.get("used_model") or used_model)
+            fallback_used = fallback_used or bool(chunk_result.get("fallback_used"))
+            for dimension, dim_values in (chunk_result.get("summaries") or {}).items():
+                if not isinstance(dim_values, dict):
+                    continue
+                target = merged_summaries.setdefault(dimension, {})
+                for name, bullets in dim_values.items():
+                    if bullets:
+                        target[name] = list(bullets)[:5]
+            attempt_info = chunk_result.get("attempt_info") or {}
+            attempts = chunk_result.get("attempts") or []
+            chunk_note = str(
+                attempt_info.get("backlog_rpo_note")
+                or (attempts[-1].get("backlog_rpo_note") if attempts else "")
+                or ""
+            ).strip()
+            if chunk_note and chunk_note not in notes:
+                notes.append(chunk_note)
+            chunk_points = (
+                (attempt_info.get("backlog_rpo_points") if attempt_info else None)
+                or (attempts[-1].get("backlog_rpo_points") if attempts else None)
+                or []
+            )
+            if isinstance(chunk_points, list):
+                response_points.extend(chunk_points)
+    except Exception as exc:
+        log_product_summary_error(
+            ticker, "llm_summarize_exception", reason=str(exc), exc=exc,
+            accession_number=accession_number,
+        )
+        return {
+            "ok": False, "error": "unexpected_llm_exception",
+            "message": f"สรุปรายละเอียดสินค้าไม่สำเร็จ: {exc}",
+        }
+    if not merged_summaries:
+        log_product_summary_error(
+            ticker, "llm_summarize", reason="empty_summary_after_chunks",
+            accession_number=accession_number,
+        )
+        return {
+            "ok": False, "error": "invalid_summary_json",
+            "message": "Local LLM ไม่ได้ตอบเป็น JSON ตามรูปแบบที่กำหนด",
+            "attempts": total_attempts,
+        }
+    summary_note = " ".join(notes).strip()
     merged_points: list[dict] = []
     seen_point_keys: set[tuple[str, str]] = set()
-    for point in list(backlog_rpo_points or []) + list(
-        (attempt_info.get("backlog_rpo_points") if attempts else None)
-        or (attempts[-1].get("backlog_rpo_points") if attempts else None)
-        or []
-    ):
+    for point in list(backlog_rpo_points or []) + response_points:
         if not isinstance(point, dict):
             continue
         point_key = (
@@ -1853,7 +2035,7 @@ def _summarize_with_llm_info(
         seen_point_keys.add(point_key)
         merged_points.append(point)
     record = save_cached_summary(
-        ticker, accession_number, summaries,
+        ticker, accession_number, merged_summaries,
         filing_date=filing_date,
         form_type=form_type,
         model=used_model,
@@ -1868,7 +2050,8 @@ def _summarize_with_llm_info(
         "model": used_model,
         "provider": llm_info.get("provider"),
         "fallback_used": fallback_used,
-        "attempts": len(attempts),
+        "attempts": total_attempts,
+        "chunks": len(chunks),
         "backlog_rpo_note": summary_note,
     }
 
@@ -2001,7 +2184,7 @@ def generate_product_description(
         categories = get_revenue_segment_categories(ticker, conn=conn)
         cached_before = (
             _cached_current_summary(ticker, conn=conn, cache_path=cache_path)
-            if not force and filing is None and any(categories.values())
+            if not force and filing is None
             else None
         )
         if cached_before is not None:
@@ -2018,6 +2201,9 @@ def generate_product_description(
                     "ok": False, "error": "filing_fetch_failed",
                     "message": f"ไม่สามารถดึงรายงานประจำปีได้: {exc}",
                 }
+                log_product_summary_error(
+                    ticker, "filing_fetch", reason=str(exc), exc=exc
+                )
             if filing_data is not None:
                 if not any(categories.values()):
                     categories = resolve_summary_categories(
@@ -2028,6 +2214,10 @@ def generate_product_description(
                         "ok": False, "error": "no_categories",
                         "message": "ไม่พบรายชื่อ Product / Service หรือ Business Segments ในฐานข้อมูล",
                     }
+                    log_product_summary_error(
+                        ticker, "categories", reason="no_categories",
+                        accession_number=str(filing_data.get("accession_number") or ""),
+                    )
                 else:
                     emit(40, PROGRESS_40)
                     filing_points = _points_from_filing_data(
@@ -2057,6 +2247,11 @@ def generate_product_description(
                             if not session.get("ready"):
                                 result = {"ok": False, "error": "offline",
                                           "message": OFFLINE_MESSAGE}
+                                log_product_summary_error(
+                                    ticker, "local_llm_offline",
+                                    reason=OFFLINE_MESSAGE,
+                                    accession_number=str(filing_data.get("accession_number") or ""),
+                                )
                             else:
                                 result = _summarize_with_llm_info(
                                     ticker,
@@ -2080,9 +2275,16 @@ def generate_product_description(
                                 "ok": False, "error": "headless_failed",
                                 "message": f"สรุปรายละเอียดสินค้าไม่สำเร็จ: {exc}",
                             }
+                            log_product_summary_error(
+                                ticker, "headless", reason=str(exc), exc=exc,
+                                accession_number=str(filing_data.get("accession_number") or ""),
+                            )
     except Exception as exc:
         result = {"ok": False, "error": "unexpected_error",
                   "message": f"สรุปรายละเอียดสินค้าไม่สำเร็จ: {exc}"}
+        log_product_summary_error(
+            ticker, "unexpected", reason=str(exc), exc=exc
+        )
     finally:
         # 90% always runs even on error, before GPU/RAM cleanup.
         emit(90, PROGRESS_90)
@@ -2125,11 +2327,11 @@ def summarize_tickers_batch(
     """Micro-batched (default 5) Local AI summarization with save-per-ticker.
 
     - Pending tickers are processed in batches of ``batch_size``.
-    - Each ticker gets one stateless single-turn prompt, with Item 1 / Item 4
-      narrative pre-filtered and capped at ~24,000 chars (max_tokens=1200,
-      num_ctx=9600).
+    - Categories > 20 are split into chunks (<=20 per request) and merged.
+    - Stateless single-turn prompts; Item 1 / Item 4 pre-filtered/capped;
+      max_tokens=2500, context_length=12288.
     - Model stays warm via ``keep_alive="10m"`` within batches; between
-      batches pause 1.5s + gc.collect(); final cleanup unloads (keep_alive=0).
+      batches pause 1.5s + gc.collect(); cleanup always unloads in finally.
     - Each summary is persisted immediately so interrupted runs resume.
     """
     batch_size = max(1, int(batch_size or BULK_AI_BATCH_SIZE))
@@ -2144,6 +2346,7 @@ def summarize_tickers_batch(
         "batch_size": batch_size,
         "max_tokens": BULK_AI_MAX_TOKENS,
         "context_length": BULK_AI_CONTEXT_TOKENS,
+        "category_chunk_size": CATEGORY_CHUNK_SIZE,
     }
     normalized_tickers: list[str] = []
     for raw in tickers or []:
@@ -2164,6 +2367,9 @@ def summarize_tickers_batch(
             )
             if not meta or not meta.get("accession_number"):
                 result["no_metadata"].append(ticker)
+                log_product_summary_error(
+                    ticker, "metadata", reason="no 10-K/20-F annual filing"
+                )
                 continue
             accession = str(meta.get("accession_number"))
             cached = load_cached_summary(ticker, accession, path=cache_path)
@@ -2171,19 +2377,29 @@ def summarize_tickers_batch(
                 result["skipped"].append(ticker)
                 continue
             pending.append((ticker, meta))
-        if not pending:
-            return result
-        total_batches = (len(pending) + batch_size - 1) // batch_size
-        session: dict[str, Any] = {}
+        total_batches = (
+            (len(pending) + batch_size - 1) // batch_size if pending else 0
+        )
+        session: dict[str, Any] = (
+            llm_info if isinstance(llm_info, dict) else {}
+        )
         try:
-            if llm_info is not None:
-                session = llm_info
-            else:
-                session = _prepare_headless_session(preferred_model=preferred_model)
+            if not pending:
+                return result
+            if llm_info is None or not session:
+                session = _prepare_headless_session(
+                    preferred_model=preferred_model,
+                    context_length=BULK_AI_CONTEXT_TOKENS,
+                )
             if not session.get("ready"):
                 result["ok"] = False
                 result["error"] = "offline"
                 result["message"] = OFFLINE_MESSAGE
+                log_product_summary_error(
+                    ticker=",".join(t for t, _m in pending),
+                    stage="local_llm_offline",
+                    reason=OFFLINE_MESSAGE,
+                )
                 return result
             batch_llm_info = dict(session)
             batch_llm_info["max_tokens"] = BULK_AI_MAX_TOKENS
@@ -2224,6 +2440,13 @@ def summarize_tickers_batch(
                                 "ok": False, "error": "no_categories",
                             }
                             result["errors"].append(f"{ticker}: no categories")
+                            log_product_summary_error(
+                                ticker, "categories", reason="no_categories",
+                                accession_number=str(
+                                    filing_data.get("accession_number")
+                                    or meta.get("accession_number") or ""
+                                ),
+                            )
                             continue
                         accession = str(
                             filing_data.get("accession_number")
@@ -2267,8 +2490,14 @@ def summarize_tickers_batch(
                         if item_result.get("ok"):
                             result["processed"].append(ticker)
                         else:
-                            result["errors"].append(
-                                f"{ticker}: {item_result.get('message') or item_result.get('error')}"
+                            error_message = str(
+                                item_result.get("message")
+                                or item_result.get("error") or ""
+                            )
+                            result["errors"].append(f"{ticker}: {error_message}")
+                            log_product_summary_error(
+                                ticker, "llm_summarize",
+                                reason=error_message, accession_number=accession,
                             )
                     except Exception as exc:
                         result["results"][ticker] = {
@@ -2276,6 +2505,9 @@ def summarize_tickers_batch(
                             "message": str(exc),
                         }
                         result["errors"].append(f"{ticker}: {exc}")
+                        log_product_summary_error(
+                            ticker, "batch_item", reason=str(exc), exc=exc
+                        )
                 if batch_index < total_batches:
                     try:
                         time.sleep(float(inter_batch_delay))
@@ -2287,10 +2519,19 @@ def summarize_tickers_batch(
                         pass
             return result
         finally:
-            _cleanup_headless_session(session)
+            if session:
+                try:
+                    _cleanup_headless_session(session)
+                finally:
+                    if isinstance(session, dict):
+                        session["_cleanup_done"] = True
     except Exception as exc:
         result["ok"] = False
         result["errors"].append(str(exc))
+        log_product_summary_error(
+            ticker=",".join(normalized_tickers) if normalized_tickers else "",
+            stage="batch_outer", reason=str(exc), exc=exc,
+        )
         return result
     finally:
         if owns and local_conn is not None:
