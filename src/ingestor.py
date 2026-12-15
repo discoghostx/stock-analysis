@@ -1124,19 +1124,36 @@ def auto_populate_segment_kpis(
         for raw in facts_df.to_dict("records"):
             concept = str(raw.get("concept") or "")
             local = concept.split(":")[-1]
-            is_rpo = ("RevenueRemainingPerformanceObligation" in local
-                      or "RemainingPerformanceObligation" in local)
             lower = local.lower()
+            is_percentage = "percentage" in lower or "percent" in lower
+            is_rpo = (not is_percentage and (
+                local in RPO_CONCEPT_TAGS
+                or "RevenueRemainingPerformanceObligation" in local
+                or "RemainingPerformanceObligation" in local
+                or "TransactionPriceAllocatedToRemainingPerformanceObligations" in local
+            ))
+            is_backlog = (not is_percentage and (
+                local in BACKLOG_CONCEPT_TAGS
+                or "backlog" in lower
+                or "unfilledorders" in lower
+            ))
             word_source = re.sub(r"([a-z])([A-Z])", r"\1 \2", local)
             words = {word.rstrip("s") for word in re.findall(r"[a-z]+", word_source.lower())}
             is_count = any(token in words for token in count_tokens)
             unit = str(raw.get("unit") or "").strip()
             unit_upper = unit.upper()
-            if not is_rpo and not is_count:
-                continue
-            if not is_rpo and (unit_upper in excluded_units
-                               or unit_upper in currency_units):
-                continue
+            if is_backlog:
+                # Order Backlog is a distinct monetary KPI; never merge with RPO.
+                if unit_upper not in currency_units:
+                    continue
+            elif is_rpo:
+                if unit_upper not in currency_units:
+                    continue
+            else:
+                if not is_count:
+                    continue
+                if unit_upper in excluded_units or unit_upper in currency_units:
+                    continue
             value = _num(raw.get("numeric_value"))
             if value is None:
                 continue

@@ -736,6 +736,10 @@ def main() -> int:
          "segment_name": "Company-wide", "unit": "USD",
          "period_label": "FY2022", "kpi_value": 1000,
          "source_note": "AUTO_SEC:us-gaap:RevenueRemainingPerformanceObligation"},
+        {"kpi_name": "OrderBacklog",
+         "segment_name": "Company-wide", "unit": "USD",
+         "period_label": "FY2022", "kpi_value": 750,
+         "source_note": "AUTO_SEC:us-gaap:OrderBacklog"},
         {"kpi_name": "NumberOfReportableSegments", "segment_name": "Company-wide",
          "unit": "segment", "period_label": "FY2022", "kpi_value": 3,
          "source_note": "AUTO_SEC:us-gaap:NumberOfReportableSegments"},
@@ -751,8 +755,11 @@ def main() -> int:
           and "source_note" not in kpi_pivot.columns
           and "Revenue (latest FY)" not in kpi_pivot.columns,
           str(kpi_pivot.to_dict("records")))
-    check("KPI pivot: RPO normalized + latest 5 FY columns + YoY",
-          "งานในมือ / Backlog (RPO)" in set(kpi_pivot["ตัวชี้วัด (KPI)"])
+    kpi_names = set(kpi_pivot["ตัวชี้วัด (KPI)"])
+    check("KPI pivot: RPO vs Order Backlog separate labels + latest 5 FY + YoY",
+          "RPO (Remaining Performance Obligation — สัญญาผูกพัน ASC 606)" in kpi_names
+          and "Order Backlog (คำสั่งซื้อคงค้างรอส่งมอบ)" in kpi_names
+          and "งานในมือ / Backlog (RPO)" not in kpi_names
           and {"FY 2021", "FY 2022"} <= set(kpi_pivot.columns)
           and "YoY (%)" in kpi_pivot.columns,
           str(kpi_pivot.columns.tolist()))

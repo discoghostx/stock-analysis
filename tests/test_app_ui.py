@@ -461,6 +461,36 @@ def main() -> int:
           == [7_500_000_000.0, 12_000_000_000.0]
           and missing_rpo_backlog == [],
           str([(f.line_item, f.value) for f in extracted_rpo_backlog]))
+    asml_rpo_backlog = app.load_rpo_backlog_data("ASML")
+    asml_rpo = asml_rpo_backlog["metrics"]["rpo"]
+    expected_asml_usd = 46_500_000_000.0 * 1.1747292280197144
+    check("Section 6 FX: ASML EUR RPO converted to USD (no adr_ratio division)",
+          asml_rpo.get("value") is not None
+          and abs(float(asml_rpo["value"]) - expected_asml_usd) < 1.0
+          and float(asml_rpo["value"]) != 46_500_000_000.0
+          and abs(float(asml_rpo["value"]) - expected_asml_usd / 1.0) < 1.0
+          and asml_rpo.get("history") and len(asml_rpo["history"]) >= 2
+          and asml_rpo_backlog["metrics"]["backlog"].get("value") is None,
+          str(asml_rpo.get("value")))
+    twd_fx_rates = {
+        "reporting_currency": "TWD",
+        "by_period_end": {"2025-12-31": 0.03125},
+        "by_year": {2025: 0.03125},
+        "latest": 0.03125,
+    }
+    twd_pivot = app.format_operational_kpis([
+        {"ticker": "TSM", "segment_name": "Company-wide",
+         "kpi_name": "OrderBacklog", "unit": "TWD",
+         "period_label": "FY2025", "kpi_value": 1_000_000.0,
+         "source_note": "AUTO_SEC:us-gaap:OrderBacklog | unit=TWD | period_end=2025-12-31"},
+    ], twd_fx_rates)
+    twd_row = twd_pivot[twd_pivot["ตัวชี้วัด (KPI)"].str.contains("Order Backlog", na=False)]
+    check("Section 6 FX: TWD Order Backlog -> USD pivot (never divide by ADR ratio)",
+          not twd_row.empty
+          and str(twd_row.iloc[0]["หน่วย"]) == "USD"
+          and abs(float(twd_row.iloc[0]["FY 2025"]) - 31_250.0) < 1e-6
+          and abs(float(twd_row.iloc[0]["FY 2025"]) - 31_250.0 / 5.0) > 1.0,
+          str(twd_row.to_dict("records")))
     mix_dimension = next(
         dim for dim in ("PRODUCT_SERVICE", "SEGMENT")
         if segment_analysis["revenue_mix"].get(dim, {}).get("rows")
@@ -1792,20 +1822,26 @@ def main() -> int:
               and "5.2 แยกตามสายธุรกิจ" in revenue_text,
               revenue_text[:1200])
         ui_metric_items = list(at.metric)
-        check("Revenue deep dive: RPO & Backlog two separate lines + trend chart",
-              "RPO & Backlog (งานในมือรอรับรู้รายได้และคำสั่งซื้อคงค้าง)" in revenue_text
+        check("Section 6: RPO vs Order Backlog separate USD lines + pivot + chart",
+              "RPO & Backlog (งานในมือรอรับรู้รายได้และคำสั่งซื้อคงค้าง)" not in revenue_text
+              and "6. ตัวชี้วัดเชิงปริมาณรายกลุ่ม (Segment Operational KPIs)"
+              in revenue_text
+              and "RPO & Order Backlog (USD)" in revenue_text
               and "RPO (Remaining Performance Obligation — สัญญาผูกพัน ASC 606)"
               in revenue_text
               and "Order Backlog (คำสั่งซื้อคงค้างรอส่งมอบ)" in revenue_text
-              and any(item.label == "Latest RPO ($)" and item.value != "N/A"
+              and any(item.label == "Latest Value ($)" and item.value != "N/A"
                       for item in ui_metric_items)
               and any(item.label == "RPO / Annual Revenue (x)"
                       for item in ui_metric_items)
-              and any("N/A — ไม่ได้เปิดเผยข้อมูล Backlog ใน XBRL" in str(item.value)
+              and any(item.label == "YoY Growth (%)"
+                      for item in ui_metric_items)
+              and any("N/A — ไม่ได้เปิดเผยข้อมูลใน XBRL" in str(item.value)
                       for item in at.info)
               and "def load_rpo_backlog_data" in app_source
-              and "def render_rpo_backlog_section" in app_source
-              and "render_rpo_backlog_section(ticker)" in app_source
+              and "def render_rpo_backlog_section" not in app_source
+              and "render_rpo_backlog_section(ticker)" not in app_source
+              and "load_ticker_kpi_fx_map" in app_source
               and "กราฟ RPO / Backlog ย้อนหลัง" in app_source
               and "go.Scatter(" in app_source,
               str([(item.label, item.value) for item in ui_metric_items

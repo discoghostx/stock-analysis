@@ -144,29 +144,41 @@ def main() -> int:
           and "ROIC (%)" in html_all
           and "ROE (%)" in html_all
           and "งบรายไตรมาส" in html_all)
-    check("revenue_margins: segment tables + KPI + revenue/margin charts",
+    check("revenue_margins: segment tables + Section 6 KPI + revenue/margin charts",
           "Revenue Mix —" in html_all
-          and "Operational / Segment KPIs" in html_all
+          and "6. ตัวชี้วัดเชิงปริมาณรายกลุ่ม (Segment Operational KPIs)" in html_all
           and "Margin Trends" in html_all
           and "Revenue Mix Chart" in html_all)
-    check("RPO & Backlog: two separate lines + metrics + historical chart",
-          "RPO & Backlog (งานในมือรอรับรู้รายได้และคำสั่งซื้อคงค้าง)" in html_all
+    check("Section 6: RPO vs Order Backlog separate USD lines + pivot + chart (no top block)",
+          "6. ตัวชี้วัดเชิงปริมาณรายกลุ่ม (Segment Operational KPIs)" in html_all
+          and "RPO & Order Backlog (USD)" in html_all
           and "RPO (Remaining Performance Obligation — สัญญาผูกพัน ASC 606)" in html_all
           and "Order Backlog (คำสั่งซื้อคงค้างรอส่งมอบ)" in html_all
-          and "N/A — ไม่ได้เปิดเผยข้อมูล Backlog ใน XBRL" in html_all
+          and "Latest Value ($)" in html_all
           and "RPO / Annual Revenue (x)" in html_all
           and "Backlog / Annual Revenue (x)" in html_all
+          and "N/A — ไม่ได้เปิดเผยข้อมูลใน XBRL" in html_all
+          and "Multi-Year Operational KPI Pivot (USD)" in html_all
           and "กราฟ RPO / Backlog ย้อนหลัง" in html_all
-          and "canonical_financials (line_item rpo/backlog)" in html_all,
-          "RPO/Backlog block missing")
+          and "RPO & Backlog (งานในมือรอรับรู้รายได้และคำสั่งซื้อคงค้าง)" not in html_all,
+          "Section 6 RPO/Backlog block missing")
     html_jpm_rm = pdf_exporter.build_stock_report_html(
         "JPM", ["revenue_margins"], {}, None
     )
-    check("RPO & Backlog: clean empty-state notice when neither disclosed",
+    check("Section 6: clean empty-state notice when neither RPO nor Backlog disclosed",
           "ไม่พบข้อมูล RPO และ Backlog ใน XBRL" in html_jpm_rm
           and "rpo-backlog-empty" in html_jpm_rm
-          and "ไม่ได้เปิดเผยข้อมูล RPO ใน XBRL" in html_jpm_rm
-          and "ไม่ได้เปิดเผยข้อมูล Backlog ใน XBRL" in html_jpm_rm)
+          and "N/A — ไม่ได้เปิดเผยข้อมูลใน XBRL" in html_jpm_rm)
+    html_asml_rm = pdf_exporter.build_stock_report_html(
+        "ASML", ["overview", "revenue_margins"], {}, None, orientation="landscape"
+    )
+    check("Section 6 FX: ASML EUR RPO converted to USD in PDF",
+          "RPO (Remaining Performance Obligation — สัญญาผูกพัน ASC 606)"
+          in html_asml_rm
+          and "$54.62B" in html_asml_rm
+          and "Multi-Year Operational KPI Pivot (USD)" in html_asml_rm
+          and "RPO & Backlog (งานในมือรอรับรู้รายได้และคำสั่งซื้อคงค้าง)"
+          not in html_asml_rm)
     check("valuation: multiples, PEG, DCF, Graham, relative/DDM, zones, audit",
           "Trailing PEG" in html_all
           and "Forward PEG" in html_all
@@ -331,12 +343,13 @@ def main() -> int:
     edge_path = pdf_exporter._find_edge_executable()
     if edge_path:
         real_html = pdf_exporter.build_stock_report_html(
-            "AVGO", ["overview", "revenue_margins"], {}, None,
+            "ASML", ["overview", "revenue_margins"], {}, None,
             orientation="landscape",
         )
         real_pdf = pdf_exporter.render_pdf_bytes(real_html)
-        check("render: real headless Microsoft Edge produces valid PDF bytes",
-              real_pdf.startswith(b"%PDF") and len(real_pdf) > 1000,
+        check("render: real headless Microsoft Edge produces valid ASML PDF bytes",
+              real_pdf.startswith(b"%PDF") and len(real_pdf) > 1000
+              and "$54.62B" in real_html,
               f"bytes={len(real_pdf)}")
     else:
         check("render: real headless Microsoft Edge produces valid PDF bytes",

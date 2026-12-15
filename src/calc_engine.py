@@ -3401,26 +3401,91 @@ def build_ai_analysis_context(conn, ticker: str, include_narrative: bool = True,
     return "\n".join(lines)
 
 
+KPI_RPO_LABEL = "RPO (Remaining Performance Obligation — สัญญาผูกพัน ASC 606)"
+KPI_BACKLOG_LABEL = "Order Backlog (คำสั่งซื้อคงค้างรอส่งมอบ)"
+KPI_CURRENCY_UNITS = frozenset({
+    "USD", "EUR", "TWD", "NOK", "GBP", "JPY", "CAD", "AUD", "CHF", "CNY",
+    "HKD", "SGD", "KRW", "INR", "BRL", "MXN",
+})
+
+
 def _normalize_kpi_name(name: str, source_note: str) -> tuple[str, str]:
     """Return (display KPI name, normalized unit) for an operational KPI."""
-    haystack = f"{name} {source_note}".lower()
+    raw_name = str(name or "").strip()
+    haystack = f"{raw_name} {source_note}".lower()
     compact = re.sub(r"[^a-z0-9]", "", haystack)
     if any(token in compact for token in
            ("numberofoperatingsegments", "numberofreportablesegments",
             "numberofreportingunits", "employeeservicesharebasedcompensation")):
         return "", ""
     if any(token in compact for token in
+           ("remainingperformanceobligationpercentage", "backlogpercentage",
+            "backlogpercent", "remainingperformanceobligationspercentage")):
+        return "", ""
+    if any(token in compact for token in
            ("entitynumberofemployees", "numberofemployees", "numberofemployee",
             "headcount", "employeecount")):
         return "จำนวนพนักงาน (Employees)", "คน"
+    # Backward-compatible mapping for legacy merged rows.
+    if "งานในมือ" in raw_name or "backlog (rpo)" in raw_name.lower():
+        return KPI_RPO_LABEL, ""
     if any(token in compact for token in
-           ("revenueremainingperformanceobligation", "remainingperformanceobligation",
-            "remainingperformanceobligation", "backlog")):
-        return "งานในมือ / Backlog (RPO)", ""
-    display = str(name or "").strip()
+           ("orderbacklog", "unfilledorders", "unfilledorderbacklog", "backlog")):
+        return KPI_BACKLOG_LABEL, ""
+    if any(token in compact for token in
+           ("revenueremainingperformanceobligation",
+            "remainingperformanceobligation",
+            "transactionpriceallocatedtoremainperformanceobligations",
+            "remainingperformanceobligations",
+            "contractwithcustomerliability")):
+        return KPI_RPO_LABEL, ""
+    display = raw_name
     display = re.sub(r"\s+", " ", display)
     display = display.replace("Number Of", "Number of")
     return display, ""
+
+
+def classify_rpo_backlog_kpi(name: str, source_note: str = "") -> str | None:
+    """Return 'rpo' or 'backlog' for a normalized operational KPI row."""
+    label, _ = _normalize_kpi_name(name, source_note)
+    if label == KPI_RPO_LABEL:
+        return "rpo"
+    if label == KPI_BACKLOG_LABEL:
+        return "backlog"
+    return None
+
+
+def convert_operational_kpi_value(
+    value,
+    unit: str | None,
+    *,
+    row: dict | None = None,
+    fx_rates=None,
+    period_end: str | None = None,
+    fiscal_year: int | None = None,
+    period_label: str | None = None,
+) -> tuple[float | None, str]:
+    """Convert an operational KPI value to USD using canonical FX logic.
+
+    USD stays as-is; non-USD currency values are multiplied by fx_to_usd
+    (never by/through adr_ratio). Missing FX returns (None, 'USD') so callers
+    show N/A instead of fabricating values or 0.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None, _normalize_kpi_unit(unit)
+    unit_norm = _normalize_kpi_unit(unit)
+    if unit_norm == "USD":
+        return number, "USD"
+    if unit_norm not in KPI_CURRENCY_UNITS:
+        return number, unit_norm
+    rate = _f((row or {}).get("fx_to_usd"))
+    if rate is None or rate <= 0:
+        rate = _kpi_lookup_fx_rate(fx_rates, unit_norm, period_end, fiscal_year, period_label)
+    if rate is not None and rate > 0:
+        return number * rate, "USD"
+    return None, "USD"
 
 
 def _normalize_kpi_unit(unit: str | None) -> str:
@@ -3437,6 +3502,28 @@ def _normalize_kpi_unit(unit: str | None) -> str:
         return "TWD"
     if lowered in ("nok", "kr"):
         return "NOK"
+    if lowered in ("jpy", "¥"):
+        return "JPY"
+    if lowered in ("cad", "c$"):
+        return "CAD"
+    if lowered in ("aud", "a$"):
+        return "AUD"
+    if lowered in ("chf",):
+        return "CHF"
+    if lowered in ("cny", "cn¥"):
+        return "CNY"
+    if lowered in ("hkd",):
+        return "HKD"
+    if lowered in ("sgd", "s$"):
+        return "SGD"
+    if lowered in ("krw",):
+        return "KRW"
+    if lowered in ("inr",):
+        return "INR"
+    if lowered in ("brl",):
+        return "BRL"
+    if lowered in ("mxn",):
+        return "MXN"
     aliases = {
         "security": "หลักทรัพย์", "securities": "หลักทรัพย์",
         "contract": "สัญญา", "contracts": "สัญญา",
@@ -3448,13 +3535,116 @@ def _normalize_kpi_unit(unit: str | None) -> str:
     return aliases.get(lowered, value or "N/A")
 
 
-def format_operational_kpis(kpi_rows: list[dict]) -> pd.DataFrame:
-    """Normalize operational KPI rows into a 5-year pivot table.
+def _kpi_lookup_fx_rate(
+    fx_rates,
+    unit: str,
+    period_end: str | None = None,
+    fiscal_year: int | None = None,
+    period_label: str | None = None,
+) -> float | None:
+    """Resolve an FX rate to USD from scalar/dict lookup maps."""
+    if fx_rates is None:
+        return None
+    if isinstance(fx_rates, (int, float)):
+        rate = _f(fx_rates)
+        return rate if rate and rate > 0 else None
+    if not isinstance(fx_rates, dict):
+        return None
+    if str(fx_rates.get("reporting_currency") or "").upper() == "USD":
+        return 1.0
+    by_end = fx_rates.get("by_period_end") if isinstance(fx_rates.get("by_period_end"), dict) else {}
+    by_year = fx_rates.get("by_year") if isinstance(fx_rates.get("by_year"), dict) else {}
+    if period_end and str(period_end)[:10] in by_end:
+        rate = _f(by_end[str(period_end)[:10]])
+        if rate and rate > 0:
+            return rate
+    if fiscal_year is not None:
+        for key in (fiscal_year, str(fiscal_year)):
+            if key in by_year:
+                rate = _f(by_year[key])
+                if rate and rate > 0:
+                    return rate
+    candidates = [
+        (unit, period_end), (period_end, unit), f"{unit}:{period_end}",
+        (unit, fiscal_year), (fiscal_year, unit), f"{unit}:{fiscal_year}",
+        (unit, period_label), f"{unit}:{period_label}",
+        period_end, fiscal_year, period_label, unit, "latest",
+    ]
+    for key in candidates:
+        if key in fx_rates:
+            rate = _f(fx_rates[key])
+            if rate and rate > 0:
+                return rate
+    return None
 
-    Structural XBRL tags are removed. Employee and RPO tags are grouped under
-    readable labels. Columns are: KPI, segment, unit, last five fiscal years
-    (``FY YYYY``) and latest ``YoY (%)``. Source notes are intentionally
-    omitted from the returned table.
+
+def load_kpi_fx_map(conn, ticker: str) -> dict:
+    """Return canonical FX-to-USD rates for a ticker's operational KPIs.
+
+    RPO/Backlog facts are point-in-time (BS) and use period-end FX; other
+    canonical facts provide fallback period/year rates. Non-USD reporters
+    never fall back to 1.0 and company-wide totals are never divided by
+    ``adr_ratio``.
+    """
+    company = conn.execute(
+        "SELECT reporting_currency FROM companies WHERE ticker=?", (ticker,)
+    ).fetchone()
+    reporting = (
+        str(company["reporting_currency"]).upper()
+        if company is not None and company["reporting_currency"] else None
+    )
+    if reporting == "USD":
+        return {
+            "reporting_currency": "USD", "by_period_end": {},
+            "by_year": {}, "latest": 1.0, "USD": 1.0,
+        }
+    rows = conn.execute(
+        "SELECT period_end_date, period_type, fiscal_year, statement_type,"
+        " line_item, fx_to_usd FROM canonical_financials"
+        " WHERE ticker=? AND fx_to_usd IS NOT NULL AND fx_to_usd > 0"
+        " AND value_usd IS NOT NULL"
+        " ORDER BY CASE WHEN line_item IN ('rpo','backlog') THEN 0"
+        "               WHEN statement_type='BS' THEN 1"
+        "               WHEN statement_type IN ('IS','CF') AND period_type='Y' THEN 2"
+        "               ELSE 3 END, period_end_date DESC",
+        (ticker,),
+    ).fetchall()
+    by_end: dict[str, float] = {}
+    by_year: dict[int, float] = {}
+    latest = None
+    for raw in rows:
+        row = dict(raw)
+        rate = _f(row.get("fx_to_usd"))
+        if rate is None or rate <= 0:
+            continue
+        if latest is None:
+            latest = rate
+        end_key = str(row.get("period_end_date") or "")[:10]
+        if end_key:
+            by_end.setdefault(end_key, rate)
+        fy = row.get("fiscal_year")
+        try:
+            fy_int = int(fy) if fy is not None else None
+        except (TypeError, ValueError):
+            fy_int = None
+        if fy_int is not None:
+            by_year.setdefault(fy_int, rate)
+    return {
+        "reporting_currency": reporting,
+        "by_period_end": by_end,
+        "by_year": by_year,
+        "latest": latest,
+    }
+
+
+def format_operational_kpis(kpi_rows: list[dict], fx_rates=None) -> pd.DataFrame:
+    """Normalize operational KPI rows into a 5-year USD pivot table.
+
+    Structural XBRL tags are removed. RPO and Order Backlog are separate
+    canonical labels (never merged). Currency KPIs are converted to USD via
+    period/year FX rates; missing FX stays unconverted (never fabricated and
+    never divided by ADR ratio). Columns: KPI, segment, unit, last five fiscal
+    years (``FY YYYY``) and latest ``YoY (%)``.
     """
     columns = ["ตัวชี้วัด (KPI)", "กลุ่มธุรกิจ", "หน่วย", "YoY (%)"]
     if kpi_rows is None:
@@ -3465,6 +3655,7 @@ def format_operational_kpis(kpi_rows: list[dict]) -> pd.DataFrame:
         return pd.DataFrame(columns=columns)
     normalized: dict[tuple, dict[int, dict]] = {}
     years: set[int] = set()
+    fx_cache: dict[str, dict] = {}
     for row in kpi_rows:
         raw_name = str(row.get("kpi_name") or "")
         source_note = str(row.get("source_note") or "")
@@ -3484,10 +3675,45 @@ def format_operational_kpis(kpi_rows: list[dict]) -> pd.DataFrame:
         is_annual = bool(re.search(r"FY\s*20\d{2}", period, flags=re.I))
         unit = employee_unit or _normalize_kpi_unit(row.get("unit"))
         segment = str(row.get("segment_name") or "Company-wide").strip()
+        period_end_raw = row.get("period_end")
+        if not period_end_raw:
+            end_match = re.search(r"period_end=(\d{4}-\d{2}-\d{2})", source_note)
+            period_end_raw = end_match.group(1) if end_match else ""
+        period_end = str(period_end_raw or "")[:10]
+        # Convert currency KPIs (RPO/Backlog and others) to USD.
+        if unit in KPI_CURRENCY_UNITS and unit != "USD":
+            rate = _f(row.get("fx_to_usd"))
+            if rate is None or rate <= 0:
+                rate = _kpi_lookup_fx_rate(
+                    fx_rates, unit, period_end, year, period
+                )
+            if rate is None or rate <= 0:
+                row_ticker = str(row.get("ticker") or "").strip().upper()
+                if row_ticker:
+                    if row_ticker not in fx_cache:
+                        try:
+                            conn_fx = get_connection()
+                            try:
+                                fx_cache[row_ticker] = load_kpi_fx_map(conn_fx, row_ticker)
+                            finally:
+                                conn_fx.close()
+                        except Exception:
+                            fx_cache[row_ticker] = {}
+                    ticker_fx = fx_cache[row_ticker]
+                    if str(ticker_fx.get("reporting_currency") or "").upper() == "USD":
+                        rate = 1.0
+                    elif str(ticker_fx.get("reporting_currency") or "").upper() == unit:
+                        rate = _kpi_lookup_fx_rate(
+                            ticker_fx, unit, period_end, year, period
+                        )
+            if rate is not None and rate > 0:
+                value = value * rate
+                unit = "USD"
+            # Missing FX: keep original currency/value, never fabricate 0 and
+            # never divide company-wide totals by ADR ratio.
         key = (name, segment, unit)
         bucket = normalized.setdefault(key, {})
         current = bucket.get(year)
-        period_end = str(row.get("period_end") or "")
         if current is None or period_end >= str(current.get("period_end") or ""):
             bucket[year] = {"value": value, "is_annual": is_annual,
                             "period_end": period_end}
