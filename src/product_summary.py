@@ -37,7 +37,7 @@ LOCAL_MODEL_PRIMARY = "qwen/qwen3.5-9b"
 LOCAL_MODEL_FALLBACK = "google/gemma-4-12b-qat"
 PREFERRED_LOCAL_MODELS = (LOCAL_MODEL_PRIMARY, LOCAL_MODEL_FALLBACK)
 LOCAL_CONTEXT_LENGTH = 9600
-LOCAL_MAX_TOKENS = 1500
+LOCAL_MAX_TOKENS = 3000
 LOCAL_TEMPERATURE = 0.1
 OLLAMA_NUM_GPU = 999
 DEFAULT_MAX_TOKENS = LOCAL_MAX_TOKENS
@@ -564,17 +564,94 @@ def _cleanup_headless_session(session: dict | None) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Prompt / response parsing
+# Prompt / response schema / parsing
 # ---------------------------------------------------------------------------
 
+def build_product_summary_response_format(
+    categories: dict[str, list[str]],
+) -> dict:
+    """Strict grammar-level JSON schema for exact category -> string bullets."""
+    properties: dict[str, dict] = {}
+    for names in (categories or {}).values():
+        for name in names or []:
+            exact_name = str(name)
+            if exact_name and exact_name not in properties:
+                properties[exact_name] = {
+                    "type": "array",
+                    "items": {"type": "string"},
+                }
+    schema = {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties.keys()),
+        "additionalProperties": False,
+    }
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "product_summary",
+            "strict": True,
+            "schema": schema,
+        },
+    }
+
+
+def _append_no_think(prompt: str, model: str | None) -> str:
+    """Disable Qwen reasoning overhead with /no_think for Qwen models."""
+    text = str(prompt or "")
+    if "qwen" in str(model or "").lower() and "/no_think" not in text:
+        return text.rstrip() + "\n/no_think"
+    return text
+
+
+
+
 def strip_think_tags(text: str | None) -> str:
-    text = str(text or "")
-    text = re.sub(r"<think\b[^>]*>.*?</think\s*>", "", text,
-                  flags=re.IGNORECASE | re.DOTALL)
-    text = re.sub(r"<think\b[^>]*>.*", "", text,
-                  flags=re.IGNORECASE | re.DOTALL)
-    text = re.sub(r"</?think\b[^>]*>", "", text, flags=re.IGNORECASE)
-    return text.strip()
+    """Strip closed AND unclosed <think> blocks while preserving JSON."""
+    value = str(text or "")
+    value = re.sub(r"<think\b[^>]*>.*?</think\s*>", "", value,
+                   flags=re.IGNORECASE | re.DOTALL)
+    # Handle an unclosed <think> prefix: drop reasoning before JSON if present.
+    unclosed = re.search(r"<think\b[^>]*>", value, flags=re.IGNORECASE)
+    if unclosed:
+        tail = value[unclosed.end():]
+        brace = tail.find("{")
+        if brace != -1:
+            value = value[:unclosed.start()] + tail[brace:]
+        else:
+            value = value[:unclosed.start()]
+    value = re.sub(r"</?think\b[^>]*>", "", value, flags=re.IGNORECASE)
+    return value.strip()
+
+
+def _extract_outermost_json_object(text: str) -> str:
+    """Balanced-brace scan for the outermost JSON object."""
+    value = str(text or "")
+    start = value.find("{")
+    while start != -1:
+        depth = 0
+        in_string = False
+        escaped = False
+        for index in range(start, len(value)):
+            char = value[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    return value[start:index + 1]
+        start = value.find("{", start + 1)
+    return ""
 
 
 strip_think_blocks = strip_think_tags
@@ -582,14 +659,139 @@ strip_think_blocks = strip_think_tags
 
 def _clean_json_text(text: str) -> str:
     cleaned = strip_think_tags(text)
-    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned.strip(),
-                     flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s*```$", "", cleaned)
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        cleaned = cleaned[start:end + 1]
-    return cleaned.strip()
+    # Strip Markdown code fences wherever they wrap the JSON.
+    cleaned = re.sub(r"```(?:json)?", "", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.strip()
+    extracted = _extract_outermost_json_object(cleaned)
+    return extracted.strip() if extracted else cleaned
+
+
+_WRAPPER_KEYS = frozenset({
+    "segments", "segment", "products", "product", "data", "result",
+    "results", "output", "summaries", "summary", "descriptions",
+    "response", "categories", "groups",
+})
+
+
+def _norm_summary_key(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "").strip()).casefold()
+
+
+def _unwrap_single_wrapper(parsed: Any, expected_names: list[str]) -> Any:
+    """Unwrap nested wrapper dicts like {"segments": {...}} / {"data": {...}}."""
+    expected_norm = {_norm_summary_key(name) for name in expected_names}
+    current = parsed
+    for _ in range(5):
+        if not isinstance(current, dict) or not current:
+            return current
+        normalized_keys = {_norm_summary_key(key): key for key in current}
+        if expected_norm & set(normalized_keys):
+            return current
+        wrapper_dicts = [
+            value for key, value in current.items()
+            if _norm_summary_key(key) in _WRAPPER_KEYS and isinstance(value, dict)
+        ]
+        if wrapper_dicts:
+            if len(wrapper_dicts) == 1 and len(current) == 1:
+                current = wrapper_dicts[0]
+            else:
+                merged: dict = {}
+                for wrapper in wrapper_dicts:
+                    merged.update(wrapper)
+                current = merged
+            continue
+        if len(current) == 1:
+            only_value = next(iter(current.values()))
+            if isinstance(only_value, dict):
+                current = only_value
+                continue
+        return current
+    return current
+
+
+def _collect_summary_flat_map(parsed: dict) -> dict[str, Any]:
+    """Flatten category leaves from flat or dimension-nested parsed JSON."""
+    flat: dict[str, Any] = {}
+
+    def visit(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        for key, value in node.items():
+            normalized = _norm_summary_key(key)
+            if isinstance(value, dict):
+                visit(value)
+            elif isinstance(value, (list, str)):
+                if normalized and normalized not in flat:
+                    flat[normalized] = value
+
+    visit(parsed)
+    return flat
+
+
+def parse_summary_json(
+    raw_text: str, categories: dict[str, list[str]]
+) -> dict[str, dict[str, list[str]]]:
+    """Parse strict JSON output into {dimension: {exact_name: [bullets]}}."""
+    expected_names = [
+        str(name) for names in (categories or {}).values()
+        for name in (names or []) if str(name).strip()
+    ]
+    cleaned = _clean_json_text(raw_text)
+    if not cleaned:
+        return {}
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    parsed = _unwrap_single_wrapper(parsed, expected_names)
+    if not isinstance(parsed, dict):
+        return {}
+    flat = _collect_summary_flat_map(parsed)
+    # Also support explicit dimension-nested output directly.
+    for dimension, names in (categories or {}).items():
+        dim_value = parsed.get(dimension)
+        if isinstance(dim_value, dict):
+            for key, value in dim_value.items():
+                normalized = _norm_summary_key(key)
+                if normalized not in flat and isinstance(value, (list, str)):
+                    flat[normalized] = value
+    result: dict[str, dict[str, list[str]]] = {}
+    for dimension, names in (categories or {}).items():
+        dim_result: dict[str, list[str]] = {}
+        for name in names or []:
+            exact_name = str(name)
+            value = flat.get(_norm_summary_key(exact_name))
+            if value is None:
+                # Fallback direct exact lookup (strict schema responses).
+                value = parsed.get(exact_name)
+            bullets: list[str] = []
+            if isinstance(value, str):
+                bullet = value.strip().lstrip("-•* ").strip()
+                if bullet:
+                    bullets = [bullet]
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, str):
+                        bullet = item.strip().lstrip("-•* ").strip()
+                        if bullet:
+                            bullets.append(bullet)
+                    elif isinstance(item, dict):
+                        for key in ("bullet", "text", "description", "summary"):
+                            if isinstance(item.get(key), str) and item[key].strip():
+                                bullets.append(item[key].strip().lstrip("-•* ").strip())
+                                break
+            if bullets:
+                dim_result[exact_name] = bullets[:5]
+        if dim_result:
+            result[dimension] = dim_result
+    return result
+
+
+_parse_summary_json = parse_summary_json
+parse_llm_json = parse_summary_json
+parse_product_summary_json = parse_summary_json
 
 
 def build_product_summary_prompt(
@@ -616,55 +818,6 @@ def build_product_summary_prompt(
     )
 
 
-def parse_summary_json(
-    raw_text: str, categories: dict[str, list[str]]
-) -> dict[str, dict[str, list[str]]]:
-    """Parse strict JSON output into {dimension: {exact_name: [bullets]}}."""
-    cleaned = _clean_json_text(raw_text)
-    try:
-        parsed = json.loads(cleaned)
-    except Exception:
-        parsed = None
-    if not isinstance(parsed, dict):
-        return {}
-    flat: dict[str, Any] = {}
-    for value in parsed.values():
-        if isinstance(value, dict):
-            flat.update(value)
-    flat.update({
-        key: value for key, value in parsed.items()
-        if isinstance(value, (list, str))
-    })
-    result: dict[str, dict[str, list[str]]] = {}
-    for dimension, names in categories.items():
-        dim_result: dict[str, list[str]] = {}
-        for name in names or []:
-            value = flat.get(name)
-            if value is None and isinstance(parsed.get(dimension), dict):
-                value = parsed[dimension].get(name)
-            bullets: list[str] = []
-            if isinstance(value, str):
-                bullets = [value]
-            elif isinstance(value, list):
-                for item in value:
-                    if isinstance(item, str):
-                        bullet = item.strip().lstrip("-•* ").strip()
-                        if bullet:
-                            bullets.append(bullet)
-                    elif isinstance(item, dict):
-                        for key in ("bullet", "text", "description", "summary"):
-                            if isinstance(item.get(key), str) and item[key].strip():
-                                bullets.append(item[key].strip())
-                                break
-            if bullets:
-                dim_result[name] = bullets[:5]
-        if dim_result:
-            result[dimension] = dim_result
-    return result
-
-
-parse_llm_json = parse_summary_json
-parse_product_summary_json = parse_summary_json
 
 
 def _chat_completions_url(base_url: str) -> str:
@@ -683,6 +836,38 @@ def _ollama_chat_url(base_url: str) -> str:
     return f"{base}/api/chat"
 
 
+def _post_chat_with_schema_fallback(
+    url: str,
+    payload: dict,
+    timeout: float,
+    allow_schema_fallback: bool = False,
+):
+    """POST chat payload; on HTTP 400 for unsupported json_schema retry plain."""
+    def _post(body: dict):
+        return requests.post(url, json=body, timeout=timeout)
+
+    try:
+        response = _post(payload)
+    except Exception as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if (allow_schema_fallback and "response_format" in payload
+                and (status == 400 or "400" in str(exc))):
+            fallback_payload = {
+                key: value for key, value in payload.items()
+                if key != "response_format"
+            }
+            return _post(fallback_payload)
+        raise
+    status = getattr(response, "status_code", None)
+    if allow_schema_fallback and status == 400 and "response_format" in payload:
+        fallback_payload = {
+            key: value for key, value in payload.items()
+            if key != "response_format"
+        }
+        return _post(fallback_payload)
+    return response
+
+
 def call_local_llm(
     prompt: str,
     base_url: str,
@@ -690,8 +875,10 @@ def call_local_llm(
     timeout: float = GENERATE_TIMEOUT,
     max_tokens: int = LOCAL_MAX_TOKENS,
     provider: str = "lmstudio",
+    response_format: dict | None = None,
 ) -> str:
     """Call local OpenAI-compatible or Ollama chat endpoint."""
+    prompt = _append_no_think(prompt, model)
     messages = [
         {
             "role": "system",
@@ -718,6 +905,13 @@ def call_local_llm(
                 "num_predict": max_tokens,
             },
         }
+        if response_format:
+            schema = (response_format.get("json_schema") or {}).get("schema")
+            if schema:
+                payload["format"] = schema
+        response = _post_chat_with_schema_fallback(
+            url, payload, timeout, allow_schema_fallback=False
+        )
     else:
         url = _chat_completions_url(base_url)
         payload = {
@@ -729,7 +923,11 @@ def call_local_llm(
             "think": False,
             "chat_template_kwargs": {"enable_thinking": False},
         }
-    response = requests.post(url, json=payload, timeout=timeout)
+        if response_format:
+            payload["response_format"] = response_format
+        response = _post_chat_with_schema_fallback(
+            url, payload, timeout, allow_schema_fallback=True
+        )
     if hasattr(response, "raise_for_status"):
         response.raise_for_status()
     data = response.json()
@@ -845,6 +1043,51 @@ get_cached_summary = load_cached_summary
 save_summary = save_cached_summary
 
 
+def _try_summarize_with_model(
+    ticker: str,
+    narrative_text: str,
+    categories: dict[str, list[str]],
+    *,
+    form_type: str,
+    llm_info: dict,
+    model_name: str,
+    timeout: float,
+) -> tuple[dict | None, dict]:
+    prompt = _append_no_think(
+        build_product_summary_prompt(
+            ticker, str(narrative_text), categories, form_type=form_type
+        ),
+        model_name,
+    )
+    response_format = build_product_summary_response_format(categories)
+    try:
+        raw_response = call_local_llm(
+            prompt,
+            llm_info.get("base_url", ""),
+            model_name,
+            timeout=timeout,
+            max_tokens=int(llm_info.get("max_tokens") or LOCAL_MAX_TOKENS),
+            provider=llm_info.get("provider", "lmstudio"),
+            response_format=response_format,
+        )
+    except Exception as exc:
+        return None, {
+            "error": "llm_request_failed",
+            "message": f"เรียก Local LLM ไม่สำเร็จ: {exc}",
+            "model": model_name,
+        }
+    cleaned_response = strip_think_tags(raw_response)
+    summaries = parse_summary_json(cleaned_response, categories)
+    if not summaries:
+        return None, {
+            "error": "invalid_summary_json",
+            "message": "Local LLM ไม่ได้ตอบเป็น JSON ตามรูปแบบที่กำหนด",
+            "raw_response": cleaned_response[:2000],
+            "model": model_name,
+        }
+    return summaries, {"model": model_name}
+
+
 def _summarize_with_llm_info(
     ticker: str,
     narrative_text: str,
@@ -861,41 +1104,74 @@ def _summarize_with_llm_info(
     if not narrative_text or not str(narrative_text).strip():
         return {"ok": False, "error": "empty_filing_text",
                 "message": "ไม่สามารถดึงข้อความรายงานประจำปีได้"}
-    prompt = build_product_summary_prompt(
-        ticker, str(narrative_text), categories, form_type=form_type
+    primary_model = str(llm_info.get("model") or LOCAL_MODEL_PRIMARY)
+    summaries, attempt_info = _try_summarize_with_model(
+        ticker, narrative_text, categories,
+        form_type=form_type, llm_info=llm_info,
+        model_name=primary_model, timeout=timeout,
     )
-    try:
-        raw_response = call_local_llm(
-            prompt,
-            llm_info.get("base_url", ""),
-            llm_info.get("model", ""),
-            timeout=timeout,
-            max_tokens=int(llm_info.get("max_tokens") or LOCAL_MAX_TOKENS),
-            provider=llm_info.get("provider", "lmstudio"),
+    attempts = [attempt_info]
+    used_model = primary_model
+    fallback_used = False
+    if summaries is None:
+        # One fallback retry: prefer google/gemma-4-12b-qat when primary is
+        # another model; if primary already gemma, retry the same model once.
+        retry_model = primary_model
+        if _norm_summary_key(primary_model) != _norm_summary_key(LOCAL_MODEL_FALLBACK):
+            retry_model = LOCAL_MODEL_FALLBACK
+            if (str(llm_info.get("provider") or "lmstudio").lower() == "lmstudio"
+                    and llm_info.get("lms_available")):
+                loaded = _run_lms([
+                    "load", retry_model, "--gpu", "max",
+                    "--context-length", str(LOCAL_CONTEXT_LENGTH), "-y",
+                ], timeout=120.0)
+                if not loaded:
+                    retry_model = primary_model
+                else:
+                    llm_info["model"] = retry_model
+            elif (str(llm_info.get("provider") or "lmstudio").lower() == "lmstudio"
+                  and llm_info.get("lms_available") is False):
+                retry_model = primary_model
+        summaries, retry_info = _try_summarize_with_model(
+            ticker, narrative_text, categories,
+            form_type=form_type, llm_info=llm_info,
+            model_name=retry_model, timeout=timeout,
         )
-    except Exception as exc:
-        return {
-            "ok": False, "error": "llm_request_failed",
-            "message": f"เรียก Local LLM ไม่สำเร็จ: {exc}",
-        }
-    cleaned_response = strip_think_tags(raw_response)
-    summaries = parse_summary_json(cleaned_response, categories)
-    if not summaries:
-        return {
-            "ok": False, "error": "invalid_summary_json",
-            "message": "Local LLM ไม่ได้ตอบเป็น JSON ตามรูปแบบที่กำหนด",
-            "raw_response": cleaned_response[:2000],
-        }
+        attempts.append(retry_info)
+        if summaries is not None:
+            used_model = retry_model
+            fallback_used = retry_model != primary_model
+        else:
+            primary_error = attempts[0].get("message") or attempts[0].get("error")
+            retry_error = attempts[1].get("message") or attempts[1].get("error")
+            final_error = attempts[1].get("error") or "invalid_summary_json"
+            return {
+                "ok": False,
+                "error": final_error,
+                "message": (
+                    f"Local LLM ไม่สามารถตอบเป็น JSON ที่ถูกต้องได้ "
+                    f"(primary {primary_model}: {primary_error}; "
+                    f"retry {retry_model}: {retry_error})"
+                ),
+                "attempts": attempts,
+                "raw_response": attempts[1].get("raw_response", ""),
+            }
     record = save_cached_summary(
         ticker, accession_number, summaries,
         filing_date=filing_date,
         form_type=form_type,
-        model=llm_info.get("model"),
+        model=used_model,
         categories=categories,
         path=cache_path,
     )
-    return {"ok": True, "record": record, "model": llm_info.get("model"),
-            "provider": llm_info.get("provider")}
+    return {
+        "ok": True,
+        "record": record,
+        "model": used_model,
+        "provider": llm_info.get("provider"),
+        "fallback_used": fallback_used,
+        "attempts": len(attempts),
+    }
 
 
 def summarize_filing_products(

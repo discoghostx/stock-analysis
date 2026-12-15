@@ -1565,6 +1565,191 @@ def main() -> int:
           and detected_ollama["model"] == "google/gemma-4-12b-qat"
           and detected_offline is None,
           str((detected_ollama, detected_offline)))
+    # Grammar schema + max_tokens 3000 + Qwen /no_think + HTTP 400 fallback.
+    schema_posts = []
+    valid_schema_content = "<think>reasoning</think>```json\n" + json.dumps({
+        "Hyperion": ["ชิป AI accelerator", "ใช้ในศูนย์ข้อมูล", "สำหรับเวิร์กโหลด AI"],
+        "Tomahawk": ["สวิตช์ Ethernet", "รองรับศูนย์ข้อมูล", "แบนด์วิดธ์สูง"],
+        "Semiconductor Solutions": ["กลุ่มชิปและสวิตช์", "ผลิตภัณฑ์ Hyperion", "ผลิตภัณฑ์ Tomahawk"],
+        "Infrastructure Software": ["VMware Cloud Foundation", "ซอฟต์แวร์เมนเฟรม", "โซลูชันโครงสร้างพื้นฐาน"],
+    }, ensure_ascii=False) + "\n```"
+    def fake_schema_post(url, **kwargs):
+        schema_posts.append((url, kwargs.get("json")))
+        return FakeHttpResponse({
+            "choices": [{"message": {"content": valid_schema_content}}]
+        })
+    with tempfile.TemporaryDirectory() as tmp:
+        schema_cache = Path(tmp) / "schema_cache.json"
+        with mock.patch.object(product_summary.requests, "post",
+                               side_effect=fake_schema_post):
+            schema_result = product_summary.summarize_filing_products(
+                "AVGO", fetched_avgo["narrative_text"], categories,
+                accession_number="000SCHEMA", filing_date="2025-12-18",
+                form_type="10-K", cache_path=schema_cache,
+                llm_info={
+                    "provider": "lmstudio",
+                    "base_url": "http://localhost:1234/v1",
+                    "model": "qwen/qwen3.5-9b",
+                },
+            )
+    schema_payload = schema_posts[0][1] if schema_posts else {}
+    schema_spec = schema_payload.get("response_format", {}).get("json_schema", {})
+    schema_props = schema_spec.get("schema", {}).get("properties", {})
+    check("Structured Outputs: dynamic strict JSON schema + max_tokens 3000 + Qwen /no_think",
+          schema_result.get("ok")
+          and schema_payload.get("max_tokens") == 3000
+          and schema_payload.get("temperature") == 0.1
+          and schema_payload.get("response_format", {}).get("type") == "json_schema"
+          and schema_spec.get("name") == "product_summary"
+          and schema_spec.get("strict") is True
+          and schema_spec.get("schema", {}).get("type") == "object"
+          and schema_spec.get("schema", {}).get("additionalProperties") is False
+          and set(schema_props) == {"Hyperion", "Tomahawk",
+                                    "Semiconductor Solutions",
+                                    "Infrastructure Software"}
+          and all(props.get("type") == "array"
+                  and props.get("items", {}).get("type") == "string"
+                  for props in schema_props.values())
+          and set(schema_spec.get("schema", {}).get("required", [])) == set(schema_props)
+          and "/no_think" in schema_payload["messages"][1]["content"],
+          str((schema_result.get("error"), schema_payload.get("response_format"),
+               schema_payload.get("max_tokens"))))
+    # HTTP 400 unsupported json_schema -> automatic retry without response_format.
+    fallback_posts = []
+    def fake_400_then_ok(url, **kwargs):
+        fallback_posts.append(kwargs.get("json") or {})
+        if len(fallback_posts) == 1:
+            return FakeHttpResponse({"error": "json_schema unsupported"}, status=400)
+        return FakeHttpResponse({"choices": [{"message": {"content": valid_schema_content}}]})
+    with mock.patch.object(product_summary.requests, "post",
+                           side_effect=fake_400_then_ok):
+        call_local_llm_text = product_summary.call_local_llm(
+            "prompt", "http://localhost:1234/v1", "qwen/qwen3.5-9b",
+            max_tokens=3000,
+            response_format=product_summary.build_product_summary_response_format(categories),
+        )
+    check("Structured Outputs: HTTP 400 json_schema unsupported falls back without response_format",
+          len(fallback_posts) == 2
+          and "response_format" in fallback_posts[0]
+          and "response_format" not in fallback_posts[1]
+          and fallback_posts[1].get("max_tokens") == 3000
+          and "Hyperion" in call_local_llm_text,
+          str((len(fallback_posts), [list(p) for p in fallback_posts])))
+    # Parsing hardening: fences, think (closed/unclosed), nested wrapper, case/space keys.
+    parse_categories = {
+        "PRODUCT_SERVICE": ["Hyperion", "Tomahawk"],
+        "SEGMENT": ["Semiconductor Solutions"],
+    }
+    wrapped_raw = (
+        "<think>closed reasoning</think>\n```json\n"
+        + json.dumps({
+            "data": {
+                "products": {
+                    "  hyperion  ": ["ชิป AI accelerator", "ใช้ในศูนย์ข้อมูล"],
+                    "TOMAHAWK": "สวิตช์ Ethernet",
+                    "semiconductor   solutions": ["กลุ่มชิปและสวิตช์"],
+                }
+            }
+        }, ensure_ascii=False)
+        + "\n```"
+    )
+    parsed_wrapped = product_summary.parse_summary_json(wrapped_raw, parse_categories)
+    wrapped_again = (
+        '{"segments": {"Hyperion": ["ชิป AI accelerator"], '
+        '"Tomahawk": ["สวิตช์ Ethernet"], '
+        '"Semiconductor Solutions": ["กลุ่มชิป"]}}'
+    )
+    segmented_parsed = product_summary._parse_summary_json(
+        wrapped_again, parse_categories
+    )
+    unclosed_think_raw = (
+        "<think>unclosed reasoning without closing tag "
+        + json.dumps({"Hyperion": ["ชิป"], "Tomahawk": ["สวิตช์"],
+                      "Semiconductor Solutions": ["กลุ่มชิป"]},
+                     ensure_ascii=False)
+    )
+    unclosed_parsed = product_summary.parse_summary_json(
+        unclosed_think_raw, parse_categories
+    )
+    check("JSON parsing: fences/<think>/unclosed think, nested wrapper, case-space keys, string coercion",
+          parsed_wrapped.get("PRODUCT_SERVICE", {}).get("Hyperion")
+          == ["ชิป AI accelerator", "ใช้ในศูนย์ข้อมูล"]
+          and parsed_wrapped["PRODUCT_SERVICE"]["Tomahawk"] == ["สวิตช์ Ethernet"]
+          and parsed_wrapped["SEGMENT"]["Semiconductor Solutions"] == ["กลุ่มชิปและสวิตช์"]
+          and segmented_parsed.get("PRODUCT_SERVICE", {}).get("Hyperion") == ["ชิป AI accelerator"]
+          and segmented_parsed.get("PRODUCT_SERVICE", {}).get("Tomahawk") == ["สวิตช์ Ethernet"]
+          and segmented_parsed.get("SEGMENT", {}).get("Semiconductor Solutions") == ["กลุ่มชิป"]
+          and unclosed_parsed.get("PRODUCT_SERVICE", {}).get("Hyperion") == ["ชิป"]
+          and unclosed_parsed.get("SEGMENT", {}).get("Semiconductor Solutions") == ["กลุ่มชิป"],
+          str((parsed_wrapped, segmented_parsed, unclosed_parsed)))
+    # Malformed primary output -> one gemma fallback retry (explicit llm_info).
+    retry_posts = []
+    malformed_first = "I cannot produce JSON: {broken"
+    def fake_retry_post(url, **kwargs):
+        retry_posts.append(kwargs.get("json") or {})
+        if len(retry_posts) == 1:
+            return FakeHttpResponse({
+                "choices": [{"message": {"content": malformed_first}}]
+            })
+        return FakeHttpResponse({
+            "choices": [{"message": {"content": json.dumps({
+                "Hyperion": ["ชิป AI accelerator", "ใช้ในศูนย์ข้อมูล", "สำหรับ AI"],
+                "Tomahawk": ["สวิตช์ Ethernet", "สำหรับศูนย์ข้อมูล", "แบนด์วิดธ์สูง"],
+                "Semiconductor Solutions": ["ชิปและสวิตช์", "Hyperion", "Tomahawk"],
+                "Infrastructure Software": ["VMware Cloud Foundation",
+                                             "ซอฟต์แวร์เมนเฟรม",
+                                             "โซลูชันโครงสร้างพื้นฐาน"],
+            }, ensure_ascii=False)}}]
+        })
+    with tempfile.TemporaryDirectory() as tmp:
+        retry_cache = Path(tmp) / "retry_cache.json"
+        with mock.patch.object(product_summary.requests, "post",
+                               side_effect=fake_retry_post):
+            retry_result = product_summary.summarize_filing_products(
+                "AVGO", fetched_avgo["narrative_text"], categories,
+                accession_number="000RETRY", filing_date="2025-12-18",
+                form_type="10-K", cache_path=retry_cache,
+                llm_info={
+                    "provider": "lmstudio",
+                    "base_url": "http://localhost:1234/v1",
+                    "model": "qwen/qwen3.5-9b",
+                },
+            )
+    check("Malformed primary JSON -> one gemma fallback retry with schema, cache saved from fallback",
+          retry_result.get("ok")
+          and len(retry_posts) == 2
+          and retry_posts[0].get("model") == "qwen/qwen3.5-9b"
+          and retry_posts[1].get("model") == "google/gemma-4-12b-qat"
+          and all("response_format" in payload for payload in retry_posts)
+          and retry_result["record"]["model"] == "google/gemma-4-12b-qat"
+          and retry_result.get("fallback_used") is True
+          and retry_result.get("attempts") == 2,
+          str((retry_result, [p.get("model") for p in retry_posts])))
+    # Malformed twice -> descriptive error, no exception.
+    twice_posts = []
+    def fake_always_bad(url, **kwargs):
+        twice_posts.append(kwargs.get("json") or {})
+        return FakeHttpResponse({"choices": [{"message": {"content": "not json"}}]})
+    with tempfile.TemporaryDirectory() as tmp:
+        with mock.patch.object(product_summary.requests, "post",
+                               side_effect=fake_always_bad):
+            twice_result = product_summary.summarize_filing_products(
+                "AVGO", fetched_avgo["narrative_text"], categories,
+                accession_number="000BAD", cache_path=Path(tmp) / "bad.json",
+                llm_info={
+                    "provider": "lmstudio",
+                    "base_url": "http://localhost:1234/v1",
+                    "model": "qwen/qwen3.5-9b",
+                },
+            )
+    check("Malformed primary + fallback JSON -> descriptive error after one retry",
+          twice_result.get("ok") is False
+          and len(twice_posts) == 2
+          and "primary" in str(twice_result.get("message"))
+          and "retry" in str(twice_result.get("message"))
+          and len(twice_result.get("attempts", [])) == 2,
+          str(twice_result))
+
     sample_cache_record = {
         "ticker": "AVGO",
         "accession_number": "000AVGO-NEW",
@@ -1698,7 +1883,9 @@ def main() -> int:
                       for kw in ok_kwargs)
               and ok_posts
               and ok_posts[0]["temperature"] == 0.1
-              and ok_posts[0]["max_tokens"] == 1500
+              and ok_posts[0]["max_tokens"] == 3000
+              and ok_posts[0].get("response_format", {}).get("type") == "json_schema"
+              and "/no_think" in ok_posts[0]["messages"][1]["content"]
               and ok_posts[0].get("think") is False
               and ok_posts[0].get("chat_template_kwargs", {}).get("enable_thinking") is False
               and headless_gc
