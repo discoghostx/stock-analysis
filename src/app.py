@@ -2027,8 +2027,85 @@ def auto_refresh_macro_indicators_once(state=None) -> dict | None:
     return stats
 
 
-def render_stock_ranking_top10() -> None:
-    st.subheader("Stock Ranking — Top 10")
+def ranking_selected_ticker(event, rows: list[dict]) -> str | None:
+    """Extract the ticker for the first selected dataframe row, if any."""
+    if event is None or not rows:
+        return None
+    selection = event.get("selection") if isinstance(event, dict) else getattr(
+        event, "selection", None
+    )
+    if isinstance(selection, dict):
+        row_indices = selection.get("rows") or []
+    else:
+        row_indices = getattr(selection, "rows", None) or []
+    if not isinstance(row_indices, (list, tuple)) or not row_indices:
+        return None
+    try:
+        index = int(row_indices[0])
+    except (TypeError, ValueError):
+        return None
+    if index < 0 or index >= len(rows):
+        return None
+    return str(rows[index].get("ticker") or "").strip().upper() or None
+
+
+def apply_ranking_selection(event, rows: list[dict], state=None) -> str | None:
+    """Sync a selected ranking row/ticker into active ticker session state."""
+    selected_ticker = ranking_selected_ticker(event, rows)
+    if not selected_ticker:
+        return None
+    target_state = st.session_state if state is None else state
+    try:
+        target_state["ui_ticker"] = selected_ticker
+        target_state["pending_ticker"] = selected_ticker
+    except Exception:
+        pass
+    return selected_ticker
+
+
+def render_stock_ranking_section() -> None:
+    st.subheader("Stock Ranking")
+    refresh_clicked = st.button(
+        "Refresh SEC", key="refresh_sec_all_tickers",
+        help="ตรวจ SEC EDGAR หา filing period ใหม่ของทุก ticker ใน companies "
+             "แล้วอัปเดตเฉพาะ ticker ที่มีเอกสารใหม่ (ข้าม ticker ที่ไม่มี filing ใหม่)",
+    )
+    if refresh_clicked:
+        with st.status(
+            "กำลังตรวจสอบ filing ใหม่จาก SEC สำหรับทุก ticker ใน companies...",
+            expanded=True,
+        ) as status:
+            def _progress(index: int, total: int, ticker: str) -> None:
+                st.write(
+                    f"[{index}/{total}] {ticker}: พบ filing ใหม่ — "
+                    "กำลังอัปเดต SEC + Market/Dividends"
+                )
+
+            smart_result = smart_refresh_all_new_filings(
+                progress_callback=_progress
+            )
+            updated_tickers = list(smart_result.get("updated") or [])
+            skipped_tickers = list(smart_result.get("skipped") or [])
+            status.update(
+                label=(
+                    f"ตรวจสอบ SEC เสร็จแล้ว — อัปเดต {len(updated_tickers)} ticker · "
+                    f"ข้าม {len(skipped_tickers)} ticker"
+                ),
+                state="complete",
+                expanded=False,
+            )
+        if smart_result.get("errors"):
+            st.warning(
+                "Refresh SEC errors: "
+                + "; ".join(str(item) for item in smart_result["errors"][:5])
+            )
+        st.session_state["ui_message"] = (
+            f"Refresh SEC: ตรวจ {smart_result.get('tickers', 0)} ticker · "
+            f"พบใหม่ {len(updated_tickers)} ({', '.join(updated_tickers) or '-'}) · "
+            f"ข้าม {len(skipped_tickers)} ticker"
+        )
+        st.rerun()
+
     criterion = st.selectbox(
         "เรียงลำดับตาม",
         options=list(RANKING_LABELS),
@@ -2040,8 +2117,23 @@ def render_stock_ranking_top10() -> None:
     if not rows:
         st.info("ยังไม่มีหุ้นในระบบ — เพิ่ม ticker ได้ที่หน้า Stock Analysis")
         return
-    st.dataframe(ranking_frame(rows[:10], criterion), hide_index=True)
-    st.caption("แสดง 10 อันดับแรก — ดูอันดับทั้งหมดได้ที่เมนู **Stock Ranking**")
+    display_frame = ranking_frame(rows, criterion)
+    selection_event = st.dataframe(
+        display_frame,
+        hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="stock_ranking_table",
+    )
+    selected_ticker = apply_ranking_selection(selection_event, rows)
+    if selected_ticker:
+        st.rerun()
+    st.caption(
+        f"แสดงทั้งหมด {len(rows)} ticker — คลิกแถว/Ticker เพื่อเปิด Stock Overview"
+    )
+
+
+render_stock_ranking_top10 = render_stock_ranking_section
 
 
 def render_market_overview() -> None:
@@ -8574,7 +8666,7 @@ def render_stock_analysis() -> None:
     else:
         default_index = 0
 
-    top_columns = st.columns([2, 2, 1], vertical_alignment="bottom")
+    top_columns = st.columns([2.2, 2.5, 1.0], vertical_alignment="bottom")
     selected_raw = top_columns[0].selectbox(
         "Ticker ใน DB", select_options, index=default_index, key="ticker_select"
     )
@@ -8584,55 +8676,13 @@ def render_stock_analysis() -> None:
     else:
         st.session_state.pop("ui_ticker", None)
 
-    refresh_clicked = top_columns[0].button(
-        "Refresh SEC", key="refresh_sec_all_tickers",
-        use_container_width=True,
-        help="ตรวจ SEC EDGAR หา filing period ใหม่ของทุก ticker ใน companies "
-             "แล้วอัปเดตเฉพาะ ticker ที่มีเอกสารใหม่ (ข้าม ticker ที่ไม่มี filing ใหม่)",
-    )
-
     new_ticker = top_columns[1].text_input("หรือพิมพ์ Ticker ใหม่ (เช่น AAPL)", value="").strip().upper()
     add_clicked = top_columns[2].button("เพิ่ม / โหลด", type="primary", use_container_width=True)
 
     if st.session_state.get("ui_message"):
         st.success(st.session_state.pop("ui_message"))
 
-    if refresh_clicked:
-        with st.status(
-            "กำลังตรวจสอบ filing ใหม่จาก SEC สำหรับทุก ticker ใน companies...",
-            expanded=True,
-        ) as status:
-            def _progress(index: int, total: int, ticker: str) -> None:
-                st.write(
-                    f"[{index}/{total}] {ticker}: พบ filing ใหม่ — "
-                    "กำลังอัปเดต SEC + Market/Dividends"
-                )
-
-            smart_result = smart_refresh_all_new_filings(
-                progress_callback=_progress
-            )
-            updated_tickers = list(smart_result.get("updated") or [])
-            skipped_tickers = list(smart_result.get("skipped") or [])
-            status.update(
-                label=(
-                    f"ตรวจสอบ SEC เสร็จแล้ว — อัปเดต {len(updated_tickers)} ticker · "
-                    f"ข้าม {len(skipped_tickers)} ticker"
-                ),
-                state="complete",
-                expanded=False,
-            )
-        if smart_result.get("errors"):
-            st.warning(
-                "Refresh SEC errors: "
-                + "; ".join(str(item) for item in smart_result["errors"][:5])
-            )
-        st.session_state["ui_message"] = (
-            f"Refresh SEC: ตรวจ {smart_result.get('tickers', 0)} ticker · "
-            f"พบใหม่ {len(updated_tickers)} ({', '.join(updated_tickers) or '-'}) · "
-            f"ข้าม {len(skipped_tickers)} ticker"
-        )
-        st.rerun()
-    elif add_clicked:
+    if add_clicked:
         target = new_ticker or selected
         if not target:
             st.error("กรุณาเลือกหรือพิมพ์ ticker")
@@ -8664,7 +8714,7 @@ def render_stock_analysis() -> None:
             "กรุณาเลือกหุ้นจากรายการด้านบน หรือพิมพ์ Ticker ใหม่แล้วกด "
             "เพิ่ม / โหลด เพื่อเริ่มการวิเคราะห์"
         )
-        render_stock_ranking_top10()
+        render_stock_ranking_section()
         return
 
     ticker = selected

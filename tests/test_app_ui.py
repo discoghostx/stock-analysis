@@ -3597,8 +3597,12 @@ def main() -> int:
         check("Stock Analysis เริ่มต้น: selectbox = เลือกหุ้น",
               at.selectbox[0].value == "เลือกหุ้น", str(at.selectbox[0].value))
         app_source = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
-        check("แถบควบคุมบนสุด: columns vertical_alignment=bottom",
-              'st.columns([2, 2, 1], vertical_alignment="bottom")' in app_source)
+        check("แถบควบคุมบนสุด: single row [2.2, 2.5, 1.0] vertical_alignment=bottom",
+              'st.columns([2.2, 2.5, 1.0], vertical_alignment="bottom")' in app_source
+              and 'top_columns[0].selectbox(' in app_source
+              and 'top_columns[1].text_input(' in app_source
+              and 'top_columns[2].button("เพิ่ม / โหลด"' in app_source
+              and 'top_columns[0].button(' not in app_source)
         check("หัวบริษัท: Logo 60px rounded + ชื่อ 1.9-2.1rem bold + compact metadata strip",
               "width:60px;height:60px" in app_source
               and "border-radius:14px" in app_source
@@ -3642,20 +3646,17 @@ def main() -> int:
               any("กรุณาเลือกหุ้นจากรายการด้านบน" in item.value for item in at.info),
               str([item.value for item in at.info]))
         refresh_button = next((item for item in at.button if item.label == "Refresh SEC"), None)
-        check("Stock Analysis เริ่มต้น: Refresh SEC enabled ใต้ Ticker ใน DB + ไม่มี confirm checkbox",
+        check("Stock Analysis เริ่มต้น: Refresh SEC อยู่ใต้ Stock Ranking heading + ไม่มี confirm checkbox",
               refresh_button is not None
               and not bool(getattr(refresh_button, "disabled", False))
               and not any("ยืนยัน Refresh ทุก ticker ใน companies" in str(getattr(item, "label", ""))
                           for item in at.checkbox)
-              and app_source.index('top_columns[0].selectbox(')
-                  < app_source.index('top_columns[0].button(')
               and "top_columns[3].button" not in app_source
-              and app_source.index('top_columns[0].button(')
-                  < app_source.index('top_columns[2].button('),
+              and "top_columns[0].button(" not in app_source,
               str((getattr(refresh_button, "disabled", None),
                    [getattr(item, "label", "") for item in at.checkbox])))
-        check("Stock Analysis เริ่มต้น: ranking Top 10 อยู่ใต้ข้อความ empty-state",
-              "Stock Ranking — Top 10" in " ".join(
+        check("Stock Analysis เริ่มต้น: Stock Ranking อยู่ใต้ข้อความ empty-state",
+              "Stock Ranking" in " ".join(
                   str(getattr(item, "value", "")) for item in at.subheader)
               and len(at.dataframe) >= 1
               and any("กรุณาเลือกหุ้นจากรายการด้านบน" in str(item.value)
@@ -3666,10 +3667,23 @@ def main() -> int:
             "กรุณาเลือกหุ้นจากรายการด้านบน หรือพิมพ์ Ticker ใหม่แล้วกด"
         )
         check("Stock Analysis source: ranking call immediately below empty-state st.info",
-              app_source.index("render_stock_ranking_top10()", _empty_src_idx)
+              app_source.index("render_stock_ranking_section()", _empty_src_idx)
               - _empty_src_idx < 400
-              and "render_stock_ranking_top10()" in app_source[_empty_src_idx:_empty_src_idx + 450],
+              and "render_stock_ranking_section()" in app_source[_empty_src_idx:_empty_src_idx + 450],
               app_source[_empty_src_idx:_empty_src_idx + 450])
+        _rank_src = app_source[
+            app_source.index("def render_stock_ranking_section("):
+            app_source.index("render_stock_ranking_top10 = render_stock_ranking_section")
+        ]
+        check("Stock Ranking source: Refresh SEC directly under heading, above table; no Top-10 cap",
+              _rank_src.index('st.subheader("Stock Ranking")')
+                  < _rank_src.index('"Refresh SEC"')
+                  < _rank_src.index("st.dataframe(")
+              and "rows[:10]" not in _rank_src
+              and ".head(10)" not in _rank_src
+              and 'on_select="rerun"' in _rank_src
+              and 'selection_mode="single-row"' in _rank_src,
+              _rank_src[:800])
         calls = []
         original_sec_pipeline = app.pipeline_registry_sec
         original_market_pipeline = app.pipeline_market_daily
@@ -3708,14 +3722,14 @@ def main() -> int:
               and "Refresh Yahoo" not in app_source_refresh
               and "Refresh Market" not in app_source_refresh
               and "def refresh_all_tickers" in app_source_refresh
-              and "elif add_clicked:" in app_source_refresh
+              and "if add_clicked:" in app_source_refresh
               and "อัปเดตข้อมูลหุ้นนี้ (Refresh SEC)" in app_source_refresh,
               "refresh button wiring")
         render_refresh_source = app_source_refresh[
             app_source_refresh.index("def render_stock_analysis"):
         ]
         check("Refresh: all-DB smart scan uses new-filing filter; single-stock force refresh separate",
-              "smart_refresh_all_new_filings(" in render_refresh_source
+              "smart_refresh_all_new_filings(" in app_source_refresh
               and "ingest_ticker(target, force_refresh=False)" in render_refresh_source
               and "ingest_ticker(ticker, force_refresh=True)" in render_refresh_source
               and "check_sec_updates(" not in app_source_refresh,
@@ -5663,6 +5677,61 @@ def main() -> int:
               app_source.index("อัปเดตข้อมูลหุ้นนี้ (Refresh SEC)"):
           ],
           "single-stock refresh wiring")
+
+    ranking_rows_many = [
+        {"rank": idx, "ticker": f"TK{idx:02d}", "criterion": "margin_of_safety",
+         "value": -0.01 * idx, "price": 100.0, "capital_model": "asset_heavy",
+         "na_reason": None}
+        for idx in range(1, 16)
+    ]
+    ranking_state = {}
+    chosen_from_dict = app.apply_ranking_selection(
+        {"selection": {"rows": [1]}}, ranking_rows_many, state=ranking_state
+    )
+    fake_event = mock.MagicMock()
+    fake_event.selection.rows = [2]
+    chosen_from_obj = app.ranking_selected_ticker(fake_event, ranking_rows_many)
+    check("Stock Ranking clickable selection: dict/object row selection syncs active ticker",
+          chosen_from_dict == "TK02"
+          and ranking_state.get("ui_ticker") == "TK02"
+          and ranking_state.get("pending_ticker") == "TK02"
+          and chosen_from_obj == "TK03",
+          str((chosen_from_dict, ranking_state, chosen_from_obj)))
+    rank_capture = {"frames": [], "kwargs": []}
+    def _fake_rank_dataframe(frame, **kwargs):
+        rank_capture["frames"].append(frame)
+        rank_capture["kwargs"].append(kwargs)
+        return {"selection": {"rows": [4]}}
+    rank_session = {}
+    rank_reruns = []
+    with (
+        mock.patch.object(app, "cached_rank", return_value=ranking_rows_many),
+        mock.patch.object(app.st, "subheader"),
+        mock.patch.object(app.st, "button", return_value=False),
+        mock.patch.object(app.st, "selectbox", return_value="margin_of_safety"),
+        mock.patch.object(app.st, "dataframe", side_effect=_fake_rank_dataframe),
+        mock.patch.object(app.st, "caption"),
+        mock.patch.object(app.st, "session_state", rank_session),
+        mock.patch.object(app.st, "rerun", side_effect=lambda: rank_reruns.append(1)),
+    ):
+        app.render_stock_ranking_section()
+    rank_frame = rank_capture["frames"][0] if rank_capture["frames"] else pd.DataFrame()
+    rank_kwargs = rank_capture["kwargs"][0] if rank_capture["kwargs"] else {}
+    check("Stock Ranking table: displays ALL stored tickers (>10) with single-row click selection",
+          len(rank_frame) == len(ranking_rows_many) == 15
+          and "TK15" in set(rank_frame["Ticker"])
+          and rank_kwargs.get("on_select") == "rerun"
+          and rank_kwargs.get("selection_mode") == "single-row"
+          and rank_kwargs.get("key") == "stock_ranking_table"
+          and rank_session.get("ui_ticker") == "TK05"
+          and rank_session.get("pending_ticker") == "TK05"
+          and bool(rank_reruns),
+          str((len(rank_frame), rank_kwargs, rank_session, rank_reruns)))
+    check("Stock Ranking heading + Refresh SEC placement (no Top-10 wording)",
+          "Stock Ranking — Top 10" not in app_source
+          and "แสดง 10 อันดับแรก" not in app_source
+          and 'st.subheader("Stock Ranking")' in app_source,
+          "ranking heading/cap text")
 
     print("\n=== RESULT ===")
     if failures:
