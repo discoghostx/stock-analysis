@@ -463,6 +463,8 @@ def _prepare(company: Company, raw: RawFact) -> _Prepared:
         "working_capital_change", "ocf", "capex", "intangible_capex", "acquisitions", "investing_cash_flow",
         "debt_issued", "debt_repaid", "dividends_paid", "buybacks", "financing_cash_flow",
         "fx_effect", "net_change_in_cash", "fcf",
+        "beginning_cash", "change_in_cash", "ending_cash",
+        "income_tax_paid", "interest_paid", "issuance_of_capital_stock",
     }:
         raise _Reject("PARSE_ANOMALY", f"unknown line_item={raw.line_item!r}")
 
@@ -655,6 +657,26 @@ def _build_rows(
                 rows.append(
                     _row(company, fact, "I", None, fact.raw.period_end_date, fact.raw.value, NO_TRANSFORM)
                 )
+            continue
+
+        # Cash balances are point-in-time amounts even when presented inside the
+        # cash-flow statement. Never YTD-difference or Q4-subtract them.
+        if statement_type == "CF" and _line_item in {
+            "beginning_cash", "ending_cash",
+        }:
+            for fact in facts:
+                if fact.period_type == "Y":
+                    rows.append(
+                        _row(company, fact, "Y",
+                             fact.raw.period_start_date, fact.raw.period_end_date,
+                             fact.raw.value, FY_DIRECT)
+                    )
+                elif fact.period_type == "Q":
+                    rows.append(
+                        _row(company, fact, "Q",
+                             fact.raw.period_start_date, fact.raw.period_end_date,
+                             fact.raw.value, DIRECT_QUARTER)
+                    )
             continue
 
         by_fiscal_year: dict[int, list[_Prepared]] = defaultdict(list)

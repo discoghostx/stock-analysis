@@ -52,6 +52,9 @@ from src.calc_engine import (
     calculate_dcf_fair_value,
     calculate_sector_fair_value,
     compute_balance_sheet_supplementals,
+    compute_cash_flow_supplementals,
+    compute_effective_tax_rate,
+    compute_fcff,
     compute_financial_income_breakdown,
     compute_segment_analysis,
     compute_tangible_book_value,
@@ -2498,6 +2501,197 @@ def render_balance_sheet_supplemental(ticker: str, view: str = "annual",
     st.dataframe(data["table"].reset_index(), hide_index=True)
 
 
+CF_SUPPLEMENTAL_ROWS = (
+    ("beginning_cash", "Beginning Cash", "money"),
+    ("change_in_cash", "Change in Cash", "money"),
+    ("ending_cash", "Ending Cash", "money"),
+    ("income_tax_paid", "Income Tax Paid", "money"),
+    ("interest_paid", "Interest Paid", "money"),
+    ("issuance_of_capital_stock", "Issuance of Capital Stock", "money"),
+    ("fcff", "Free Cash Flow to Firm (FCFF)", "money"),
+)
+
+
+@st.cache_data(show_spinner=False)
+def load_cash_flow_supplemental(ticker: str, view: str = "annual",
+                                years: int | None = None,
+                                quarters: int | None = None) -> dict:
+    """Cash Flow Supplemental table (annual/quarterly, USD-normalized)."""
+    ticker = str(ticker or "").upper()
+    cutoff = (
+        (date.today() - timedelta(days=int(years * 365.25))).isoformat()
+        if (view == "annual" and years) else None
+    )
+    flow_items = (
+        "beginning_cash", "change_in_cash", "net_change_in_cash", "ending_cash",
+        "income_tax_paid", "interest_paid", "issuance_of_capital_stock",
+        "ocf", "capex", "interest_expense", "income_tax_expense", "pretax_income",
+        "cash_and_equivalents",
+    )
+    placeholders = ",".join("?" for _ in flow_items)
+    conn = get_connection()
+    try:
+        rows = [dict(row) for row in conn.execute(
+            "SELECT c.period_start_date, c.period_end_date, c.statement_type,"
+            " c.line_item, c.period_type, c.value_usd, c.fiscal_year,"
+            " c.fiscal_period, f.form_type"
+            " FROM canonical_financials c"
+            " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+            " WHERE c.ticker=? AND c.value_usd IS NOT NULL"
+            f" AND c.line_item IN ({placeholders})",
+            (ticker, *flow_items),
+        ).fetchall()]
+    finally:
+        conn.close()
+
+    desired_period_type = "Y" if view == "annual" else "Q"
+    values: dict[tuple, dict[str, float]] = {}
+    is_values: dict[tuple, dict[str, float]] = {}
+    bs_cash: dict[str, float] = {}
+    period_start_by_key: dict[tuple, str] = {}
+    period_forms: dict[tuple, list[str]] = {}
+    period_end_by_key: dict[tuple, str] = {}
+    for row in rows:
+        period_end = str(row.get("period_end_date") or "")[:10]
+        if not period_end:
+            continue
+        statement = str(row.get("statement_type") or "")
+        item_name = str(row.get("line_item") or "")
+        value = float(row["value_usd"])
+        if statement == "BS" and item_name == "cash_and_equivalents":
+            bs_cash[period_end] = value
+            continue
+        if statement not in ("CF", "IS"):
+            continue
+        if str(row.get("period_type") or "") != desired_period_type:
+            continue
+        if cutoff and period_end < cutoff:
+            continue
+        period_key = (
+            desired_period_type,
+            period_end,
+            row.get("fiscal_year"),
+            row.get("fiscal_period"),
+        )
+        if statement == "CF":
+            period_end_by_key[period_key] = period_end
+            if row.get("period_start_date"):
+                period_start_by_key[period_key] = str(row["period_start_date"])[:10]
+            period_forms.setdefault(period_key, []).append(
+                str(row.get("form_type") or "?")
+            )
+            values.setdefault(period_key, {})[item_name] = value
+        else:
+            is_values.setdefault(period_key, {})[item_name] = value
+    all_period_keys = sorted(
+        period_end_by_key,
+        key=lambda key: (period_end_by_key[key], str(key[3] or "")),
+    )
+    if not all_period_keys:
+        return {"has_data": False, "table": pd.DataFrame(), "view": view}
+    if view == "quarterly" and quarters:
+        all_period_keys = all_period_keys[-int(quarters):]
+    period_labels: dict[tuple, str] = {}
+    for period_key in all_period_keys:
+        period_end = period_end_by_key[period_key]
+        forms = period_forms.get(period_key) or ["?"]
+        if view == "quarterly" and "6-K" in forms:
+            form = "6-K"
+        elif view == "annual" and any(value in ("10-K", "20-F") for value in forms):
+            form = next(value for value in forms if value in ("10-K", "20-F"))
+        else:
+            form = str(Counter(forms).most_common(1)[0][0])
+        period_labels[period_key] = f"{period_end} ({form})"
+    bs_dates = sorted(bs_cash)
+    metrics_by_period: dict[str, dict] = {}
+    computed: dict[str, list[str]] = {
+        key: [] for key, _label, _kind in CF_SUPPLEMENTAL_ROWS
+    }
+    period_keys_out: list[str] = []
+    for period_key in all_period_keys:
+        period_end = period_end_by_key[period_key]
+        period_keys_out.append(period_end)
+        period_values = values.get(period_key) or {}
+        is_period_values = is_values.get(period_key) or {}
+        period_start = period_start_by_key.get(period_key)
+        ending_cash = period_values.get("ending_cash")
+        beginning_cash = period_values.get("beginning_cash")
+        if ending_cash is None:
+            ending_cash = bs_cash.get(period_end)
+        if beginning_cash is None:
+            candidate_date = None
+            for bs_date in bs_dates:
+                if period_start and bs_date < period_start:
+                    candidate_date = bs_date
+                elif not period_start and bs_date < period_end:
+                    candidate_date = bs_date
+            if candidate_date:
+                beginning_cash = bs_cash.get(candidate_date)
+        change_in_cash = period_values.get("change_in_cash")
+        if change_in_cash is None:
+            change_in_cash = period_values.get("net_change_in_cash")
+        if change_in_cash is None and beginning_cash is not None and ending_cash is not None:
+            change_in_cash = ending_cash - beginning_cash
+        effective_rate = compute_effective_tax_rate(
+            is_period_values.get("income_tax_expense"),
+            is_period_values.get("pretax_income"),
+        )
+        fcff = compute_fcff(
+            ocf=period_values.get("ocf"),
+            interest_expense=is_period_values.get("interest_expense"),
+            capex=period_values.get("capex"),
+            effective_tax_rate=effective_rate,
+        )
+        metrics = {
+            "beginning_cash": beginning_cash,
+            "change_in_cash": change_in_cash,
+            "ending_cash": ending_cash,
+            "income_tax_paid": period_values.get("income_tax_paid"),
+            "interest_paid": period_values.get("interest_paid"),
+            "issuance_of_capital_stock": period_values.get("issuance_of_capital_stock"),
+            "fcff": fcff,
+        }
+        metrics_by_period[period_end] = metrics
+        for key, _label, kind in CF_SUPPLEMENTAL_ROWS:
+            computed[key].append(
+                _format_bs_supplemental_value(metrics.get(key), kind)
+            )
+    table = pd.DataFrame.from_dict(
+        {label: computed[key] for key, label, _kind in CF_SUPPLEMENTAL_ROWS},
+        orient="index",
+        columns=[period_labels[period_key] for period_key in all_period_keys],
+    )
+    table.index.name = "Line Item"
+    return {
+        "has_data": True,
+        "table": table,
+        "view": view,
+        "metrics_by_period": metrics_by_period,
+        "periods": period_keys_out,
+    }
+
+
+def render_cash_flow_supplemental(ticker: str, view: str = "annual",
+                                  years: int | None = None,
+                                  quarters: int | None = None) -> None:
+    title = "รายการประกอบงบกระแสเงินสด (Cash Flow Supplemental)"
+    if view == "quarterly":
+        title += " — รายไตรมาส"
+    st.markdown("---")
+    st.markdown(f"**{title}**")
+    st.caption(
+        "USD (B = พันล้านดอลลาร์) · FCFF = OCF + Interest Expense × "
+        "(1 − Effective Tax Rate) − CapEx · รายการที่ไม่เปิดเผยแสดง N/A (ไม่เติม 0)"
+    )
+    data = load_cash_flow_supplemental(
+        ticker, view=view, years=years, quarters=quarters
+    )
+    if not data["has_data"]:
+        st.info("ยังไม่มีข้อมูลรายการประกอบงบกระแสเงินสดสำหรับช่วงเวลานี้")
+        return
+    st.dataframe(data["table"].reset_index(), hide_index=True)
+
+
 SUPPLEMENTAL_NON_GAAP_ROWS = (
     ("operating_expenses_subtotal", "Operating Expenses Subtotal", "money"),
     ("non_operating_total", "Non-Operating Total", "money"),
@@ -2714,6 +2908,8 @@ def render_statement_pair(ticker: str, statement_type: str, title: str,
         render_net_income_bridge(ticker, view="annual", years=annual_years)
     if statement_type == "BS":
         render_balance_sheet_supplemental(ticker, view="annual", years=annual_years)
+    if statement_type == "CF":
+        render_cash_flow_supplemental(ticker, view="annual", years=annual_years)
     if annual["has_data"]:
         render_dual_charts(ticker, statement_type, "annual", annual_years, None, chart_type)
         if statement_type == "CF":
@@ -2740,6 +2936,8 @@ def render_statement_pair(ticker: str, statement_type: str, title: str,
             render_net_income_bridge(ticker, view="quarterly", quarters=quarter_count)
         if statement_type == "BS":
             render_balance_sheet_supplemental(ticker, view="quarterly", quarters=quarter_count)
+        if statement_type == "CF":
+            render_cash_flow_supplemental(ticker, view="quarterly", quarters=quarter_count)
         render_dual_charts(ticker, statement_type, "quarterly", None,
                            quarter_count, chart_type)
     if statement_type == "IS":

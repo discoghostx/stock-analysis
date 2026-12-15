@@ -2042,6 +2042,177 @@ def compute_balance_sheet_supplementals(conn, ticker: str) -> list[dict]:
 
 compute_balance_sheet_supplemental_metrics = compute_balance_sheet_supplementals
 
+CASH_FLOW_SUPPLEMENTAL_ITEMS = (
+    "beginning_cash", "change_in_cash", "net_change_in_cash", "ending_cash",
+    "income_tax_paid", "interest_paid", "issuance_of_capital_stock",
+    "ocf", "capex", "interest_expense", "income_tax_expense", "pretax_income",
+    "cash_and_equivalents",
+)
+
+
+def compute_effective_tax_rate(
+    income_tax_expense: float | None,
+    pretax_income: float | None,
+) -> float | None:
+    """Effective tax rate clamped to [0, 1] for negative/unusual tax."""
+    tax = _f(income_tax_expense)
+    pretax = _f(pretax_income)
+    if tax is None or pretax is None or pretax <= 0:
+        return None
+    rate = tax / pretax
+    return float(min(1.0, max(0.0, rate)))
+
+
+def compute_fcff(
+    ocf: float | None,
+    interest_expense: float | None = None,
+    capex: float | None = None,
+    effective_tax_rate: float | None = None,
+) -> float | None:
+    """Free Cash Flow to Firm = OCF + Interest Expense * (1 - tax rate) - CapEx.
+
+    Effective tax rate is clamped to [0, 1]. Missing interest counts as 0 only
+    when OCF and CapEx exist; missing OCF or CapEx returns None.
+    """
+    ocf_v = _f(ocf)
+    capex_v = _f(capex)
+    if ocf_v is None or capex_v is None:
+        return None
+    interest = _f(interest_expense)
+    if interest is None:
+        interest = 0.0
+    rate = _f(effective_tax_rate)
+    if rate is None:
+        rate = 0.0
+    rate = min(1.0, max(0.0, rate))
+    return float(ocf_v + interest * (1.0 - rate) - capex_v)
+
+
+def compute_cash_flow_supplementals(conn, ticker: str) -> list[dict]:
+    """Compute Cash Flow supplemental metrics per CF period from canonical rows."""
+    ticker = str(ticker or "").upper()
+    placeholders = ",".join("?" for _ in CASH_FLOW_SUPPLEMENTAL_ITEMS)
+    try:
+        raw_rows = conn.execute(
+            "SELECT period_start_date, period_end_date, fiscal_year, fiscal_period,"
+            " statement_type, line_item, period_type, value_usd"
+            " FROM canonical_financials WHERE ticker=? AND value_usd IS NOT NULL"
+            " AND ((statement_type='CF' AND period_type IN ('Q','H','9M','Y'))"
+            "   OR (statement_type='IS' AND period_type IN ('Q','H','9M','Y'))"
+            "   OR (statement_type='BS' AND period_type='I'))"
+            f" AND line_item IN ({placeholders})",
+            (ticker, *CASH_FLOW_SUPPLEMENTAL_ITEMS),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        raw_rows = conn.execute(
+            "SELECT NULL AS period_start_date, period_end_date, fiscal_year,"
+            " fiscal_period, statement_type, line_item, period_type, value_usd"
+            " FROM canonical_financials WHERE ticker=? AND value_usd IS NOT NULL"
+            f" AND line_item IN ({placeholders})",
+            (ticker, *CASH_FLOW_SUPPLEMENTAL_ITEMS),
+        ).fetchall()
+    cf_groups: dict[tuple, dict] = {}
+    is_groups: dict[tuple, dict] = {}
+    bs_cash: dict[str, float] = {}
+    for raw in raw_rows:
+        row = dict(raw)
+        statement = str(row.get("statement_type") or "")
+        item = str(row.get("line_item") or "")
+        value = _f(row.get("value_usd"))
+        if value is None:
+            continue
+        period_end = str(row.get("period_end_date") or "")[:10]
+        if not period_end:
+            continue
+        if statement == "BS" and item == "cash_and_equivalents":
+            bs_cash[period_end] = value
+            continue
+        if statement not in ("CF", "IS"):
+            continue
+        key = (
+            str(row.get("period_type") or ""),
+            period_end,
+            row.get("period_start_date"),
+            row.get("fiscal_year"),
+            row.get("fiscal_period"),
+        )
+        target = cf_groups if statement == "CF" else is_groups
+        bucket = target.setdefault(key, {
+            "period_type": row.get("period_type"),
+            "period_end_date": period_end,
+            "period_start_date": str(row.get("period_start_date") or "")[:10] or None,
+            "fiscal_year": row.get("fiscal_year"),
+            "fiscal_period": row.get("fiscal_period"),
+            "values": {},
+        })
+        if bucket.get("period_start_date") is None and row.get("period_start_date"):
+            bucket["period_start_date"] = str(row.get("period_start_date"))[:10]
+        bucket["values"][item] = value
+    bs_dates = sorted(bs_cash)
+    output: list[dict] = []
+    period_order = {"Y": 1, "Q": 0, "H": 0, "9M": 0}
+    for key in sorted(cf_groups, key=lambda k: (
+        str(k[1]), period_order.get(str(k[0]), 0), str(k[0])
+    )):
+        group = cf_groups[key]
+        vals = group["values"]
+        is_values = (is_groups.get(key) or {}).get("values") or {}
+        if not is_values:
+            # match IS by same period_end/fiscal metadata (period_start ignored)
+            for is_key, is_group in is_groups.items():
+                if (is_key[1] == key[1] and is_key[4] == key[4]
+                        and is_key[3] == key[3]):
+                    is_values = is_group["values"]
+                    break
+        period_end = group["period_end_date"]
+        period_start = group.get("period_start_date")
+        ending_cash = vals.get("ending_cash")
+        beginning_cash = vals.get("beginning_cash")
+        if ending_cash is None:
+            ending_cash = bs_cash.get(period_end)
+        if beginning_cash is None:
+            candidate_date = None
+            for bs_date in bs_dates:
+                if period_start and bs_date < period_start:
+                    candidate_date = bs_date
+                elif not period_start and bs_date < period_end:
+                    # only use if directly adjacent / prior CF period fallback
+                    candidate_date = bs_date
+            if candidate_date:
+                beginning_cash = bs_cash.get(candidate_date)
+        change = vals.get("change_in_cash")
+        if change is None:
+            change = vals.get("net_change_in_cash")
+        if change is None and beginning_cash is not None and ending_cash is not None:
+            change = ending_cash - beginning_cash
+        effective_rate = compute_effective_tax_rate(
+            is_values.get("income_tax_expense"), is_values.get("pretax_income")
+        )
+        fcff = compute_fcff(
+            ocf=vals.get("ocf"),
+            interest_expense=is_values.get("interest_expense"),
+            capex=vals.get("capex"),
+            effective_tax_rate=effective_rate,
+        )
+        output.append({
+            "period_type": group.get("period_type"),
+            "period_end_date": period_end,
+            "period_start_date": period_start,
+            "fiscal_year": group.get("fiscal_year"),
+            "fiscal_period": group.get("fiscal_period"),
+            "beginning_cash": beginning_cash,
+            "change_in_cash": change,
+            "ending_cash": ending_cash,
+            "income_tax_paid": vals.get("income_tax_paid"),
+            "interest_paid": vals.get("interest_paid"),
+            "issuance_of_capital_stock": vals.get("issuance_of_capital_stock"),
+            "fcff": fcff,
+        })
+    return output
+
+
+compute_cash_flow_supplemental_metrics = compute_cash_flow_supplementals
+
 
 def _latest_bs(conn, ticker: str, line_item: str) -> float | None:
     row = conn.execute(

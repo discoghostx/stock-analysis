@@ -54,6 +54,9 @@ from src.calc_engine import (  # noqa: E402
     compute_balance_sheet_supplementals,
     compute_tangible_book_value,
     compute_working_capital,
+    compute_cash_flow_supplementals,
+    compute_effective_tax_rate,
+    compute_fcff,
     format_capital_model,
     format_graham_comparison,
     format_operational_kpis,
@@ -1289,6 +1292,77 @@ def main() -> int:
           and mem_rows["2024-12-31"]["operating_lease_liabilities"] == 40.0
           and mem_rows["2024-12-31"]["ordinary_shares_number"] is None,
           str(mem_rows))
+
+    cf_supp_conn = get_connection()
+    try:
+        cf_rows = compute_cash_flow_supplementals(cf_supp_conn, "AVGO")
+        avgo_cf_fy25 = next(
+            (row for row in cf_rows
+             if row["period_end_date"] == "2025-11-02"
+             and row["period_type"] == "Y"),
+            None,
+        )
+    finally:
+        cf_supp_conn.close()
+    check("CF supplemental AVGO FY25: cash / tax / interest / issuance / FCFF",
+          avgo_cf_fy25 is not None
+          and close(avgo_cf_fy25["beginning_cash"], 9_348_000_000.0)
+          and close(avgo_cf_fy25["change_in_cash"], 6_830_000_000.0)
+          and close(avgo_cf_fy25["ending_cash"], 16_178_000_000.0)
+          and close(avgo_cf_fy25["income_tax_paid"], 2_589_000_000.0)
+          and close(avgo_cf_fy25["interest_paid"], 2_672_000_000.0)
+          and close(avgo_cf_fy25["issuance_of_capital_stock"], 221_000_000.0)
+          and close(avgo_cf_fy25["fcff"], 30_124_000_000.0),
+          str(avgo_cf_fy25))
+    check("FCFF formula: clamp tax [0,1], missing interest=0 only with OCF+CapEx, missing OCF/CapEx=None",
+          close(compute_fcff(27_537_000_000.0, 3_210_000_000.0,
+                             623_000_000.0, 0.21),
+                27_537_000_000.0 + 3_210_000_000.0 * 0.79 - 623_000_000.0)
+          and close(compute_fcff(100.0, 100.0, 50.0, -0.5), 150.0)
+          and close(compute_fcff(100.0, 100.0, 50.0, 1.5), 50.0)
+          and close(compute_fcff(100.0, None, 50.0, 0.21), 50.0)
+          and compute_fcff(None, 100.0, 50.0, 0.21) is None
+          and compute_fcff(100.0, 100.0, None, 0.21) is None
+          and compute_effective_tax_rate(-397_000_000.0, 22_729_000_000.0) == 0.0
+          and close(compute_effective_tax_rate(500.0, 1000.0), 0.5)
+          and compute_effective_tax_rate(2000.0, 1000.0) == 1.0
+          and compute_effective_tax_rate(None, 1000.0) is None)
+    mem2 = _sqlite3.connect(":memory:")
+    mem2.row_factory = _sqlite3.Row
+    mem2.executescript("""
+        CREATE TABLE canonical_financials (
+            ticker TEXT, statement_type TEXT, line_item TEXT,
+            period_type TEXT, period_start_date TEXT, period_end_date TEXT,
+            fiscal_year INTEGER, fiscal_period TEXT, value_usd REAL
+        );
+    """)
+    mem2.executemany(
+        "INSERT INTO canonical_financials VALUES (?,?,?,?,?,?,?,?,?)",
+        [
+            ("CFTEST", "CF", "ocf", "Y", "2025-01-02", "2025-12-31", 2025, "FY", 100.0),
+            ("CFTEST", "CF", "capex", "Y", "2025-01-02", "2025-12-31", 2025, "FY", 20.0),
+            ("CFTEST", "IS", "interest_expense", "Y", "2025-01-02", "2025-12-31", 2025, "FY", 10.0),
+            ("CFTEST", "IS", "income_tax_expense", "Y", "2025-01-02", "2025-12-31", 2025, "FY", -5.0),
+            ("CFTEST", "IS", "pretax_income", "Y", "2025-01-02", "2025-12-31", 2025, "FY", 100.0),
+            ("CFTEST", "BS", "cash_and_equivalents", "I", None, "2025-01-01", 2024, "FY", 50.0),
+            ("CFTEST", "BS", "cash_and_equivalents", "I", None, "2025-12-31", 2025, "FY", 70.0),
+            ("CFTEST", "CF", "ocf", "Y", "2024-01-02", "2024-12-31", 2024, "FY", 90.0),
+        ],
+    )
+    mem2_rows = {row["period_end_date"]: row
+                 for row in compute_cash_flow_supplementals(mem2, "CFTEST")}
+    mem2.close()
+    check("CF supplemental DB: missing items stay None / no fabricated zero",
+          close(mem2_rows["2025-12-31"]["beginning_cash"], 50.0)
+          and close(mem2_rows["2025-12-31"]["ending_cash"], 70.0)
+          and close(mem2_rows["2025-12-31"]["change_in_cash"], 20.0)
+          and close(mem2_rows["2025-12-31"]["fcff"], 90.0)
+          and mem2_rows["2025-12-31"]["income_tax_paid"] is None
+          and mem2_rows["2025-12-31"]["interest_paid"] is None
+          and mem2_rows["2025-12-31"]["issuance_of_capital_stock"] is None
+          and mem2_rows["2024-12-31"]["fcff"] is None
+          and mem2_rows["2024-12-31"]["income_tax_paid"] is None,
+          str(mem2_rows))
 
     check("Ranking: ไม่รู้จัก criterion → ValueError",
           _raises(lambda: rank_stocks("not_a_criterion")))

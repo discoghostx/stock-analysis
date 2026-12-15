@@ -517,6 +517,59 @@ def main() -> int:
                                      "operating_lease_liabilities",
                                      "intangible_assets")))
 
+    # ------------------------------------- 9 CF supplemental items + cash balances
+    check("CF supplemental: TAG_PRIORITY tags ครบ",
+          {"CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+           "CashAndCashEquivalentsAtCarryingValue"}
+          <= set(TAG_PRIORITY[("CF", "beginning_cash")])
+          and {"CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+               "CashAndCashEquivalentsAtCarryingValue"}
+          <= set(TAG_PRIORITY[("CF", "ending_cash")])
+          and "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsPeriodIncreaseDecreaseIncludingExchangeRateEffect"
+          in set(TAG_PRIORITY[("CF", "change_in_cash")])
+          and {"IncomeTaxesPaidNet", "IncomeTaxesPaid"}
+          <= set(TAG_PRIORITY[("CF", "income_tax_paid")])
+          and {"ProceedsFromIssuanceOfCommonStock",
+               "ProceedsFromStockOptionsExercised"}
+          <= set(TAG_PRIORITY[("CF", "issuance_of_capital_stock")]),
+          "CF supplemental TAG_PRIORITY missing")
+    CF_EUR = Company("CFEUR", "EUR", "ADR", 1.0, "standard", "12-31")
+    cf_fx = [FxRate(currency="EUR", period_end_date=D("2025-12-31"),
+                    average_to_usd=1.1, period_end_to_usd=1.2)]
+    cf_raw = [
+        flow("CF", "income_tax_paid", "2025-01-01", "2025-12-31", 100.0,
+             currency="EUR", form_type="10-K", fiscal_year=2025, fiscal_period="FY"),
+        flow("CF", "issuance_of_capital_stock", "2025-01-01", "2025-12-31", 50.0,
+             currency="EUR", form_type="10-K", fiscal_year=2025, fiscal_period="FY"),
+        flow("CF", "ending_cash", "2025-01-01", "2025-12-31", 1000.0,
+             currency="EUR", form_type="10-K", fiscal_year=2025, fiscal_period="FY"),
+        flow("CF", "beginning_cash", "2025-01-01", "2025-12-31", 800.0,
+             currency="EUR", form_type="10-K", fiscal_year=2025, fiscal_period="FY"),
+        flow("CF", "ending_cash", "2025-01-01", "2025-09-30", 750.0,
+             currency="EUR", form_type="10-Q", fiscal_year=2025, fiscal_period="Q3"),
+        flow("CF", "change_in_cash", "2025-01-01", "2025-12-31", 200.0,
+             currency="EUR", form_type="10-K", fiscal_year=2025, fiscal_period="FY"),
+    ]
+    cf_result = canonicalize(CF_EUR, cf_raw, cf_fx)
+    cf_tax = rows(cf_result, "income_tax_paid", "Y", "2025-12-31")
+    cf_issue = rows(cf_result, "issuance_of_capital_stock", "Y", "2025-12-31")
+    cf_end = rows(cf_result, "ending_cash")
+    cf_begin = rows(cf_result, "beginning_cash", "Y", "2025-12-31")
+    check("CF supplemental: allowed + FX normalized to USD",
+          len(cf_tax) == 1 and close(cf_tax[0].value_usd, 110.0)
+          and len(cf_issue) == 1 and close(cf_issue[0].value_usd, 55.0),
+          str([(f.line_item, f.value_usd) for f in cf_tax + cf_issue]))
+    check("CF supplemental: cash balances kept direct (no YTD/Q4 subtraction)",
+          len(cf_end) == 1
+          and cf_end[0].period_type == "Y"
+          and close(cf_end[0].value_usd, 1100.0)
+          and len(cf_begin) == 1 and close(cf_begin[0].value_usd, 880.0),
+          str([(f.line_item, f.period_type, f.value_local, f.value_usd) for f in cf_end + cf_begin]))
+    cf_change = rows(cf_result, "change_in_cash", "Y", "2025-12-31")
+    check("CF supplemental: change_in_cash allowed + FX normalized",
+          len(cf_change) == 1 and close(cf_change[0].value_usd, 220.0),
+          str([f.value_usd for f in cf_change]))
+
     # ------------------------------------------------------------ summary
     print("\n=== RESULT ===")
     if failures:

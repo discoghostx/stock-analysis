@@ -624,6 +624,98 @@ def main() -> int:
           and bs_supp_q["metrics_by_period"]["2025-11-02"].get("tangible_book_value")
           is not None,
           str(bs_supp_q.get("periods")))
+    cf_synth_df = pd.DataFrame([
+        {"concept": "us-gaap:NetCashProvidedByUsedInOperatingActivities",
+         "numeric_value": 27_537_000_000, "is_dimensioned": False,
+         "statement_type": "CashFlowStatement", "currency": "USD",
+         "period_end": "2025-11-02", "period_instant": None,
+         "period_start": "2024-11-04", "fiscal_year": 2025,
+         "fiscal_period": "FY", "unit_ref": "USD"},
+        {"concept": "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+         "numeric_value": 9_348_000_000, "is_dimensioned": False,
+         "statement_type": "CashFlowStatement", "currency": "USD",
+         "period_end": "2024-11-03", "period_instant": "2024-11-03",
+         "period_start": None, "fiscal_year": 2024,
+         "fiscal_period": "FY", "unit_ref": "USD"},
+        {"concept": "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+         "numeric_value": 16_178_000_000, "is_dimensioned": False,
+         "statement_type": "CashFlowStatement", "currency": "USD",
+         "period_end": "2025-11-02", "period_instant": "2025-11-02",
+         "period_start": None, "fiscal_year": 2025,
+         "fiscal_period": "FY", "unit_ref": "USD"},
+        {"concept": "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsPeriodIncreaseDecreaseIncludingExchangeRateEffect",
+         "numeric_value": 6_830_000_000, "is_dimensioned": False,
+         "statement_type": "CashFlowStatement", "currency": "USD",
+         "period_end": "2025-11-02", "period_instant": None,
+         "period_start": "2024-11-04", "fiscal_year": 2025,
+         "fiscal_period": "FY", "unit_ref": "USD"},
+        {"concept": "us-gaap:IncomeTaxesPaidNet",
+         "numeric_value": 2_589_000_000, "is_dimensioned": False,
+         "statement_type": "CashFlowStatement", "currency": "USD",
+         "period_end": "2025-11-02", "period_instant": None,
+         "period_start": "2024-11-04", "fiscal_year": 2025,
+         "fiscal_period": "FY", "unit_ref": "USD"},
+        {"concept": "us-gaap:ProceedsFromIssuanceOfCommonStock",
+         "numeric_value": 221_000_000, "is_dimensioned": False,
+         "statement_type": "CashFlowStatement", "currency": "USD",
+         "period_end": "2025-11-02", "period_instant": None,
+         "period_start": "2024-11-04", "fiscal_year": 2025,
+         "fiscal_period": "FY", "unit_ref": "USD"},
+    ])
+    cf_synth_facts = ingestor._facts_from_dataframe(
+        cf_synth_df, "USD", "10-K", "0001", date(2025, 12, 1), 1, "AVGO"
+    )
+    cf_synth_by_item = {fact.line_item: fact for fact in cf_synth_facts}
+    check("SEC ingestion: CF supplemental items + cash balances extracted",
+          {"beginning_cash", "change_in_cash", "ending_cash",
+           "income_tax_paid", "issuance_of_capital_stock"}
+          <= set(cf_synth_by_item)
+          and cf_synth_by_item["beginning_cash"].value == 9_348_000_000.0
+          and cf_synth_by_item["ending_cash"].value == 16_178_000_000.0
+          and cf_synth_by_item["change_in_cash"].value == 6_830_000_000.0
+          and cf_synth_by_item["income_tax_paid"].value == 2_589_000_000.0
+          and cf_synth_by_item["issuance_of_capital_stock"].value == 221_000_000.0
+          and str(cf_synth_by_item["beginning_cash"].period_start_date) == "2024-11-04"
+          and str(cf_synth_by_item["ending_cash"].period_end_date) == "2025-11-02",
+          str({k: v.value for k, v in cf_synth_by_item.items()}))
+    cf_supp_rows = [
+        "Beginning Cash", "Change in Cash", "Ending Cash",
+        "Income Tax Paid", "Interest Paid", "Issuance of Capital Stock",
+        "Free Cash Flow to Firm (FCFF)",
+    ]
+    cf_supp_avgo = app.load_cash_flow_supplemental("AVGO", "annual", years=10)
+    cf_supp_fy25 = (cf_supp_avgo.get("metrics_by_period") or {}).get("2025-11-02") or {}
+    check("Cash Flow Supplemental: AVGO FY25 values + UI title/labels (annual)",
+          cf_supp_avgo["has_data"]
+          and all(label in cf_supp_avgo["table"].index for label in cf_supp_rows)
+          and abs(cf_supp_fy25.get("beginning_cash", 0) - 9_348_000_000.0) < 1.0
+          and abs(cf_supp_fy25.get("change_in_cash", 0) - 6_830_000_000.0) < 1.0
+          and abs(cf_supp_fy25.get("ending_cash", 0) - 16_178_000_000.0) < 1.0
+          and abs(cf_supp_fy25.get("income_tax_paid", 0) - 2_589_000_000.0) < 1.0
+          and abs(cf_supp_fy25.get("interest_paid", 0) - 2_672_000_000.0) < 1.0
+          and abs(cf_supp_fy25.get("issuance_of_capital_stock", 0) - 221_000_000.0) < 1.0
+          and abs(cf_supp_fy25.get("fcff", 0) - 30_124_000_000.0) < 1.0
+          and cf_supp_avgo["table"].loc["Beginning Cash"].iloc[-1] == "$9.35B"
+          and cf_supp_avgo["table"].loc["Change in Cash"].iloc[-1] == "$6.83B"
+          and cf_supp_avgo["table"].loc["Ending Cash"].iloc[-1] == "$16.18B"
+          and cf_supp_avgo["table"].loc["Income Tax Paid"].iloc[-1] == "$2.59B"
+          and cf_supp_avgo["table"].loc["Interest Paid"].iloc[-1] == "$2.67B"
+          and cf_supp_avgo["table"].loc["Issuance of Capital Stock"].iloc[-1] == "$221.00M"
+          and cf_supp_avgo["table"].loc["Free Cash Flow to Firm (FCFF)"].iloc[-1] == "$30.12B"
+          and "รายการประกอบงบกระแสเงินสด (Cash Flow Supplemental)" in ui_source
+          and "load_cash_flow_supplemental" in ui_source
+          and "render_cash_flow_supplemental" in ui_source
+          and 'render_cash_flow_supplemental(ticker, view="annual"' in pair_source
+          and 'render_cash_flow_supplemental(ticker, view="quarterly"' in pair_source,
+          str(cf_supp_fy25))
+    cf_supp_q = app.load_cash_flow_supplemental("AVGO", "quarterly", quarters=4)
+    check("Cash Flow Supplemental: quarterly view supported",
+          cf_supp_q["has_data"]
+          and all(label in cf_supp_q["table"].index for label in cf_supp_rows)
+          and "2025-11-02" in cf_supp_q["periods"]
+          and cf_supp_q["metrics_by_period"]["2025-11-02"].get("ending_cash")
+          is not None,
+          str(cf_supp_q.get("periods")))
     asml_rpo_backlog = app.load_rpo_backlog_data("ASML")
     asml_rpo = asml_rpo_backlog["metrics"]["rpo"]
     expected_asml_usd = 46_500_000_000.0 * 1.1747292280197144

@@ -465,6 +465,22 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
         "InterestPaidNet", "InterestPaid",
         "InterestPaidClassifiedAsFinancingActivities",
     ),
+    ("CF", "beginning_cash"): (
+        "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+        "CashAndCashEquivalentsAtCarryingValue",
+    ),
+    ("CF", "ending_cash"): (
+        "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+        "CashAndCashEquivalentsAtCarryingValue",
+    ),
+    ("CF", "change_in_cash"): (
+        "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsPeriodIncreaseDecreaseIncludingExchangeRateEffect",
+        "CashAndCashEquivalentsPeriodIncreaseDecrease",
+    ),
+    ("CF", "income_tax_paid"): ("IncomeTaxesPaidNet", "IncomeTaxesPaid"),
+    ("CF", "issuance_of_capital_stock"): (
+        "ProceedsFromIssuanceOfCommonStock", "ProceedsFromStockOptionsExercised",
+    ),
     ("CF", "acquisitions"): ("PaymentsToAcquireBusinessesNetOfCashAcquired",),
     ("CF", "investing_cash_flow"): (
         "NetCashProvidedByUsedInInvestingActivities", "CashFlowsFromUsedInInvestingActivities",
@@ -1335,6 +1351,36 @@ def _facts_from_dataframe(
     records = df.to_dict("records")
     chosen: dict[tuple, tuple[int, RawFact]] = {}
     da_additive_parts: dict[tuple, dict[str, tuple[tuple[int, int], RawFact]]] = {}
+    # Cash-flow statement flow periods (Y/Q only) used to align instant cash
+    # balances into beginning_cash / ending_cash flow rows.
+    cash_flow_periods: dict[tuple, dict] = {}
+    for rec in records:
+        if str(rec.get("statement_type") or "") != "CashFlowStatement":
+            continue
+        if _num(rec.get("numeric_value")) is None or bool(rec.get("is_dimensioned")):
+            continue
+        rec_start = _as_date(rec.get("period_start"))
+        rec_end = _as_date(rec.get("period_end"))
+        if rec_start is None or rec_end is None:
+            continue
+        rec_duration = (rec_end - rec_start).days + 1
+        if not ((75 <= rec_duration <= 105) or (350 <= rec_duration <= 380)):
+            continue
+        rec_fy = rec.get("fiscal_year")
+        try:
+            rec_fy = int(rec_fy) if rec_fy is not None and rec_fy == rec_fy else None
+        except (TypeError, ValueError):
+            rec_fy = None
+        rec_fp = rec.get("fiscal_period")
+        rec_fp = str(rec_fp) if isinstance(rec_fp, str) and rec_fp else None
+        cash_flow_periods[(rec_start, rec_end, rec_fy, rec_fp)] = {
+            "period_start": rec_start, "period_end": rec_end,
+            "fiscal_year": rec_fy, "fiscal_period": rec_fp,
+        }
+    cash_flow_instant_tags = {
+        "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+        "CashAndCashEquivalentsAtCarryingValue",
+    }
     capex_additive_parts: dict[tuple, dict[str, tuple[tuple[int, int], RawFact]]] = {}
     ticker_upper = str(ticker or "").upper()
     da_component_tags = set(DA_ADDITIVE_COMPONENTS.get(ticker_upper, ()))
@@ -1361,6 +1407,59 @@ def _facts_from_dataframe(
             continue
         # NEE disclosure total must not be combined with its CF component tags.
         if local in capex_excluded_tags:
+            continue
+        raw_statement_check = str(row.get("statement_type") or "")
+        if (raw_statement_check == "CashFlowStatement"
+                and local in cash_flow_instant_tags
+                and _as_date(row.get("period_start")) is None):
+            instant_date = (
+                _as_date(row.get("period_end"))
+                or _as_date(row.get("period_instant"))
+            )
+            if instant_date is None:
+                continue
+            instant_currency = str(row.get("currency") or "").strip().upper()
+            if instant_currency and instant_currency != reporting_currency.upper():
+                continue
+            cash_rank = (0 if local ==
+                         "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"
+                         else 1)
+            row_fy = row.get("fiscal_year")
+            try:
+                row_fy = int(row_fy) if row_fy is not None and row_fy == row_fy else None
+            except (TypeError, ValueError):
+                row_fy = None
+            row_fp = row.get("fiscal_period")
+            row_fp = str(row_fp) if isinstance(row_fp, str) and row_fp else None
+            for (flow_start, flow_end, flow_fy, flow_fp), flow in cash_flow_periods.items():
+                targets = []
+                if flow_end == instant_date:
+                    targets.append("ending_cash")
+                if (flow_start - instant_date).days == 1:
+                    targets.append("beginning_cash")
+                for target_item in targets:
+                    key = ("CF", target_item, flow_start, flow_end)
+                    score = (0, cash_rank)
+                    if key in chosen and chosen[key][0] <= score:
+                        continue
+                    chosen[key] = (score, RawFact(
+                        statement_type="CF",
+                        line_item=target_item,
+                        period_end_date=flow_end,
+                        value=value,
+                        source_tag=local,
+                        source_taxonomy=normalized_taxonomy,
+                        period_start_date=flow_start,
+                        duration_days=None,
+                        currency=(instant_currency or None),
+                        form_type=form_type,
+                        filing_id=local_index,
+                        accession_number=accession,
+                        filed_date=filed,
+                        fiscal_year=flow_fy if flow_fy is not None else row_fy,
+                        fiscal_period=flow_fp if flow_fp is not None else row_fp,
+                        unit_basis="currency_amount",
+                    ))
             continue
         rpo_rank = _RPO_TAG_RANK.get(local)
         backlog_rank = _BACKLOG_TAG_RANK.get(local)
@@ -1490,6 +1589,16 @@ def _facts_from_dataframe(
             bs_alias_key = (statement_type, bs_alias, period_start, period_end)
             if bs_alias_key not in chosen or chosen[bs_alias_key][0] > score:
                 chosen[bs_alias_key] = (score, bs_alias_fact)
+        if (statement_type == "CF" and line_item == "net_change_in_cash"
+                and local in {
+                    "CashAndCashEquivalentsPeriodIncreaseDecrease",
+                    "IncreaseDecreaseInCashAndCashEquivalents",
+                }):
+            cf_alias_fact = replace(raw_fact, line_item="change_in_cash")
+            cf_alias_key = (statement_type, "change_in_cash",
+                            period_start, period_end)
+            if cf_alias_key not in chosen or chosen[cf_alias_key][0] > score:
+                chosen[cf_alias_key] = (score, cf_alias_fact)
 
     # Sum complementary D&A components once per filing/period (AVGO, TSM).
     for key, bucket in da_additive_parts.items():
