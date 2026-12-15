@@ -1858,11 +1858,12 @@ def build_sentiment_gauge(value: float, title: str, zones, max_value: float):
         go.Indicator(
             mode="gauge+number",
             value=value,
-            number={"valueformat": ",.2f", "font": {"size": 30, "color": "#E6EDF3"}},
-            title={"text": title, "font": {"size": 14, "color": "#E6EDF3"}},
+            number={"valueformat": ",.2f", "font": {"size": 24, "color": "#E6EDF3"}},
+            title={"text": title, "font": {"size": 12, "color": "#E6EDF3"}},
             gauge={
                 "axis": {"range": [0, max_value], "tickcolor": "#8B949E",
-                         "tickwidth": 1, "tickfont": {"color": "#8B949E"}},
+                         "tickwidth": 1,
+                         "tickfont": {"color": "#8B949E", "size": 10}},
                 "bar": {"color": "rgba(0,0,0,0)", "thickness": 0.01},
                 "bgcolor": "rgba(0,0,0,0)",
                 "borderwidth": 0,
@@ -1897,13 +1898,13 @@ def build_sentiment_gauge(value: float, title: str, zones, max_value: float):
             y=center_y + 0.42 * math.sin(label_theta),
             xref="paper", yref="paper",
             text=label, showarrow=False,
-            font={"size": 8, "color": "#E6EDF3"},
+            font={"size": 10, "color": "#E6EDF3"},
             align="center",
         )
 
     fig.update_layout(
-        height=300,
-        margin={"l": 20, "r": 20, "t": 45, "b": 0},
+        height=200,
+        margin=dict(t=32, b=8, l=18, r=18),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         showlegend=False,
@@ -2006,6 +2007,7 @@ MARKET_TICKER_SPECS = (
     ("VIX", "^VIX", "VIX"),
     ("Gold", "GC=F", "GOLD"),
     ("Bitcoin", "BTC-USD", "BTC"),
+    ("AAA Corporate Yield", "AAA", "AAA"),
 )
 MARKET_TICKER_CACHE_TTL_SECONDS = 3600
 MARKET_TICKER_COLORS = {
@@ -2193,23 +2195,78 @@ def _fallback_market_ticker_item(
     }
 
 
+def _build_aaa_market_ticker_item(latest_macro: dict | None = None) -> dict:
+    """Build the 9th ticker strip card for AAA Corporate Yield from SQLite."""
+    if latest_macro is None:
+        try:
+            latest_macro = load_latest_macro()
+        except Exception:
+            latest_macro = {}
+    entry = latest_macro.get("AAA") if isinstance(latest_macro, dict) else None
+    latest = _coerce_float(entry.get("value")) if entry else None
+    previous = None
+    series: list[float] = []
+    try:
+        history = load_macro_history("AAA")
+        if history is not None and not history.empty and "value" in history.columns:
+            values = [
+                parsed for parsed in
+                (_coerce_float(item) for item in history["value"].tolist())
+                if parsed is not None
+            ]
+            if values:
+                if latest is None:
+                    latest = values[-1]
+                series = values[-45:]
+                if len(values) > 1:
+                    previous = values[-2]
+    except Exception:
+        series = []
+    if latest is not None and previous is None:
+        previous = latest
+    change = latest - previous if latest is not None and previous is not None else None
+    change_pct = (
+        change / previous * 100.0
+        if change is not None and previous not in (None, 0) else None
+    )
+    return {
+        "name": "AAA Corporate Yield",
+        "symbol": "AAA",
+        "latest": latest,
+        "previous_close": previous,
+        "change": change,
+        "change_pct": change_pct,
+        "series": series,
+        "source": "sqlite_macro" if latest is not None else "unavailable",
+        "is_percent": True,
+    }
+
+
 def _build_market_ticker_strip_items(allow_network: bool = True) -> list[dict]:
     result_items: list[dict] = []
     latest_macro: dict | None = None
     for name, symbol, macro_code in MARKET_TICKER_SPECS:
-        item: dict | None = None
-        if allow_network:
-            try:
-                item = _fetch_market_ticker_from_yfinance(symbol)
-            except Exception:
-                item = None
-        if item is None or item.get("latest") is None:
+        if symbol == "AAA" or name == "AAA Corporate Yield":
             if latest_macro is None:
                 try:
                     latest_macro = load_latest_macro()
                 except Exception:
                     latest_macro = {}
-            item = _fallback_market_ticker_item(name, symbol, macro_code, latest_macro or {})
+            item = _build_aaa_market_ticker_item(latest_macro or {})
+        else:
+            item = None
+            if allow_network:
+                try:
+                    item = _fetch_market_ticker_from_yfinance(symbol)
+                except Exception:
+                    item = None
+            if item is None or item.get("latest") is None:
+                if latest_macro is None:
+                    try:
+                        latest_macro = load_latest_macro()
+                    except Exception:
+                        latest_macro = {}
+                item = _fallback_market_ticker_item(name, symbol, macro_code, latest_macro or {})
         item["name"] = name
         item["symbol"] = symbol
         result_items.append(item)
@@ -2357,13 +2414,25 @@ def build_market_ticker_strip_html(items: list[dict]) -> str:
         latest = _coerce_float(item.get("latest"))
         change = _coerce_float(item.get("change"))
         change_pct = _coerce_float(item.get("change_pct"))
+        is_percent = (
+            bool(item.get("is_percent"))
+            or symbol == "AAA" or name == "AAA Corporate Yield"
+        )
         if latest is None:
             price_text = "--"
+        elif is_percent:
+            price_text = f"{latest:.2f}%"
         else:
             price_text = f"{latest:,.{decimals}f}"
         if change is None:
             delta_text = "--"
             delta_class = "flat"
+        elif is_percent:
+            if change_pct is not None:
+                delta_text = f"{change:+.2f}% ({change_pct:+.2f}%)"
+            else:
+                delta_text = f"{change:+.2f}%"
+            delta_class = "up" if change >= 0 else "down"
         else:
             signed_change = f"{change:+,.{decimals}f}"
             if change_pct is not None:
@@ -2397,7 +2466,7 @@ def build_market_ticker_strip_html(items: list[dict]) -> str:
     }}
     .market-ticker-strip {{
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(228px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
         gap: 10px;
         align-items: stretch;
     }}
@@ -2470,84 +2539,6 @@ FINVIZ_HEATMAP_SCALE = [
     [1.0, "#00b805"],
 ]
 MARKET_HEATMAP_TIMEFRAMES = ("1D", "5D", "1M", "YTD")
-
-
-def build_aaa_yield_card_html(latest: dict | None = None) -> str:
-    if latest is None:
-        try:
-            latest = load_latest_macro()
-        except Exception:
-            latest = {}
-    entry = latest.get("AAA") if isinstance(latest, dict) else None
-    value = _coerce_float(entry.get("value")) if entry else None
-    previous = None
-    if value is not None:
-        try:
-            history = load_macro_history("AAA")
-            if history is not None and not history.empty and "value" in history.columns:
-                values = [
-                    parsed for parsed in
-                    (_coerce_float(item) for item in history["value"].tolist())
-                    if parsed is not None
-                ]
-                if values:
-                    if value is None:
-                        value = values[-1]
-                    if len(values) > 1:
-                        previous = values[-2]
-        except Exception:
-            previous = None
-    if value is None:
-        value_text = "N/A"
-        delta_text = "N/A"
-        delta_class = "flat"
-    else:
-        value_text = f"{value:.2f}%"
-        if previous is not None:
-            change = value - previous
-            pct = change / previous * 100.0 if previous else 0.0
-            delta_text = f"{change:+.2f}% ({pct:+.2f}%)"
-            delta_class = "up" if change >= 0 else "down"
-        else:
-            delta_text = "--"
-            delta_class = "flat"
-    return f"""
-    <style>
-    .aaa-yield-card {{
-        margin-top: 10px;
-        padding: 12px 14px;
-        background: #161a1e;
-        border: 1px solid rgba(148, 163, 184, 0.22);
-        border-radius: 10px;
-        max-width: 320px;
-        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
-    }}
-    .aaa-yield-name {{
-        color: #4da6ff;
-        font-size: 0.86rem;
-        font-weight: 700;
-    }}
-    .aaa-yield-value {{
-        color: #ffffff;
-        font-size: 1.35rem;
-        font-weight: 800;
-        line-height: 1.3;
-    }}
-    .aaa-yield-delta {{ font-size: 0.84rem; font-weight: 700; }}
-    .aaa-yield-delta.up {{ color: #00c805; }}
-    .aaa-yield-delta.down {{ color: #ff3b30; }}
-    .aaa-yield-delta.flat {{ color: #8b949e; }}
-    </style>
-    <div class="aaa-yield-card" data-series="AAA">
-        <div class="aaa-yield-name">AAA Corporate Yield</div>
-        <div class="aaa-yield-value">{html.escape(value_text)}</div>
-        <div class="aaa-yield-delta {delta_class}">{html.escape(delta_text)}</div>
-    </div>
-    """
-
-
-def render_aaa_corporate_yield_card(latest: dict | None = None) -> None:
-    st.markdown(build_aaa_yield_card_html(latest), unsafe_allow_html=True)
 
 
 def _fallback_market_heatmap_item(ticker: str) -> dict:
@@ -3291,7 +3282,6 @@ def render_market_overview() -> None:
     auto_refresh_macro_indicators_once()
     render_market_ticker_strip()
     latest = load_latest_macro()
-    render_aaa_corporate_yield_card(latest)
     render_sentiment_gauges(latest)
     render_market_heatmap()
 

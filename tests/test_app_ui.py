@@ -186,6 +186,21 @@ def main() -> int:
               shape.type == "line" and shape.x1 <= 0.84
               for shape in vix_gauge.layout.shapes
           ))
+    check("Gauge compact: height 200, margins t32/b8/l18/r18, number 24, fonts 10-12",
+          fear_gauge.layout.height == 200
+          and vix_gauge.layout.height == 200
+          and fear_gauge.layout.margin.t == 32
+          and fear_gauge.layout.margin.b == 8
+          and fear_gauge.layout.margin.l == 18
+          and fear_gauge.layout.margin.r == 18
+          and fear_gauge.data[0].number.font.size == 24
+          and fear_gauge.data[0].title.font.size == 12
+          and fear_gauge.data[0].gauge.axis.tickfont.size == 10
+          and all(annotation.font.size == 10
+                  for annotation in fear_gauge.layout.annotations),
+          str((fear_gauge.layout.height, fear_gauge.layout.margin,
+               fear_gauge.data[0].number.font.size,
+               fear_gauge.data[0].title.font.size)))
     delta_text, delta_window = app.macro_delta(
         app.load_macro_history("VIX"), "index"
     )
@@ -3578,23 +3593,26 @@ def main() -> int:
         at.run()
         check("render Market Overview: ไม่มี exception", len(at.exception) == 0, str(list(at.exception)))
         _market_overview_md = " ".join(str(item.value) for item in at.markdown)
-        check("Market Overview: ticker strip 8 การ์ด + inline SVG sparklines",
+        check("Market Overview: unified ticker strip 9 การ์ด + AAA + inline SVG sparklines",
               len(at.metric) == 0
               and "market-ticker-strip" in _market_overview_md
-              and _market_overview_md.count('class="market-ticker-card"') == 8
-              and _market_overview_md.count("<svg") >= 8
-              and _market_overview_md.count("<clipPath") >= 16
+              and _market_overview_md.count('class="market-ticker-card"') == 9
+              and _market_overview_md.count("<svg") >= 9
+              and _market_overview_md.count("<clipPath") >= 18
               and all(name in _market_overview_md for name in (
                   "S&amp;P Futures", "Dow Futures", "Nasdaq Futures",
-                  "Russell 2000 Futures", "10-Yr Bond", "VIX", "Gold", "Bitcoin"))
+                  "Russell 2000 Futures", "10-Yr Bond", "VIX", "Gold", "Bitcoin",
+                  "AAA Corporate Yield"))
+              and "aaa-yield-card" not in _market_overview_md
               and all(color in _market_overview_md for color in (
                   "#4da6ff", "#00c805", "#ff3b30", "#161a1e", "#0e1117")),
               str((len(at.metric), _market_overview_md[:160],
-                   _market_overview_md.count("<svg"))))
-        check("Market Overview: ticker strip + AAA Corporate Yield + Sentiment Gauges + Heatmap",
+                   _market_overview_md.count("<svg"),
+                   _market_overview_md.count('class="market-ticker-card"'))))
+        check("Market Overview: unified strip + Sentiment Gauges + Heatmap order",
               len(at.selectbox) == 0 and len(at.multiselect) == 0
               and "AAA Corporate Yield" in _market_overview_md
-              and "aaa-yield-card" in _market_overview_md
+              and "aaa-yield-card" not in _market_overview_md
               and any("Market Sentiment Gauges" == str(getattr(item, "value", ""))
                       for item in at.subheader)
               and any("Portfolio & Watchlist Heatmap" == str(getattr(item, "value", ""))
@@ -6000,11 +6018,19 @@ def main() -> int:
 
     market_strip_items = []
     for idx, (m_name, m_symbol, _m_code) in enumerate(app.MARKET_TICKER_SPECS):
+        if m_symbol == "AAA" or m_name == "AAA Corporate Yield":
+            market_strip_items.append({
+                "name": m_name, "symbol": m_symbol,
+                "latest": 6.00, "previous_close": 5.95,
+                "change": 0.05, "change_pct": 0.05 / 5.95 * 100.0,
+                "series": [5.90, 5.95, 5.97, 6.00],
+                "source": "sqlite_macro", "is_percent": True,
+            })
+            continue
         base = 5000.0 + idx * 10
         m_series = [base, base + 12.5, base - 4.0, base + 43.75]
         m_prev = base
         m_latest = m_series[-1]
-        m_dec = 4 if m_symbol == "^TNX" else 2
         market_strip_items.append({
             "name": m_name, "symbol": m_symbol,
             "latest": m_latest, "previous_close": m_prev,
@@ -6017,29 +6043,33 @@ def main() -> int:
     market_deltas = _re.findall(
         r'market-ticker-delta (up|down)">([^<]+)<', market_strip_html
     )
-    check("Market ticker strip: 8 dark cards + inline SVG sparklines with clipPath gradients",
-          len(app.MARKET_TICKER_SPECS) == 8
-          and market_strip_html.count('class="market-ticker-card"') == 8
-          and market_strip_html.count("<svg") == 8
-          and market_strip_html.count("<clipPath") == 16
-          and market_strip_html.count("linearGradient id=") >= 16
+    check("Market ticker strip: 9 unified cards incl. AAA + SVG sparklines, grid minmax 185px",
+          len(app.MARKET_TICKER_SPECS) == 9
+          and market_strip_html.count('class="market-ticker-card"') == 9
+          and market_strip_html.count("<svg") == 9
+          and market_strip_html.count("<clipPath") == 18
+          and market_strip_html.count("linearGradient id=") >= 18
           and 'stroke-dasharray="2 3"' in market_strip_html
-          and market_strip_html.count("<circle") == 8
+          and market_strip_html.count("<circle") == 9
           and 'stroke="#00c805"' in market_strip_html
           and 'stroke="#ff3b30"' in market_strip_html
+          and "repeat(auto-fit, minmax(185px, 1fr))" in market_strip_html
+          and "AAA Corporate Yield" in market_strip_html
+          and "6.00%" in market_strip_html
           and all(color in market_strip_html for color in (
               "#4da6ff", "#00c805", "#ff3b30", "#161a1e", "#0e1117", "#ffffff")),
           str((len(app.MARKET_TICKER_SPECS),
                market_strip_html.count('class="market-ticker-card"'),
                market_strip_html.count("<svg"),
                market_strip_html.count("<clipPath"))))
-    check("Market ticker strip: signed green/red deltas + 4-decimal 10Y + 2-decimal others",
-          len(market_deltas) == 8
+    check("Market ticker strip: signed green/red deltas + AAA %/delta + 4-decimal 10Y",
+          len(market_deltas) == 9
           and all(kind == "up" for kind, _text in market_deltas)
           and any(text == "+43.75 +0.88%" for _kind, text in market_deltas)
+          and any(text == "+0.05% (+0.84%)" for _kind, text in market_deltas)
           and "5,043.75" in market_strip_html
           and "5,043.7500" not in market_strip_html,
-          str(market_deltas[:8]))
+          str(market_deltas[:9]))
     ten_year_item = {
         "name": "10-Yr Bond", "symbol": "^TNX",
         "latest": 4.3300, "previous_close": 4.2000,
@@ -6065,6 +6095,7 @@ def main() -> int:
         "GSPC": {"value": 5000.0}, "IXIC": {"value": 18000.0},
         "DGS10": {"value": 4.25}, "VIX": {"value": 15.0},
         "GOLD": {"value": 2000.0}, "BTC": {"value": 90000.0},
+        "AAA": {"value": 6.0},
     }
     def _fake_macro_history(code):
         base_value = float(macro_fallback_values.get(code, {"value": 100.0})["value"])
@@ -6081,53 +6112,65 @@ def main() -> int:
     fallback_html = app.build_market_ticker_strip_html(fallback_items)
     fallback_by_name = {item["name"]: item for item in fallback_items}
     check("Market ticker strip: graceful SQLite macro_rates fallback when yfinance empty/fails",
-          len(fallback_items) == 8
+          len(fallback_items) == 9
           and fallback_by_name["S&P Futures"]["source"] == "sqlite_macro"
           and abs(float(fallback_by_name["S&P Futures"]["latest"]) - 5000.0) < 1e-9
           and abs(float(fallback_by_name["10-Yr Bond"]["latest"]) - 4.25) < 1e-9
+          and fallback_by_name["AAA Corporate Yield"]["source"] == "sqlite_macro"
+          and abs(float(fallback_by_name["AAA Corporate Yield"]["latest"]) - 6.0) < 1e-9
+          and "6.00%" in fallback_html
           and fallback_by_name["Dow Futures"]["latest"] is None
           and fallback_by_name["Dow Futures"]["source"] == "unavailable"
-          and fallback_html.count('class="market-ticker-card"') == 8
-          and fallback_html.count("<svg") == 8
+          and fallback_html.count('class="market-ticker-card"') == 9
+          and fallback_html.count("<svg") == 9
           and 'market-ticker-delta flat">--<' in fallback_html,
           str((len(fallback_items), {k: v.get("source") for k, v in fallback_by_name.items()})))
     _market_strip_src = app_source[
         app_source.index("def render_market_overview("):
         app_source.index("RANKING_SORT_FIELDS = {")
     ]
-    check("Market Overview source: strip -> AAA -> sentiment gauges -> heatmap; 1h caches",
+    check("Market Overview source: unified strip -> sentiment gauges -> heatmap; 1h caches",
           "render_market_ticker_strip()" in _market_strip_src
-          and "render_aaa_corporate_yield_card(latest)" in _market_strip_src
+          and "render_aaa_corporate_yield_card" not in _market_strip_src
+          and "render_aaa_corporate_yield_card" not in app_source
+          and "build_aaa_yield_card_html" not in app_source
+          and "aaa-yield-card" not in app_source
           and "render_sentiment_gauges(latest)" in _market_strip_src
           and "render_market_heatmap()" in _market_strip_src
           and "render_macro_cards(" not in _market_strip_src
           and "render_macro_history(" not in _market_strip_src
           and _market_strip_src.index("render_market_ticker_strip()")
-              < _market_strip_src.index("render_aaa_corporate_yield_card(latest)")
               < _market_strip_src.index("render_sentiment_gauges(latest)")
               < _market_strip_src.index("render_market_heatmap()")
+          and "repeat(auto-fit, minmax(185px, 1fr))" in app_source
           and "@st.cache_data(ttl=3600" in app_source
           and "MARKET_TICKER_CACHE_TTL_SECONDS = 3600" in app_source
           and callable(getattr(app.load_market_ticker_strip, "clear", None))
           and callable(getattr(app.load_market_heatmap_data, "clear", None)),
           _market_strip_src[:600])
 
-    aaa_latest = {"AAA": {"value": 5.25}}
     aaa_hist = pd.DataFrame({"observation_date": ["2026-12-14", "2026-12-15"],
-                             "value": [5.20, 5.25]})
+                             "value": [5.95, 6.00]})
     with mock.patch.object(app, "load_macro_history", return_value=aaa_hist):
-        aaa_card_html = app.build_aaa_yield_card_html(aaa_latest)
-    aaa_missing_html = app.build_aaa_yield_card_html({})
-    check("AAA Corporate Yield: dark metric card from macro_rates with signed change + N/A fallback",
-          "AAA Corporate Yield" in aaa_card_html
-          and "aaa-yield-card" in aaa_card_html
-          and "5.25%" in aaa_card_html
-          and "+0.05%" in aaa_card_html
-          and "+0.96%" in aaa_card_html
-          and 'aaa-yield-delta up' in aaa_card_html
-          and "#161a1e" in aaa_card_html and "#4da6ff" in aaa_card_html
-          and "N/A" in aaa_missing_html,
-          aaa_card_html[:500])
+        aaa_item = app._build_aaa_market_ticker_item({"AAA": {"value": 6.00}})
+    aaa_strip_html = app.build_market_ticker_strip_html([aaa_item])
+    with mock.patch.object(app, "load_macro_history", return_value=pd.DataFrame()):
+        aaa_missing_item = app._build_aaa_market_ticker_item({})
+    check("AAA Corporate Yield: 9th unified ticker item from macro_rates with % + SVG sparkline",
+          aaa_item.get("name") == "AAA Corporate Yield"
+          and aaa_item.get("is_percent") is True
+          and abs(float(aaa_item.get("latest")) - 6.00) < 1e-9
+          and abs(float(aaa_item.get("change")) - 0.05) < 1e-9
+          and len(aaa_item.get("series") or []) == 2
+          and "AAA Corporate Yield" in aaa_strip_html
+          and "6.00%" in aaa_strip_html
+          and "+0.05% (+0.84%)" in aaa_strip_html
+          and "<svg" in aaa_strip_html
+          and "market-ticker-card" in aaa_strip_html
+          and "aaa-yield-card" not in aaa_strip_html
+          and aaa_missing_item.get("latest") is None
+          and "--" in app.build_market_ticker_strip_html([aaa_missing_item]),
+          str(aaa_item))
     heat_rows = [
         {"ticker": "AVGO", "sector": "Technology", "industry": "Semiconductors",
          "market_cap": 1.5e12, "price": 350.5,
@@ -6276,8 +6319,6 @@ def main() -> int:
         mock.patch.object(app, "render_market_ticker_strip",
                           side_effect=lambda *a, **k: order_events.append("strip")),
         mock.patch.object(app, "load_latest_macro", return_value=order_latest),
-        mock.patch.object(app, "render_aaa_corporate_yield_card",
-                          side_effect=lambda latest=None: order_events.append(("aaa", latest))),
         mock.patch.object(app, "render_sentiment_gauges",
                           side_effect=lambda latest=None: order_events.append(("sentiment", latest))),
         mock.patch.object(app, "render_market_heatmap",
@@ -6286,13 +6327,12 @@ def main() -> int:
         mock.patch.object(app.st, "caption"),
     ):
         app.render_market_overview()
-    check("Market Overview order: auto -> ticker strip -> AAA card -> sentiment gauges -> heatmap",
-          len(order_events) == 5
+    check("Market Overview order: auto -> unified ticker strip -> sentiment gauges -> heatmap",
+          len(order_events) == 4
           and order_events[0] == "auto"
           and order_events[1] == "strip"
-          and order_events[2] == ("aaa", order_latest)
-          and order_events[3] == ("sentiment", order_latest)
-          and order_events[4] == "heatmap",
+          and order_events[2] == ("sentiment", order_latest)
+          and order_events[3] == "heatmap",
           str(order_events))
 
     print("\n=== RESULT ===")
