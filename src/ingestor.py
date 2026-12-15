@@ -331,6 +331,25 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
         "PolicyholderBenefitsAndClaimsIncurredNet", "BenefitsLossesAndExpenses",
     ),
     ("IS", "other_nonoperating"): ("NonoperatingIncomeExpense", "OtherGainsLosses"),
+    # GAAP Net Income supporting template (5 reconciliation sub-items)
+    ("IS", "net_investment_other_non_op"): (
+        "NonoperatingIncomeExpense", "OtherNonoperatingIncomeExpense",
+        "InvestmentIncomeNonoperating",
+    ),
+    ("IS", "net_income_continuing_ops"): (
+        "IncomeLossFromContinuingOperations",
+        "IncomeLossFromContinuingOperationsIncludingPortionAttributableToNoncontrollingInterest",
+    ),
+    ("IS", "discontinued_operations"): (
+        "IncomeLossFromDiscontinuedOperationsNetOfTaxAttributableToReportingEntity",
+        "IncomeLossFromDiscontinuedOperationsNetOfTax",
+    ),
+    ("IS", "non_controlling_interest"): (
+        "NetIncomeLossAttributableToNoncontrollingInterest",
+    ),
+    ("IS", "preferred_stock_distribution"): (
+        "PreferredStockDividendsIncomeStatementImpact", "DividendsPreferredStock",
+    ),
     ("IS", "pretax_income"): (
         "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
         "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
@@ -1435,6 +1454,19 @@ def _facts_from_dataframe(
                 bucket[local] = (score, raw_fact)
         else:
             chosen[key] = (score, raw_fact)
+        # GAAP Net Income bridge uses NonoperatingIncomeExpense as
+        # net_investment_other_non_op while preserving legacy other_nonoperating.
+        if (line_item == "other_nonoperating"
+                and statement_type == "IS"
+                and local in {
+                    "NonoperatingIncomeExpense", "OtherNonoperatingIncomeExpense",
+                    "InvestmentIncomeNonoperating",
+                }):
+            alias_fact = replace(raw_fact, line_item="net_investment_other_non_op")
+            alias_key = (statement_type, "net_investment_other_non_op",
+                         period_start, period_end)
+            if alias_key not in chosen or chosen[alias_key][0] <= score:
+                chosen[alias_key] = (score, alias_fact)
 
     # Sum complementary D&A components once per filing/period (AVGO, TSM).
     for key, bucket in da_additive_parts.items():

@@ -461,6 +461,69 @@ def main() -> int:
           == [7_500_000_000.0, 12_000_000_000.0]
           and missing_rpo_backlog == [],
           str([(f.line_item, f.value) for f in extracted_rpo_backlog]))
+    gaap_bridge_df = pd.DataFrame([
+        {"concept": "us-gaap:NonoperatingIncomeExpense",
+         "numeric_value": 455_000_000, "is_dimensioned": False,
+         "statement_type": "IncomeStatement", "currency": "USD",
+         "period_end": "2025-11-02", "period_instant": None,
+         "period_start": "2024-11-04", "fiscal_year": 2025,
+         "fiscal_period": "FY", "unit_ref": "USD"},
+        {"concept": "us-gaap:IncomeLossFromContinuingOperations",
+         "numeric_value": 23_126_000_000, "is_dimensioned": False,
+         "statement_type": "IncomeStatement", "currency": "USD",
+         "period_end": "2025-11-02", "period_instant": None,
+         "period_start": "2024-11-04", "fiscal_year": 2025,
+         "fiscal_period": "FY", "unit_ref": "USD"},
+        {"concept": "us-gaap:IncomeLossFromDiscontinuedOperationsNetOfTax",
+         "numeric_value": 125_000_000, "is_dimensioned": False,
+         "statement_type": "IncomeStatement", "currency": "USD",
+         "period_end": "2025-11-02", "period_instant": None,
+         "period_start": "2024-11-04", "fiscal_year": 2025,
+         "fiscal_period": "FY", "unit_ref": "USD"},
+        {"concept": "us-gaap:NetIncomeLossAttributableToNoncontrollingInterest",
+         "numeric_value": 100_000, "is_dimensioned": False,
+         "statement_type": "IncomeStatement", "currency": "USD",
+         "period_end": "2025-11-02", "period_instant": None,
+         "period_start": "2024-11-04", "fiscal_year": 2025,
+         "fiscal_period": "FY", "unit_ref": "USD"},
+        {"concept": "us-gaap:PreferredStockDividendsIncomeStatementImpact",
+         "numeric_value": 50_000, "is_dimensioned": False,
+         "statement_type": "IncomeStatement", "currency": "USD",
+         "period_end": "2025-11-02", "period_instant": None,
+         "period_start": "2024-11-04", "fiscal_year": 2025,
+         "fiscal_period": "FY", "unit_ref": "USD"},
+    ])
+    bridge_facts = ingestor._facts_from_dataframe(
+        gaap_bridge_df, "USD", "10-K", "0001", date(2025, 12, 1), 1, "AVGO"
+    )
+    bridge_line_items = {fact.line_item for fact in bridge_facts}
+    check("SEC ingestion: GAAP Net Income bridge 5 items extracted distinctly",
+          {"net_investment_other_non_op", "net_income_continuing_ops",
+           "discontinued_operations", "non_controlling_interest",
+           "preferred_stock_distribution"} <= bridge_line_items
+          and sum(1 for f in bridge_facts
+                  if f.line_item == "net_investment_other_non_op") == 1
+          and next(f.value for f in bridge_facts
+                   if f.line_item == "net_investment_other_non_op") == 455_000_000.0,
+          str(sorted(bridge_line_items)))
+    bridge_a = app.load_net_income_bridge("AVGO", "annual", years=10)
+    bridge_labels = [label for _key, label in app.GAAP_NET_INCOME_BRIDGE_ITEMS]
+    check("GAAP Net Income bridge: 5-row template across fiscal periods (N/A allowed)",
+          bridge_a["has_data"]
+          and all(label in bridge_a["table"].index for label in bridge_labels)
+          and len(bridge_a["table"].columns) >= 1
+          and all(
+              value == "N/A" or isinstance(value, str)
+              for row in bridge_a["table"].values.tolist()
+              for value in row
+          ),
+          str(bridge_a["table"].shape))
+    ui_source = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
+    check("GAAP Net Income bridge: rendered in งบการเงิน > งบกำไรขาดทุน",
+          "load_net_income_bridge" in ui_source
+          and "render_net_income_bridge" in ui_source
+          and "รายการประกอบกำไรสุทธิ (GAAP Net Income Bridge)" in ui_source
+          and 'statement_type == "IS"' in ui_source)
     asml_rpo_backlog = app.load_rpo_backlog_data("ASML")
     asml_rpo = asml_rpo_backlog["metrics"]["rpo"]
     expected_asml_usd = 46_500_000_000.0 * 1.1747292280197144
@@ -1830,7 +1893,7 @@ def main() -> int:
               and "RPO (Remaining Performance Obligation — สัญญาผูกพัน ASC 606)"
               in revenue_text
               and "Order Backlog (คำสั่งซื้อคงค้างรอส่งมอบ)" in revenue_text
-              and any(item.label == "Latest Value ($)" and item.value != "N/A"
+              and any(item.label == "Latest ($)" and item.value != "N/A"
                       for item in ui_metric_items)
               and any(item.label == "RPO / Annual Revenue (x)"
                       for item in ui_metric_items)
@@ -1842,6 +1905,7 @@ def main() -> int:
               and "def render_rpo_backlog_section" not in app_source
               and "render_rpo_backlog_section(ticker)" not in app_source
               and "load_ticker_kpi_fx_map" in app_source
+              and "Coverage Ratio:" in app_source
               and "กราฟ RPO / Backlog ย้อนหลัง" in app_source
               and "go.Scatter(" in app_source,
               str([(item.label, item.value) for item in ui_metric_items

@@ -1229,6 +1229,59 @@ def _render_overview(conn, ticker: str, cover: dict) -> str:
     </section>"""
 
 
+GAAP_NET_INCOME_BRIDGE_ITEMS_PDF = (
+    ("net_investment_other_non_op", "Net Investment / Other Non-Operating"),
+    ("net_income_continuing_ops", "Net Income from Continuing Operations"),
+    ("discontinued_operations", "Discontinued Operations"),
+    ("non_controlling_interest", "Non-Controlling Interest"),
+    ("preferred_stock_distribution", "Preferred Stock Distribution"),
+)
+
+
+def _net_income_bridge_table(conn, ticker: str) -> str:
+    item_keys = [key for key, _label in GAAP_NET_INCOME_BRIDGE_ITEMS_PDF]
+    query_keys = [*item_keys, "net_income"]
+    placeholders = ",".join("?" for _ in query_keys)
+    rows = [dict(row) for row in conn.execute(
+        "SELECT period_end_date, line_item, value_usd, fiscal_year, period_type"
+        " FROM canonical_financials WHERE ticker=? AND statement_type='IS'"
+        f" AND line_item IN ({placeholders}) AND value_usd IS NOT NULL"
+        " AND period_type='Y' ORDER BY period_end_date ASC",
+        (ticker.upper(), *query_keys),
+    ).fetchall()]
+    periods: dict[str, str] = {}
+    lookup: dict[tuple[str, str], float] = {}
+    for row in rows:
+        period_end = str(row.get("period_end_date") or "")
+        if not period_end:
+            continue
+        fiscal_year = _pdf_int(row.get("fiscal_year"))
+        periods.setdefault(
+            period_end,
+            f"FY{fiscal_year}" if fiscal_year is not None else period_end,
+        )
+        value = _num(row.get("value_usd"))
+        if value is not None and str(row.get("line_item")) in item_keys:
+            lookup[(str(row.get("line_item")), period_end)] = value
+    if not periods:
+        return (
+            '<p class="muted">ยังไม่มีข้อมูลรายการประกอบกำไรสุทธิจาก SEC XBRL '
+            '(N/A — ไม่ได้เปิดเผยข้อมูลใน XBRL)</p>'
+        )
+    ordered_periods = sorted(periods)
+    headers = ["Line Item"] + [periods[period] for period in ordered_periods]
+    table_rows = []
+    for item_key, label in GAAP_NET_INCOME_BRIDGE_ITEMS_PDF:
+        row_cells = [html_lib.escape(label)]
+        for period_end in ordered_periods:
+            value = lookup.get((item_key, period_end))
+            row_cells.append(
+                "N/A" if value is None else _fmt_money_plain(value)
+            )
+        table_rows.append(row_cells)
+    return _table(headers, table_rows, table_class="wide-table")
+
+
 def _render_financials(conn, ticker: str, cover: dict) -> str:
     records = _annual_records(conn, ticker)
     table_rows = []
@@ -1352,6 +1405,8 @@ def _render_financials(conn, ticker: str, cover: dict) -> str:
       <h2>งบการเงิน</h2>
       <h3>งบการเงินรายปี (Annual, Multi-Year, USD)</h3>
       {annual_table}
+      <h3>รายการประกอบกำไรสุทธิ (GAAP Net Income Bridge)</h3>
+      {_net_income_bridge_table(conn, ticker)}
       <h3>Cash Flow / FCF / Debt & Margins</h3>
       {charts_html}
       <h3>งบรายไตรมาส (Quarterly, Unaudited)</h3>
@@ -1551,11 +1606,16 @@ def _render_rpo_backlog_lines(conn, ticker: str) -> str:
                 _fmt_ratio(info.get("ratio")),
             ]
         blocks.append(_table(
-            ["Line", "Latest Value ($)", "YoY Growth (%)", ratio_label],
+            ["Line", "Latest ($)", "YoY Growth (%)", ratio_label],
             [[label_text, cells[0], cells[1], cells[2]]],
             table_class="wide-table",
         ))
-    return f'<h4>RPO & Order Backlog (USD)</h4>{"".join(blocks)}'
+    return (
+        '<h4>RPO & Order Backlog (USD)</h4>'
+        '<p class="muted">Coverage Ratio: RPO / Annual Revenue (x) · '
+        'Backlog / Annual Revenue (x)</p>'
+        f'{"".join(blocks)}'
+    )
 
 
 def _render_rpo_backlog_chart(conn, ticker: str) -> str:

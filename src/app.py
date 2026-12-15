@@ -254,6 +254,14 @@ IS_ITEMS = {
 }
 IS_ORDER = list(IS_ITEMS)
 
+GAAP_NET_INCOME_BRIDGE_ITEMS = (
+    ("net_investment_other_non_op", "Net Investment / Other Non-Operating"),
+    ("net_income_continuing_ops", "Net Income from Continuing Operations"),
+    ("discontinued_operations", "Discontinued Operations"),
+    ("non_controlling_interest", "Non-Controlling Interest"),
+    ("preferred_stock_distribution", "Preferred Stock Distribution"),
+)
+
 BS_ITEMS = {
     "cash_and_equivalents": "Cash & Equivalents",
     "short_term_investments": "Short-term Investments",
@@ -2157,6 +2165,124 @@ def render_payout_section(ticker: str, years: int | None, chart_type: str) -> No
 
 
 
+@st.cache_data(show_spinner=False)
+def load_net_income_bridge(ticker: str, view: str = "annual",
+                           years: int | None = None,
+                           quarters: int | None = None) -> dict:
+    """GAAP Net Income Bridge — 5 supporting reconciliation sub-items (USD M)."""
+    ticker = str(ticker or "").upper()
+    item_keys = [key for key, _label in GAAP_NET_INCOME_BRIDGE_ITEMS]
+    query_keys = [*item_keys, "net_income"]
+    placeholders = ",".join("?" for _ in query_keys)
+    cutoff = (
+        (date.today() - timedelta(days=int(years * 365.25))).isoformat()
+        if (view == "annual" and years) else None
+    )
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT c.period_end_date, c.line_item, c.value_usd, c.duration_days,"
+            " c.fiscal_year, c.fiscal_period, f.form_type"
+            " FROM canonical_financials c"
+            " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+            " WHERE c.ticker=? AND c.statement_type='IS'"
+            f" AND c.line_item IN ({placeholders}) AND c.value_usd IS NOT NULL",
+            (ticker, *query_keys),
+        ).fetchall()
+    finally:
+        conn.close()
+    records = []
+    period_forms: dict[str, list[str]] = {}
+    for raw in rows:
+        row = dict(raw)
+        period_end = str(row.get("period_end_date") or "")
+        if not period_end:
+            continue
+        if cutoff and period_end < cutoff:
+            continue
+        duration = row.get("duration_days")
+        try:
+            duration_int = int(duration) if duration is not None else None
+        except (TypeError, ValueError):
+            duration_int = None
+        matches = (
+            duration_int is not None and 330 <= duration_int <= 400
+            if view == "annual"
+            else duration_int is not None and 70 <= duration_int <= 110
+        )
+        if not matches:
+            continue
+        form = str(row.get("form_type") or "?")
+        base_form = form.upper().split("/")[0]
+        if view == "annual" and base_form not in ("10-K", "20-F"):
+            continue
+        if view == "quarterly" and base_form not in ("10-Q", "6-K"):
+            continue
+        period_forms.setdefault(period_end, []).append(form)
+        item_name = str(row.get("line_item") or "")
+        if item_name not in item_keys:
+            continue
+        records.append({
+            "date": period_end,
+            "item": item_name,
+            "value_usd": float(row["value_usd"]),
+        })
+    all_periods = sorted(str(period) for period in period_forms)
+    if not all_periods:
+        return {"has_data": False, "table": pd.DataFrame(), "view": view}
+    if view == "quarterly" and quarters:
+        all_periods = all_periods[-int(quarters):]
+        keep_periods = set(all_periods)
+        records = [record for record in records if record["date"] in keep_periods]
+    period_labels: dict[str, str] = {}
+    for period in all_periods:
+        forms = period_forms.get(period) or ["?"]
+        if view == "quarterly" and "6-K" in forms:
+            form = "6-K"
+        elif view == "annual" and any(value in ("10-K", "20-F") for value in forms):
+            form = next(value for value in forms if value in ("10-K", "20-F"))
+        else:
+            form = str(Counter(forms).most_common(1)[0][0])
+        period_labels[period] = f"{period} ({form})"
+    dates = sorted(period_labels)
+    lookup = {
+        (record["item"], record["date"]): record["value_usd"]
+        for record in records
+    }
+    table_rows = {}
+    for item_key, label in GAAP_NET_INCOME_BRIDGE_ITEMS:
+        row_values = []
+        for period_end in dates:
+            value = lookup.get((item_key, period_end))
+            row_values.append(
+                "N/A" if value is None
+                else f"{value / 1_000_000.0:,.2f}"
+            )
+        table_rows[label] = row_values
+    table = pd.DataFrame.from_dict(table_rows, orient="index",
+                                   columns=[period_labels[d] for d in dates])
+    table.index.name = "Line Item"
+    return {"has_data": True, "table": table, "view": view}
+
+
+def render_net_income_bridge(ticker: str, view: str = "annual",
+                             years: int | None = None,
+                             quarters: int | None = None) -> None:
+    title = "รายการประกอบกำไรสุทธิ (GAAP Net Income Bridge)"
+    if view == "quarterly":
+        title += " — รายไตรมาส"
+    st.markdown(f"**{title}**")
+    st.caption(
+        "USD Millions · 5 รายการประกอบกำไรสุทธิจาก SEC XBRL · "
+        "รายการที่ไม่เปิดเผยแสดง N/A (ไม่เติม 0)"
+    )
+    data = load_net_income_bridge(ticker, view=view, years=years, quarters=quarters)
+    if not data["has_data"]:
+        st.info("ยังไม่มีข้อมูลรายการประกอบกำไรสุทธิจาก SEC XBRL สำหรับช่วงเวลานี้")
+        return
+    st.dataframe(data["table"].reset_index(), hide_index=True)
+
+
 def render_statement_pair(ticker: str, statement_type: str, title: str,
                           chart_type: str, earnings: dict | None = None,
                           snapshot: dict | None = None) -> None:
@@ -2170,6 +2296,8 @@ def render_statement_pair(ticker: str, statement_type: str, title: str,
     annual_years = ANNUAL_YEARS[annual_label]
     annual = load_statement(ticker, statement_type, "annual", years=annual_years)
     render_statement_section(annual, "ไม่พบงบรายปีในช่วงเวลาที่เลือก")
+    if statement_type == "IS":
+        render_net_income_bridge(ticker, view="annual", years=annual_years)
     if annual["has_data"]:
         render_dual_charts(ticker, statement_type, "annual", annual_years, None, chart_type)
         if statement_type == "CF":
@@ -2192,6 +2320,8 @@ def render_statement_pair(ticker: str, statement_type: str, title: str,
             st.info(_sixk_note(ticker))
         render_statement_section(quarterly, "ไม่พบงบรายไตรมาสในช่วงเวลาที่เลือก",
                                  show_warnings=False)
+        if statement_type == "IS":
+            render_net_income_bridge(ticker, view="quarterly", quarters=quarter_count)
         render_dual_charts(ticker, statement_type, "quarterly", None,
                            quarter_count, chart_type)
     if statement_type == "CF":
@@ -3275,7 +3405,7 @@ def render_segment_kpis(ticker: str, segments: list[str],
         else:
             row_cols = st.columns(3)
             row_cols[0].metric(
-                "Latest Value ($)",
+                "Latest ($)",
                 format_enterprise_value(metric_info.get("value"), "USD"),
             )
             row_cols[1].metric(
@@ -3286,6 +3416,11 @@ def render_segment_kpis(ticker: str, segments: list[str],
                 ratio_label,
                 format_metric(metric_info.get("ratio"), "ratio"),
             )
+
+    st.caption(
+        "Coverage Ratio: RPO / Annual Revenue (x) · "
+        "Backlog / Annual Revenue (x) — ใช้รายได้รายปีล่าสุด (USD)"
+    )
 
     # --- 2) Multi-year Pivot table (USD) ---
     rows = load_segment_kpi_rows(ticker)

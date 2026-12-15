@@ -436,6 +436,8 @@ def _prepare(company: Company, raw: RawFact) -> _Prepared:
         # IS
         "revenue", "cost_of_revenue", "gross_profit", "rnd", "sga", "operating_expenses",
         "operating_income", "interest_expense", "interest_income", "interest_paid", "other_nonoperating",
+        "net_investment_other_non_op", "net_income_continuing_ops", "discontinued_operations",
+        "non_controlling_interest", "preferred_stock_distribution",
         "provision_credit_losses", "dividend_income", "fee_other_income",
         "pik_interest", "portfolio_gains_losses",
         "premiums_earned", "policy_claims_benefits",

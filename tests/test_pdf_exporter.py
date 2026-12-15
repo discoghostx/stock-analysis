@@ -154,7 +154,7 @@ def main() -> int:
           and "RPO & Order Backlog (USD)" in html_all
           and "RPO (Remaining Performance Obligation — สัญญาผูกพัน ASC 606)" in html_all
           and "Order Backlog (คำสั่งซื้อคงค้างรอส่งมอบ)" in html_all
-          and "Latest Value ($)" in html_all
+          and "Latest ($)" in html_all
           and "RPO / Annual Revenue (x)" in html_all
           and "Backlog / Annual Revenue (x)" in html_all
           and "N/A — ไม่ได้เปิดเผยข้อมูลใน XBRL" in html_all
@@ -169,8 +169,19 @@ def main() -> int:
           "ไม่พบข้อมูล RPO และ Backlog ใน XBRL" in html_jpm_rm
           and "rpo-backlog-empty" in html_jpm_rm
           and "N/A — ไม่ได้เปิดเผยข้อมูลใน XBRL" in html_jpm_rm)
+    html_avgo_fin = pdf_exporter.build_stock_report_html(
+        "AVGO", ["overview", "financials", "revenue_margins"], {}, None,
+        orientation="landscape",
+    )
+    bridge_labels = [label for _k, label in pdf_exporter.GAAP_NET_INCOME_BRIDGE_ITEMS_PDF]
+    check("GAAP Net Income bridge: PDF financials table 5 items + N/A allowed",
+          "รายการประกอบกำไรสุทธิ (GAAP Net Income Bridge)" in html_avgo_fin
+          and all(label in html_avgo_fin for label in bridge_labels)
+          and "N/A" in html_avgo_fin
+          and 'data-section="financials"' in html_avgo_fin
+          and "Latest ($)" in html_avgo_fin)
     html_asml_rm = pdf_exporter.build_stock_report_html(
-        "ASML", ["overview", "revenue_margins"], {}, None, orientation="landscape"
+        "ASML", ["revenue_margins"], {}, None, orientation="landscape"
     )
     check("Section 6 FX: ASML EUR RPO converted to USD in PDF",
           "RPO (Remaining Performance Obligation — สัญญาผูกพัน ASC 606)"
@@ -342,15 +353,28 @@ def main() -> int:
           "Microsoft Edge" in missing_error, missing_error)
     edge_path = pdf_exporter._find_edge_executable()
     if edge_path:
-        real_html = pdf_exporter.build_stock_report_html(
-            "ASML", ["overview", "revenue_margins"], {}, None,
+        real_html_avgo = pdf_exporter.build_stock_report_html(
+            "AVGO", ["overview", "financials", "revenue_margins"], {}, None,
             orientation="landscape",
         )
-        real_pdf = pdf_exporter.render_pdf_bytes(real_html)
-        check("render: real headless Microsoft Edge produces valid ASML PDF bytes",
-              real_pdf.startswith(b"%PDF") and len(real_pdf) > 1000
-              and "$54.62B" in real_html,
-              f"bytes={len(real_pdf)}")
+        real_pdf_avgo = pdf_exporter.render_pdf_bytes(real_html_avgo)
+        check("render: real headless Edge AVGO overview+financials+revenue PDF valid",
+              real_pdf_avgo.startswith(b"%PDF") and len(real_pdf_avgo) > 1000
+              and "รายการประกอบกำไรสุทธิ (GAAP Net Income Bridge)" in real_html_avgo
+              and "6. ตัวชี้วัดเชิงปริมาณรายกลุ่ม (Segment Operational KPIs)"
+              in real_html_avgo,
+              f"bytes={len(real_pdf_avgo)}")
+        real_html_asml = pdf_exporter.build_stock_report_html(
+            "ASML", ["revenue_margins"], {}, None,
+            orientation="landscape",
+        )
+        real_pdf_asml = pdf_exporter.render_pdf_bytes(real_html_asml)
+        check("render: real headless Edge ASML revenue_margins PDF valid + USD FX",
+              real_pdf_asml.startswith(b"%PDF") and len(real_pdf_asml) > 1000
+              and "$54.62B" in real_html_asml
+              and "Latest ($)" in real_html_asml
+              and "Coverage Ratio:" in real_html_asml,
+              f"bytes={len(real_pdf_asml)}")
     else:
         check("render: real headless Microsoft Edge produces valid PDF bytes",
               False, "msedge.exe not found")
