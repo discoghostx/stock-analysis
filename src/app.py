@@ -4908,6 +4908,59 @@ def _format_kpi_number(value, unit: str | None) -> str:
     return f"{float(value):,.2f}"
 
 
+_EXCLUDED_OPERATIONAL_KPI_TOKENS = (
+    "restructur",
+    "positionseliminated",
+    "headcount",
+    "employeecount",
+    "numberofemployees",
+    "numberofemployee",
+    "employee",
+)
+
+
+def _is_excluded_operational_kpi(
+    kpi_name: str, source_note: str = "", unit: str = ""
+) -> bool:
+    """Exclude restructuring / headcount / employee metrics from KPI table."""
+    haystack = re.sub(
+        r"[^a-z0-9]", "",
+        f"{kpi_name} {source_note} {unit}".lower(),
+    )
+    if any(token in haystack for token in _EXCLUDED_OPERATIONAL_KPI_TOKENS):
+        return True
+    unit_lower = str(unit or "").strip().lower()
+    return unit_lower in {
+        "person", "persons", "employee", "employees", "people", "headcount",
+        "employee count",
+    }
+
+
+def _filter_operational_kpi_pivot(pivot: pd.DataFrame) -> pd.DataFrame:
+    if pivot is None or pivot.empty:
+        return pivot
+    keep_mask = []
+    for _, row in pivot.iterrows():
+        exclude = _is_excluded_operational_kpi(
+            str(row.get("ตัวชี้วัด (KPI)") or ""),
+            str(row.get("กลุ่มธุรกิจ") or ""),
+            str(row.get("หน่วย") or ""),
+        ) or _is_excluded_operational_kpi(str(row.get("ตัวชี้วัด (KPI)") or ""))
+        keep_mask.append(not exclude)
+    return pivot.loc[keep_mask].reset_index(drop=True)
+
+
+def load_backlog_rpo_note(ticker: str) -> str | None:
+    record = load_product_description_record(ticker)
+    if record is None:
+        try:
+            record = product_summary.get_latest_cached_summary(ticker)
+        except Exception:
+            record = None
+    note = str((record or {}).get("backlog_rpo_note") or "").strip()
+    return note or None
+
+
 @st.cache_data(show_spinner=False)
 def load_ticker_kpi_fx_map(ticker: str) -> dict:
     conn = get_connection()
@@ -4934,6 +4987,19 @@ def render_segment_kpis(ticker: str, segments: list[str],
         st.markdown(f"**{label_text}**")
         if metric_info.get("value") is None:
             st.info("N/A — ไม่ได้เปิดเผยข้อมูลใน XBRL")
+            if metric_key == "backlog":
+                backlog_note = load_backlog_rpo_note(ticker)
+                if backlog_note:
+                    st.markdown(
+                        "**สรุปจากรายงาน 10-K / 20-F (Order Backlog / RPO):** "
+                        f"{backlog_note}"
+                    )
+                rpo_metric = rpo_backlog_metrics.get("rpo") or {}
+                if rpo_metric.get("value") is not None:
+                    st.caption(
+                        "บริษัทเปิดเผยข้อมูลในรูป RPO ตามมาตรฐาน ASC 606 "
+                        "แทน Order Backlog แบบเดิม"
+                    )
         else:
             row_cols = st.columns(3)
             row_cols[0].metric(
@@ -4957,6 +5023,7 @@ def render_segment_kpis(ticker: str, segments: list[str],
     # --- 2) Multi-year Pivot table (USD) ---
     rows = load_segment_kpi_rows(ticker)
     pivot = format_operational_kpis(rows, load_ticker_kpi_fx_map(ticker))
+    pivot = _filter_operational_kpi_pivot(pivot)
     if pivot.empty:
         st.info("ยังไม่มี Operational KPI จาก SEC สำหรับหุ้นนี้")
     else:
@@ -5006,6 +5073,11 @@ def render_segment_kpis(ticker: str, segments: list[str],
     chart_rows = [
         row for row in (rpo_backlog.get("rows") or [])
         if row.get("line_item") in ("rpo", "backlog")
+        and not _is_excluded_operational_kpi(
+            str(row.get("label") or row.get("kpi_name") or ""),
+            str(row.get("source_tag") or row.get("source_note") or ""),
+            str(row.get("unit") or ""),
+        )
     ]
     if not chart_rows:
         st.info(

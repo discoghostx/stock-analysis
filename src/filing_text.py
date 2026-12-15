@@ -359,6 +359,37 @@ def extract_segment_footnote(cleaned_text: str) -> str:
     return ""
 
 
+_BACKLOG_RPO_PARAGRAPH_RE = re.compile(
+    r"\b(?:backlog|remaining\s+performance\s+obligations?|rpo)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_backlog_rpo_paragraphs(
+    cleaned_text: str, max_chars: int = 3_500
+) -> str:
+    """Capture paragraphs mentioning backlog / remaining performance obligation."""
+    text = str(cleaned_text or "")
+    if not text:
+        return ""
+    matched: list[str] = []
+    seen: set[str] = set()
+    for paragraph in re.split(r"\n\s*\n", text):
+        paragraph = re.sub(r"\s+", " ", paragraph).strip()
+        if not paragraph:
+            continue
+        if not _BACKLOG_RPO_PARAGRAPH_RE.search(paragraph):
+            continue
+        if len(paragraph) > 1_500:
+            paragraph = paragraph[:1_500].rsplit(" ", 1)[0].rstrip() + "..."
+        if paragraph not in seen:
+            seen.add(paragraph)
+            matched.append(paragraph)
+    if not matched:
+        return ""
+    return cap_narrative_text("\n\n".join(matched), max_chars)
+
+
 def extract_clean_narrative(
     html: str | bytes | None,
     form_type: str = "10-K",
@@ -371,16 +402,19 @@ def extract_clean_narrative(
     form = str(form_type or "10-K").upper()
     business = extract_business_section(cleaned, form)
     segment = extract_segment_footnote(cleaned)
+    backlog_rpo = extract_backlog_rpo_paragraphs(cleaned)
     parts: list[str] = []
     if business:
-        parts.append(cap_narrative_text(business, 10_500))
+        parts.append(cap_narrative_text(business, 8_000))
     if segment:
-        parts.append(cap_narrative_text(segment, 5_500))
+        parts.append(cap_narrative_text(segment, 3_500))
+    if backlog_rpo:
+        # Avoid duplicating a backlog paragraph already inside business text.
+        if backlog_rpo not in business and backlog_rpo not in segment:
+            parts.append("Backlog / RPO disclosures\n" + backlog_rpo)
     if not parts:
         parts = [cleaned]
     combined = "\n\n".join(parts)
-    if segment and not business:
-        combined = "Segment footnote\n" + combined
     return cap_narrative_text(combined, max_chars)
 
 
@@ -455,6 +489,8 @@ def fetch_latest_annual_filing(
             f"ไม่สามารถดาวน์โหลด HTML ของรายงาน {form_type} สำหรับ {ticker} ได้"
         )
     narrative = extract_clean_narrative(html, form_type)
+    cleaned_full = strip_html_to_text(html)
+    backlog_rpo_text = extract_backlog_rpo_paragraphs(cleaned_full)
     accession = str(
         _filing_field(filing, "accession_no", "accession_number") or ""
     )
@@ -472,6 +508,7 @@ def fetch_latest_annual_filing(
         "html": html,
         "narrative_text": narrative,
         "text": narrative,
+        "backlog_rpo_text": backlog_rpo_text,
     }
 
 

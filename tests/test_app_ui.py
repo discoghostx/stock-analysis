@@ -466,6 +466,116 @@ def main() -> int:
           == [7_500_000_000.0, 12_000_000_000.0]
           and missing_rpo_backlog == [],
           str([(f.line_item, f.value) for f in extracted_rpo_backlog]))
+    modern_rpo_rows = []
+    for fy, value in ((2022, 42_000_000_000), (2023, 48_000_000_000),
+                      (2024, 55_000_000_000), (2025, 61_000_000_000)):
+        modern_rpo_rows.append({
+            "concept": "us-gaap:RevenueRemainingPerformanceObligation",
+            "numeric_value": value, "is_dimensioned": False,
+            "statement_type": "Disclosures", "currency": "USD",
+            "period_end": f"{fy}-12-31", "period_instant": f"{fy}-12-31",
+            "period_start": None, "fiscal_year": fy,
+            "fiscal_period": "FY", "unit_ref": "USD",
+        })
+    modern_rpo_rows.append({
+        "concept": "us-gaap:RevenueRemainingPerformanceObligationExpectedTimingOfSatisfactionPeriod1",
+        "numeric_value": 12_000_000_000, "is_dimensioned": False,
+        "statement_type": "Disclosures", "currency": "USD",
+        "period_end": "2025-12-31", "period_instant": "2025-12-31",
+        "period_start": None, "fiscal_year": 2025,
+        "fiscal_period": "FY", "unit_ref": "USD",
+    })
+    modern_rpo_rows.append({
+        "concept": "us-gaap:UnfilledCustomerOrders",
+        "numeric_value": 3_500_000_000, "is_dimensioned": False,
+        "statement_type": "Disclosures", "currency": "USD",
+        "period_end": "2024-12-31", "period_instant": "2024-12-31",
+        "period_start": None, "fiscal_year": 2024,
+        "fiscal_period": "FY", "unit_ref": "USD",
+    })
+    modern_facts = ingestor._facts_from_dataframe(
+        pd.DataFrame(modern_rpo_rows), "USD", "10-K", "000MOD", date(2026, 2, 1), 1, "TEST"
+    )
+    modern_rpo_years = sorted({
+        fact.fiscal_year for fact in modern_facts
+        if fact.line_item == "rpo" and fact.fiscal_year in (2022, 2023, 2024, 2025)
+    })
+    check("SEC XBRL: modern RPO / Backlog tags extracted across FY2022-2025",
+          modern_rpo_years == [2022, 2023, 2024, 2025]
+          and any(fact.line_item == "backlog" and float(fact.value or 0) == 3_500_000_000.0
+                  for fact in modern_facts)
+          and "RevenueRemainingPerformanceObligationExpectedTimingOfSatisfactionPeriod1"
+              in ingestor.RPO_CONCEPT_TAGS
+          and "UnfilledCustomerOrders" in ingestor.BACKLOG_CONCEPT_TAGS,
+          str([(f.line_item, f.fiscal_year, f.value, f.source_tag) for f in modern_facts]))
+    backlog_html = (
+        "<html><body>"
+        "<p>Item 1. Business. We design chips for cloud customers.</p>"
+        "<p>Item 7. Management Discussion. Our total backlog was $5.2 billion at "
+        "fiscal year end, reflecting strong demand.</p>"
+        "<p>Note 3. Revenue. As of year end, remaining performance obligations "
+        "were $9.4 billion, of which approximately 60% is expected to be "
+        "recognized within twelve months.</p>"
+        "<p>Item 1A. Risk Factors. Backlog is not a meaningful indicator of "
+        "future revenue and may not convert to revenue.</p>"
+        "</body></html>"
+    )
+    backlog_narrative = filing_text.extract_clean_narrative(backlog_html, "10-K")
+    backlog_paragraphs = filing_text.extract_backlog_rpo_paragraphs(
+        filing_text.strip_html_to_text(backlog_html)
+    )
+    check("Filing narrative: backlog / RPO paragraphs captured from MD&A + Revenue footnote",
+          "$5.2 billion" in backlog_paragraphs
+          and "$9.4 billion" in backlog_paragraphs
+          and "not a meaningful indicator" in backlog_paragraphs
+          and "Backlog / RPO disclosures" in backlog_narrative
+          and "$5.2 billion" in backlog_narrative,
+          backlog_paragraphs[:600])
+    modern_categories = {
+        "PRODUCT_SERVICE": ["Product", "Subscriptions and Services"],
+        "SEGMENT": ["Semiconductor Solutions", "Infrastructure Software"],
+    }
+    prompt_with_backlog = product_summary.build_product_summary_prompt(
+        "AVGO", "narrative text", modern_categories,
+        form_type="10-K", backlog_rpo_text=backlog_paragraphs,
+    )
+    note_raw = (
+        "<think>plan</think>```json\n"
+        + json.dumps({
+            "Product": ["ชิปสำหรับศูนย์ข้อมูล"],
+            "Subscriptions and Services": ["ซอฟต์แวร์ virtualization"],
+            "Semiconductor Solutions": ["ชิปและสวิตช์"],
+            "Infrastructure Software": ["VMware Cloud Foundation"],
+            "backlog_rpo_note": "บริษัทเปิดเผย Backlog 5.2 พันล้านดอลลาร์ และ RPO 9.4 พันล้านดอลลาร์ ณ สิ้นปีบัญชี",
+        }, ensure_ascii=False)
+        + "\n```"
+    )
+    parsed_note = product_summary.extract_backlog_rpo_note(note_raw)
+    tagged_note = product_summary.extract_backlog_rpo_note(
+        "### Product\n- ชิป\nbacklog_rpo_note: บริษัทระบุว่า backlog ไม่ใช่ตัวชี้วัดที่มีความหมายต่อรายได้ในอนาคต"
+    )
+    check("Product summary: backlog_rpo_note prompt + JSON/tagged extraction",
+          "backlog_rpo_note" in prompt_with_backlog
+          and "$5.2 billion" in prompt_with_backlog
+          and "RPO" in parsed_note and "9.4" in parsed_note
+          and "ไม่ใช่ตัวชี้วัดที่มีความหมาย" in tagged_note,
+          str((parsed_note, tagged_note, prompt_with_backlog[-500:])))
+    with tempfile.TemporaryDirectory() as tmp:
+        note_cache = Path(tmp) / "note_cache.json"
+        note_record = product_summary.save_cached_summary(
+            "AVGO", "ACC-NOTE", {"Product": ["ชิป"]},
+            filing_date="2025-12-18", form_type="10-K", model="qwen/qwen3.5-9b",
+            categories={"PRODUCT_SERVICE": ["Product"]},
+            backlog_rpo_note=parsed_note, path=note_cache,
+        )
+        loaded_note_record = product_summary.load_cached_summary(
+            "AVGO", "ACC-NOTE", path=note_cache
+        )
+    check("Product summary cache persists backlog_rpo_note in same record",
+          note_record.get("backlog_rpo_note") == parsed_note
+          and loaded_note_record is not None
+          and loaded_note_record.get("backlog_rpo_note") == parsed_note,
+          str(note_record.get("backlog_rpo_note")))
     gaap_bridge_df = pd.DataFrame([
         {"concept": "us-gaap:NonoperatingIncomeExpense",
          "numeric_value": 455_000_000, "is_dimensioned": False,
@@ -1670,10 +1780,13 @@ def main() -> int:
           and schema_spec.get("schema", {}).get("additionalProperties") is False
           and set(schema_props) == {"Hyperion", "Tomahawk",
                                     "Semiconductor Solutions",
-                                    "Infrastructure Software"}
+                                    "Infrastructure Software",
+                                    "backlog_rpo_note"}
+          and schema_props.get("backlog_rpo_note", {}).get("type") == "string"
           and all(props.get("type") == "array"
                   and props.get("items", {}).get("type") == "string"
-                  for props in schema_props.values())
+                  for name, props in schema_props.items()
+                  if name != "backlog_rpo_note")
           and set(schema_spec.get("schema", {}).get("required", [])) == set(schema_props)
           and "/no_think" in schema_payload["messages"][1]["content"],
           str((schema_result.get("error"), schema_payload.get("response_format"),
@@ -4341,7 +4454,7 @@ def main() -> int:
         check("Overview: Yahoo Dividend Yield display-only + 5Y caption",
               {"Dividend Yield", "Dividend Rate",
                "Ex-Dividend Date"} <= set(metric_labels)
-              and any(item.label == "Dividend Yield" and item.value == "0.82%"
+              and any(item.label == "Dividend Yield" and item.value == expected_yield_text
                       for item in at.metric)
               and any("5Y Avg Yield: 1.21%" in str(item.value)
                       and "Yahoo · Display-only" in str(item.value)
@@ -4982,6 +5095,77 @@ def main() -> int:
               and at.selectbox[0].label == "Capital Model"
               and at.selectbox[1].label == "เรียงลำดับตาม",
               str([(item.label, item.value) for item in at.selectbox[:2]]))
+
+    sec6_md, sec6_caption, sec6_info, sec6_frames = [], [], [], []
+    sec6_metrics = []
+    fake_cols = mock.MagicMock()
+    fake_cols.__getitem__.side_effect = lambda idx: mock.MagicMock(
+        metric=lambda *a, **k: sec6_metrics.append((a, k))
+    )
+    sec6_note = "บริษัทเปิดเผย Backlog 5.2 พันล้านดอลลาร์ และ RPO 9.4 พันล้านดอลลาร์ ณ สิ้นปีบัญชี"
+    sec6_rows = [
+        {"kpi_name": "Revenue Remaining Performance Obligation", "unit": "USD",
+         "period_label": "FY2025", "kpi_value": 179_200_000_000.0,
+         "source_note": "AUTO_SEC:us-gaap:RevenueRemainingPerformanceObligation",
+         "source": "AUTO_SEC"},
+        {"kpi_name": "Restructuring And Related Cost Number Of Positions Eliminated",
+         "unit": "Positions", "period_label": "FY2025", "kpi_value": 1200.0,
+         "source_note": "AUTO_SEC:us-gaap:RestructuringAndRelatedCostNumberOfPositionsEliminated",
+         "source": "AUTO_SEC"},
+        {"kpi_name": "Entity Number Of Employees", "unit": "Employees",
+         "period_label": "FY2025", "kpi_value": 25000.0,
+         "source_note": "AUTO_SEC:us-gaap:EntityNumberOfEmployees", "source": "AUTO_SEC"},
+    ]
+    with (
+        mock.patch.object(
+            app, "load_rpo_backlog_data",
+            return_value={
+                "metrics": {
+                    "rpo": {"value": 179_200_000_000.0, "yoy": 10.5, "ratio": 1.0,
+                            "history": [{"period_end_date": "2025-11-02",
+                                         "value_usd": 179_200_000_000.0}]},
+                    "backlog": {"value": None, "yoy": None, "ratio": None, "history": []},
+                },
+                "rows": [{
+                    "line_item": "rpo", "period_end_date": "2025-11-02",
+                    "period_type": "FY", "fiscal_year": 2025,
+                    "value_usd": 179_200_000_000.0,
+                    "source_tag": "us-gaap:RevenueRemainingPerformanceObligation",
+                    "unit": "USD",
+                }],
+            },
+        ),
+        mock.patch.object(app, "load_segment_kpi_rows", return_value=sec6_rows),
+        mock.patch.object(app, "load_ticker_kpi_fx_map", return_value={}),
+        mock.patch.object(app, "load_backlog_rpo_note", return_value=sec6_note),
+        mock.patch.object(app.st, "markdown",
+                          side_effect=lambda *a, **k: sec6_md.append(" ".join(str(x) for x in a))),
+        mock.patch.object(app.st, "caption",
+                          side_effect=lambda *a, **k: sec6_caption.append(" ".join(str(x) for x in a))),
+        mock.patch.object(app.st, "info",
+                          side_effect=lambda *a, **k: sec6_info.append(" ".join(str(x) for x in a))),
+        mock.patch.object(app.st, "dataframe",
+                          side_effect=lambda frame, **k: sec6_frames.append(frame)),
+        mock.patch.object(app.st, "plotly_chart"),
+        mock.patch.object(app.st, "columns", return_value=fake_cols),
+    ):
+        app.render_segment_kpis("AVGO", ["Product"], analysis=None)
+    sec6_md_text = " ".join(sec6_md)
+    sec6_caption_text = " ".join(sec6_caption)
+    sec6_frame_text = " ".join(frame.to_string() for frame in sec6_frames)
+    check("Section 6 KPI table: restructuring/headcount/employee metrics excluded, RPO retained",
+          "Restructuring" not in sec6_frame_text
+          and "Positions Eliminated" not in sec6_frame_text
+          and "Employees" not in sec6_frame_text
+          and "Remaining Performance Obligation" in sec6_frame_text
+          and "RPO" in sec6_frame_text,
+          sec6_frame_text[:800])
+    check("Section 6 Order Backlog N/A: cached 10-K/20-F backlog_rpo_note + ASC 606 RPO caption",
+          sec6_note in sec6_md_text
+          and any("N/A — ไม่ได้เปิดเผยข้อมูลใน XBRL" in item for item in sec6_info)
+          and "บริษัทเปิดเผยข้อมูลในรูป RPO ตามมาตรฐาน ASC 606 แทน Order Backlog แบบเดิม"
+              in sec6_caption_text,
+          str((sec6_md_text[-400:], sec6_caption_text[-300:], sec6_info)))
 
     print("\n=== RESULT ===")
     if failures:

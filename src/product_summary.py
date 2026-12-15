@@ -649,6 +649,7 @@ def build_product_summary_response_format(
                     "type": "array",
                     "items": {"type": "string"},
                 }
+    properties["backlog_rpo_note"] = {"type": "string"}
     schema = {
         "type": "object",
         "properties": properties,
@@ -936,6 +937,68 @@ def parse_summary_json(
 
 
 _parse_summary_json = parse_summary_json
+def _note_key_norm(key: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(key or "").lower())
+
+
+_NOTE_KEY_ALIASES = {
+    "backlogrponote", "backlogrposummary", "backlognote", "rponote",
+    "backlogrpo", "backlogrponote_th", "backlogrpofallback",
+}
+
+
+def extract_backlog_rpo_note(raw_text: str | None) -> str:
+    """Extract backlog_rpo_note string from JSON or tagged response."""
+    cleaned = _clean_json_text(raw_text or "")
+    parsed = None
+    if cleaned:
+        candidates = [cleaned, re.sub(r",(\s*[}\]])", r"\1", cleaned)]
+        for candidate in candidates:
+            try:
+                value = json.loads(candidate)
+            except Exception:
+                continue
+            if isinstance(value, dict):
+                parsed = value
+                break
+    if isinstance(parsed, dict):
+        def find_note(node):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    if _note_key_norm(key) in _NOTE_KEY_ALIASES and value is not None:
+                        return value
+                for value in node.values():
+                    found = find_note(value)
+                    if found is not None:
+                        return found
+            elif isinstance(node, list):
+                for value in node:
+                    found = find_note(value)
+                    if found is not None:
+                        return found
+            return None
+
+        value = find_note(parsed)
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, list):
+            return " ".join(str(item).strip() for item in value if str(item).strip()).strip()
+        if isinstance(value, dict):
+            for key in ("note", "summary", "text", "th"):
+                if isinstance(value.get(key), str) and value[key].strip():
+                    return value[key].strip()
+    # Plain-text fallback (e.g. tagged heading responses).
+    text = strip_think_tags(raw_text or "")
+    match = re.search(
+        r"(?im)^\s*(?:\*\*)?[\"']?backlog[\s_\-]*rpo[\s_\-]*note[\"']?"
+        r"(?:\*\*)?\s*[:：]\s*(.+)$",
+        text,
+    )
+    if match:
+        return match.group(1).strip().strip('"').strip()
+    return ""
+
+
 parse_llm_json = parse_summary_json
 parse_product_summary_json = parse_summary_json
 
@@ -945,8 +1008,14 @@ def build_product_summary_prompt(
     narrative_text: str,
     categories: dict[str, list[str]],
     form_type: str = "10-K / 20-F",
+    backlog_rpo_text: str = "",
 ) -> str:
     category_json = json.dumps(categories, ensure_ascii=False, indent=2)
+    backlog_section = (
+        f"\nข้อความ Backlog / RPO ที่พบในรายงาน:\n{backlog_rpo_text}\n"
+        if str(backlog_rpo_text or "").strip()
+        else "\nข้อความ Backlog / RPO ที่พบในรายงาน: ไม่พบข้อความที่ระบุชัดเจน\n"
+    )
     return (
         "คุณเป็นนักวิเคราะห์หลักทรัพย์ที่สรุปคำอธิบายผลิตภัณฑ์จากข้อความรายงาน "
         f"{form_type} ของบริษัท {ticker} เท่านั้น\n"
@@ -967,8 +1036,14 @@ def build_product_summary_prompt(
         "6) สำหรับกลุ่มซอฟต์แวร์/บริการสมัครสมาชิก เช่น 'Subscriptions and Services' "
         "หรือ 'Infrastructure Software' ให้บรรยายเฉพาะซอฟต์แวร์ แพลตฟอร์ม virtualization "
         "ความปลอดภัยไซเบอร์ และบริการ maintenance/support (เช่น VMware, Symantec, "
-        "mainframe/enterprise software) เท่านั้น ห้ามปนคำอธิบายฮาร์ดแวร์เซมิคอนดักเตอร์หรือชิป\n\n"
-        f"รายการกลุ่มที่ต้องสรุป:\n{category_json}\n\n"
+        "mainframe/enterprise software) เท่านั้น ห้ามปนคำอธิบายฮาร์ดแวร์เซมิคอนดักเตอร์หรือชิป\n"
+        "7) ต้องมี key \"backlog_rpo_note\" เป็นข้อความภาษาไทยสั้น ๆ สรุปข้อมูล "
+        "Order Backlog / Remaining Performance Obligation (RPO) ที่เปิดเผยในรายงาน "
+        "โดยอ้างอิงตัวเลขที่เปิดเผยตรงตามรายงานถ้ามี หรือระบุชัดเจนหากบริษัทแจ้งว่า "
+        "backlog ไม่ใช่ตัวชี้วัดที่มีความหมายต่อรายได้ในอนาคต หรือหากไม่พบข้อมูลให้เป็นสตริงว่าง "
+        "(ห้ามแต่งตัวเลข)\n\n"
+        f"รายการกลุ่มที่ต้องสรุป:\n{category_json}\n"
+        f"{backlog_section}\n"
         f"ข้อความรายงาน (ตัดความยาวแล้ว):\n{narrative_text}\n"
     )
 
@@ -1176,6 +1251,7 @@ def save_cached_summary(
     form_type: str | None = None,
     model: str | None = None,
     categories: dict | None = None,
+    backlog_rpo_note: str | None = None,
     path: str | Path | None = None,
 ) -> dict:
     record = {
@@ -1188,6 +1264,7 @@ def save_cached_summary(
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "categories": categories or {},
         "summaries": summaries or {},
+        "backlog_rpo_note": str(backlog_rpo_note or "").strip(),
     }
     cache = load_cache(path)
     cache[cache_key(ticker, accession_number)] = record
@@ -1208,10 +1285,12 @@ def _try_summarize_with_model(
     llm_info: dict,
     model_name: str,
     timeout: float,
+    backlog_rpo_text: str = "",
 ) -> tuple[dict | None, dict]:
     prompt = _append_no_think(
         build_product_summary_prompt(
-            ticker, str(narrative_text), categories, form_type=form_type
+            ticker, str(narrative_text), categories, form_type=form_type,
+            backlog_rpo_text=backlog_rpo_text,
         ),
         model_name,
     )
@@ -1242,7 +1321,8 @@ def _try_summarize_with_model(
             "raw_response": str(cleaned_response or raw_response)[:2000],
             "model": model_name,
         }
-    return summaries, {"model": model_name}
+    note = extract_backlog_rpo_note(cleaned_response)
+    return summaries, {"model": model_name, "backlog_rpo_note": note}
 
 
 def _summarize_with_llm_info(
@@ -1257,6 +1337,7 @@ def _summarize_with_llm_info(
     llm_info: dict,
     timeout: float,
     progress_callback=None,
+    backlog_rpo_text: str = "",
 ) -> dict:
     ticker = str(ticker or "").strip().upper()
     if not narrative_text or not str(narrative_text).strip():
@@ -1268,6 +1349,7 @@ def _summarize_with_llm_info(
         ticker, narrative_text, categories,
         form_type=form_type, llm_info=llm_info,
         model_name=primary_model, timeout=timeout,
+        backlog_rpo_text=backlog_rpo_text,
     )
     attempts = [attempt_info]
     used_model = primary_model
@@ -1323,6 +1405,7 @@ def _summarize_with_llm_info(
                 ticker, narrative_text, categories,
                 form_type=form_type, llm_info=llm_info,
                 model_name=retry_model, timeout=timeout,
+                backlog_rpo_text=backlog_rpo_text,
             )
             attempts.append(retry_info)
             if summaries is not None:
@@ -1351,12 +1434,18 @@ def _summarize_with_llm_info(
                 "attempts": attempts,
                 "raw_snippet": raw_snippet,
             }
+    summary_note = str(
+        (attempt_info.get("backlog_rpo_note") if attempts else "")
+        or (attempts[-1].get("backlog_rpo_note") if attempts else "")
+        or ""
+    ).strip()
     record = save_cached_summary(
         ticker, accession_number, summaries,
         filing_date=filing_date,
         form_type=form_type,
         model=used_model,
         categories=categories,
+        backlog_rpo_note=summary_note,
         path=cache_path,
     )
     return {
@@ -1366,6 +1455,7 @@ def _summarize_with_llm_info(
         "provider": llm_info.get("provider"),
         "fallback_used": fallback_used,
         "attempts": len(attempts),
+        "backlog_rpo_note": summary_note,
     }
 
 
@@ -1382,6 +1472,7 @@ def summarize_filing_products(
     timeout: float = GENERATE_TIMEOUT,
     preferred_model: str | None = None,
     progress_callback=None,
+    backlog_rpo_text: str = "",
 ) -> dict:
     """Summarize narrative with local LLM and persist JSON cache (no raise).
 
@@ -1410,6 +1501,7 @@ def summarize_filing_products(
                 llm_info=llm_info,
                 timeout=timeout,
                 progress_callback=progress_callback,
+                backlog_rpo_text=backlog_rpo_text,
             )
         finally:
             _cleanup_headless_session(session)
@@ -1427,6 +1519,7 @@ def summarize_filing_products(
             llm_info=session,
             timeout=timeout,
             progress_callback=progress_callback,
+            backlog_rpo_text=backlog_rpo_text,
         )
     except Exception as exc:
         return {"ok": False, "error": "headless_failed",
@@ -1504,6 +1597,7 @@ def generate_product_description(
                         llm_info=llm_info,
                         timeout=timeout,
                         progress_callback=emit,
+                        backlog_rpo_text=str(filing_data.get("backlog_rpo_text") or ""),
                     )
                 else:
                     try:
@@ -1528,6 +1622,7 @@ def generate_product_description(
                                 llm_info=session,
                                 timeout=timeout,
                                 progress_callback=emit,
+                                backlog_rpo_text=str(filing_data.get("backlog_rpo_text") or ""),
                             )
                     except Exception as exc:
                         result = {
@@ -1655,6 +1750,7 @@ def summarize_tickers_batch(
                         cache_path=cache_path,
                         llm_info=session,
                         timeout=timeout,
+                        backlog_rpo_text=str(filing_data.get("backlog_rpo_text") or ""),
                     )
                     result["results"][ticker] = item_result
                     if item_result.get("ok"):

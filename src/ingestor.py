@@ -276,6 +276,7 @@ def verify_schema_contract(conn: sqlite3.Connection) -> None:
 
 RPO_CONCEPT_TAGS = (
     "RevenueRemainingPerformanceObligation",
+    "RevenueRemainingPerformanceObligationExpectedTimingOfSatisfactionPeriod1",
     "RevenueRemainingPerformanceObligationAmount",
     "RemainingPerformanceObligation",
     "TransactionPriceAllocatedToRemainingPerformanceObligations",
@@ -284,6 +285,7 @@ RPO_CONCEPT_TAGS = (
 BACKLOG_CONCEPT_TAGS = (
     "OrderBacklog",
     "UnfilledOrders",
+    "UnfilledCustomerOrders",
     "Backlog",
     "BacklogAmount",
     "OrderBacklogAmount",
@@ -1203,6 +1205,13 @@ def auto_populate_segment_kpis(
             concept = str(raw.get("concept") or "")
             local = concept.split(":")[-1]
             lower = local.lower()
+            compact_lower = re.sub(r"[^a-z0-9]", "", lower)
+            # Restructuring/headcount position counts and employee counts are
+            # not order/RPO metrics; never ingest them into operational KPIs.
+            if any(token in compact_lower for token in
+                   ("restructuring", "positionseliminated", "headcount",
+                    "numberofemployees", "numberofemployee", "employeecount")):
+                continue
             is_percentage = "percentage" in lower or "percent" in lower
             is_rpo = (not is_percentage and (
                 local in RPO_CONCEPT_TAGS
@@ -1231,6 +1240,9 @@ def auto_populate_segment_kpis(
                 if not is_count:
                     continue
                 if unit_upper in excluded_units or unit_upper in currency_units:
+                    continue
+                if unit_upper in {"PERSON", "PERSONS", "EMPLOYEE", "EMPLOYEES",
+                                  "PEOPLE", "HEADCOUNT", "EMPLOYEE COUNT"}:
                     continue
             value = _num(raw.get("numeric_value"))
             if value is None:
