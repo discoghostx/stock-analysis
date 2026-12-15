@@ -2862,6 +2862,16 @@ def main() -> int:
                 or {"ok": True, "processed": [], "skipped": [], "errors": []})),
         mock.patch.object(
             app.product_summary, "load_cached_summary", return_value=None),
+        mock.patch.object(
+            app, "refresh_yahoo_portfolio_batch",
+            return_value={"rows": 2, "dividend_rows": 0, "errors": [],
+                          "per_ticker": {"AVGO": {"rows": 1},
+                                         "TSM": {"rows": 1}}}),
+        mock.patch.object(
+            app, "stamp_portfolio_yahoo_refresh_timestamp", return_value=True),
+        mock.patch.object(
+            app, "latest_annual_accessions",
+            return_value={"AVGO": "ACC-A", "TSM": "ACC-T"}),
     ):
         refresh_all_result = app.refresh_all_tickers(["AVGO", "TSM"])
     check("Refresh All: deferred per-ticker + single summarize_tickers_batch call",
@@ -3614,6 +3624,7 @@ def main() -> int:
         os.environ["STOCK_APP_SKIP_MACRO_REFRESH"] = "1"
         os.environ["STOCK_APP_SKIP_MARKET_TICKER_STRIP"] = "1"
         os.environ["STOCK_APP_SKIP_MARKET_HEATMAP"] = "1"
+        os.environ["STOCK_APP_SKIP_YAHOO_PORTFOLIO_REFRESH"] = "1"
         at = AppTest.from_file(str(ROOT / "src" / "app.py"), default_timeout=90)
         at.run()
         check("render Market Overview: ไม่มี exception", len(at.exception) == 0, str(list(at.exception)))
@@ -3785,6 +3796,8 @@ def main() -> int:
         original_sec_pipeline = app.pipeline_registry_sec
         original_market_pipeline = app.pipeline_market_daily
         original_sec_check = app.ingestor.check_sec_accessions_up_to_date
+        original_batch = app.refresh_yahoo_portfolio_batch
+        original_stamp = app.stamp_portfolio_yahoo_refresh_timestamp
         try:
             def _fake_sec_pipeline(ticker, force_refresh=False):
                 calls.append(("sec", ticker, force_refresh))
@@ -3794,6 +3807,12 @@ def main() -> int:
             def _fake_market_pipeline(tickers):
                 calls.append(("market", list(tickers)))
                 return {"rows": 1, "dividend_rows": 1, "errors": []}
+
+            def _fake_yahoo_batch(tickers, include_dividends=True, **kwargs):
+                calls.append(("yahoo_batch", list(tickers), include_dividends))
+                return {"rows": len(tickers), "dividend_rows": 1, "errors": [],
+                        "per_ticker": {t: {"rows": 1, "dividend_rows": 1}
+                                       for t in tickers}}
 
             def _fake_sec_check(ticker):
                 return {"ticker": ticker, "up_to_date": ticker == "AVGO",
@@ -3806,6 +3825,8 @@ def main() -> int:
             app.pipeline_registry_sec = _fake_sec_pipeline
             app.pipeline_market_daily = _fake_market_pipeline
             app.ingestor.check_sec_accessions_up_to_date = _fake_sec_check
+            app.refresh_yahoo_portfolio_batch = _fake_yahoo_batch
+            app.stamp_portfolio_yahoo_refresh_timestamp = lambda *a, **k: True
             app.ingest_ticker("AVGO", force_refresh=True)
             ingest_calls = list(calls)
             calls.clear()
@@ -3817,17 +3838,21 @@ def main() -> int:
             app.pipeline_registry_sec = original_sec_pipeline
             app.pipeline_market_daily = original_market_pipeline
             app.ingestor.check_sec_accessions_up_to_date = original_sec_check
+            app.refresh_yahoo_portfolio_batch = original_batch
+            app.stamp_portfolio_yahoo_refresh_timestamp = original_stamp
         check("Refresh unified: single ticker SEC(force=True) then Market/Dividends",
               ingest_calls == [("sec", "AVGO", True), ("market", ["AVGO"])],
               str(ingest_calls))
-        check("Refresh all: strict accession skip SEC while Yahoo refreshes every ticker",
+        check("Refresh all 3-stage: Stage 1 Yahoo batch BEFORE SEC skip/update",
               all_calls == [
-                  ("market", ["AVGO"]),
-                  ("sec", "TSM", True), ("market", ["TSM"]),
+                  ("yahoo_batch", ["AVGO", "TSM"], True),
+                  ("sec", "TSM", True),
               ]
+              and any("Stage 1/3" in str(m) and "Yahoo: refreshed" in str(m)
+                      for m in progress_messages)
               and any("SEC: up-to-date (skipped)" in str(m) for m in progress_messages)
-              and any("SEC: updated" in str(m) for m in progress_messages)
-              and sum("Yahoo: refreshed" in str(m) for m in progress_messages) == 2,
+              and any("Stage 2/3" in str(m) and "SEC: updated" in str(m)
+                      for m in progress_messages),
               str((all_calls, progress_messages)))
         app_source_refresh = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
         check("Refresh unified: single stock refresh button + no separate Yahoo/Market buttons",
@@ -5422,6 +5447,7 @@ def main() -> int:
     os.environ.pop("STOCK_APP_SKIP_MACRO_REFRESH", None)
     os.environ.pop("STOCK_APP_SKIP_MARKET_TICKER_STRIP", None)
     os.environ.pop("STOCK_APP_SKIP_MARKET_HEATMAP", None)
+    os.environ.pop("STOCK_APP_SKIP_YAHOO_PORTFOLIO_REFRESH", None)
 
     sec6_md, sec6_caption, sec6_info, sec6_frames = [], [], [], []
     sec6_metrics = []
@@ -5915,9 +5941,10 @@ def main() -> int:
     def _bulk_registry(ticker, force_refresh=False):
         bulk_events.append(("sec", ticker, bool(force_refresh)))
         return {"gate": "FORCE_REFRESH", "errors": []}
-    def _bulk_market(tickers):
-        bulk_events.append(("market", tuple(tickers)))
-        return {"rows": 1, "errors": []}
+    def _bulk_yahoo_batch(tickers, include_dividends=True, **kwargs):
+        bulk_events.append(("yahoo_batch", tuple(tickers), bool(include_dividends)))
+        return {"rows": len(tickers), "dividend_rows": 1, "errors": [],
+                "per_ticker": {t: {"rows": 1, "dividend_rows": 1} for t in tickers}}
     def _bulk_ai(tickers, **kwargs):
         bulk_events.append(("ai", tuple(tickers), kwargs.get("batch_size")))
         return {"ok": True, "processed": list(tickers), "skipped": [],
@@ -5931,7 +5958,10 @@ def main() -> int:
         return bulk_wake_session
     with (
         mock.patch.object(app, "pipeline_registry_sec", side_effect=_bulk_registry),
-        mock.patch.object(app, "pipeline_market_daily", side_effect=_bulk_market),
+        mock.patch.object(app, "pipeline_market_daily",
+                          side_effect=AssertionError("per-ticker market must not run")),
+        mock.patch.object(app, "refresh_yahoo_portfolio_batch", side_effect=_bulk_yahoo_batch),
+        mock.patch.object(app, "stamp_portfolio_yahoo_refresh_timestamp", return_value=True),
         mock.patch.object(app, "latest_annual_accessions",
                           side_effect=[old_bulk_acc, new_bulk_acc]),
         mock.patch.object(app.product_summary, "load_cached_summary",
@@ -5952,13 +5982,17 @@ def main() -> int:
     )
     pre_ai_events = bulk_events[:first_ai_index] if first_ai_index is not None else []
     ai_call_kwargs = []
-    check("Refresh SEC two-phase: ALL SEC/Yahoo updates finish before wake + first Local AI call",
+    check("Refresh SEC 3-stage: Stage 1 Yahoo Batch -> Stage 2 SEC checks -> Stage 3 AI",
           first_ai_index is not None
           and first_wake_index is not None
+          and len([e for e in pre_ai_events if e[0] == "yahoo_batch"]) == 1
+          and pre_ai_events[0][0] == "yahoo_batch"
+          and pre_ai_events[0][1] == tuple(ordered_bulk)
+          and pre_ai_events[0][2] is True
           and sum(1 for e in pre_ai_events if e[0] == "sec") == 6
-          and sum(1 for e in pre_ai_events if e[0] == "market") == 6
+          and not any(e[0] == "market" for e in pre_ai_events)
           and all(e[2] is True for e in pre_ai_events if e[0] == "sec")
-          and max(i for i, e in enumerate(bulk_events) if e[0] in ("sec", "market"))
+          and max(i for i, e in enumerate(bulk_events) if e[0] in ("yahoo_batch", "sec"))
               < first_wake_index < first_ai_index
           and bulk_wake_calls == ["wake"]
           and bulk_result.get("phase2", {}).get("wake_attempted") is True
@@ -5974,9 +6008,10 @@ def main() -> int:
     def _offline_registry(ticker, force_refresh=False):
         offline_events.append(("sec", ticker))
         return {"gate": "FORCE_REFRESH", "errors": []}
-    def _offline_market(tickers):
-        offline_events.append(("market", tuple(tickers)))
-        return {"rows": 1, "errors": []}
+    def _offline_yahoo_batch(tickers, include_dividends=True, **kwargs):
+        offline_events.append(("yahoo_batch", tuple(tickers), bool(include_dividends)))
+        return {"rows": len(tickers), "dividend_rows": 1, "errors": [],
+                "per_ticker": {t: {"rows": 1, "dividend_rows": 1} for t in tickers}}
     def _offline_ai_should_not_run(*args, **kwargs):
         offline_events.append(("ai", tuple(args), kwargs))
         raise AssertionError("summarize_tickers_batch must not run when offline")
@@ -5987,7 +6022,10 @@ def main() -> int:
         return {"ready": False}
     with (
         mock.patch.object(app, "pipeline_registry_sec", side_effect=_offline_registry),
-        mock.patch.object(app, "pipeline_market_daily", side_effect=_offline_market),
+        mock.patch.object(app, "pipeline_market_daily",
+                          side_effect=AssertionError("per-ticker market must not run")),
+        mock.patch.object(app, "refresh_yahoo_portfolio_batch", side_effect=_offline_yahoo_batch),
+        mock.patch.object(app, "stamp_portfolio_yahoo_refresh_timestamp", return_value=True),
         mock.patch.object(app, "latest_annual_accessions",
                           side_effect=[{"O1": "a", "O2": "b"},
                                        {"O1": "a2", "O2": "b2"}]),
@@ -6001,13 +6039,13 @@ def main() -> int:
                           side_effect=_offline_ai_should_not_run),
     ):
         offline_bulk = app.bulk_refresh_sec_two_phase(tickers=["O1", "O2"])
-    check("Refresh SEC Phase 2 offline: auto-wake attempted before offline skip; Phase 1 kept",
+    check("Refresh SEC Phase 2 offline: Stage 1-2 finish before wake; Phase 1 kept",
           [e for e in offline_events if e[0] == "sec"] == [("sec", "O1"), ("sec", "O2")]
-          and [e for e in offline_events if e[0] == "market"]
-              == [("market", ("O1",)), ("market", ("O2",))]
+          and [e for e in offline_events if e[0] == "yahoo_batch"]
+              == [("yahoo_batch", ("O1", "O2"), True)]
           and len(offline_wake_calls) == 1
           and any(e[0] == "wake" for e in offline_events)
-          and max(i for i, e in enumerate(offline_events) if e[0] in ("sec", "market"))
+          and max(i for i, e in enumerate(offline_events) if e[0] in ("sec", "yahoo_batch"))
               < next(i for i, e in enumerate(offline_events) if e[0] == "wake")
           and not any(e[0] == "ai" for e in offline_events)
           and offline_bulk.get("phase2", {}).get("wake_attempted") is True
@@ -6034,12 +6072,13 @@ def main() -> int:
             new_accessions={"NEW": "a2", "MISS": "b", "UP_OK": "c",
                             "NEWER_CACHED": "new"},
         )
-    check("Refresh SEC AI queue: newer 10-K/20-F + missing cache, deduplicated",
-          queue_tickers == ["NEW", "MISS", "NEWER_CACHED"]
-          and "newer_10k_20f" in queue_reasons.get("NEW", "")
+    check("Refresh SEC AI queue: strict missing cache for latest annual accession, deduplicated",
+          queue_tickers == ["NEW", "MISS"]
+          and "newer_10k_20f_and_missing_cache" in queue_reasons.get("NEW", "")
           and "missing_cache" in queue_reasons.get("MISS", "")
-          and "newer_10k_20f" in queue_reasons.get("NEWER_CACHED", "")
           and "UP_OK" not in queue_tickers
+          and "NEWER_CACHED" not in queue_tickers
+          and "NEWER_CACHED" not in queue_reasons
           and queue_reasons.get("NEW") == "newer_10k_20f_and_missing_cache",
           str((queue_tickers, queue_reasons)))
     _refresh_src_phase = app_source[
@@ -6177,6 +6216,7 @@ def main() -> int:
         mock.patch.object(app.st, "set_page_config"),
         mock.patch.object(app, "init_db"),
         mock.patch.object(app, "auto_refresh_macro_indicators_once"),
+        mock.patch.object(app, "auto_refresh_yahoo_portfolio_once"),
         mock.patch.object(app.st, "query_params", main_qp),
         mock.patch.object(app.st, "session_state", main_qp_state),
         mock.patch.object(app, "load_companies",
@@ -6547,6 +6587,7 @@ def main() -> int:
     with (
         mock.patch.object(app, "auto_refresh_macro_indicators_once",
                           side_effect=lambda *a, **k: order_events.append("auto")),
+        mock.patch.object(app, "auto_refresh_yahoo_portfolio_once"),
         mock.patch.object(app, "render_market_ticker_strip",
                           side_effect=lambda *a, **k: order_events.append("strip")),
         mock.patch.object(app, "load_latest_macro", return_value=order_latest),
@@ -7148,7 +7189,11 @@ def main() -> int:
                                   return_value={"errors": []}), \
                 mock.patch.object(app.ingestor, "check_sec_accessions_up_to_date",
                                   return_value={"up_to_date": False,
-                                                "reason": "newer_accession_found"}):
+                                                "reason": "newer_accession_found"}), \
+                mock.patch.object(app, "refresh_yahoo_portfolio_batch",
+                                  return_value={"rows": 1, "errors": [], "per_ticker": {}}), \
+                mock.patch.object(app, "stamp_portfolio_yahoo_refresh_timestamp",
+                                  return_value=True):
             _upd_result = app.refresh_all_tickers(
                 ["NEWCO"], progress_callback=None, process_ai=False
             )

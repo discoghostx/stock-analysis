@@ -1713,7 +1713,23 @@ def ingest_ticker(ticker: str, force_refresh: bool = False) -> tuple[dict, dict]
                     normalized, "ingest_auto_summarize",
                     reason=str(exc), exc=exc,
                 )
-    market = pipeline_market_daily([normalized])
+    gate = str((stats or {}).get("gate") or "").strip().upper()
+    if (
+        gate == "ALREADY"
+        and not force_refresh
+        and market_daily_is_fresh(normalized)
+    ):
+        market = {
+            "pipeline": "market_daily",
+            "rows": 0,
+            "dividend_rows": 0,
+            "errors": [],
+            "api": {},
+            "skipped": True,
+            "reason": "fresh_within_1h_ttl",
+        }
+    else:
+        market = pipeline_market_daily([normalized])
     st.cache_data.clear()
     try:
         cached_ai_preview_context.clear()
@@ -1777,24 +1793,124 @@ def perform_add_or_load_ticker(target: str, state=None) -> tuple[dict, dict, dic
     return stats, market, yahoo_snapshot
 
 
+def build_stage3_ai_queue(
+    tickers: list[str], db_path=None, cache_path=None
+) -> tuple[list[str], dict[str, str]]:
+    """Stage 3 queue: annual-filing tickers missing valid cached summary.
+
+    Filing-less tickers (empty latest 10-K/20-F/40-F accession, e.g. SPCX) are
+    excluded strictly and never enter the Local AI queue.
+    """
+    normalized = [str(t or "").strip().upper() for t in tickers]
+    normalized = [t for t in normalized if t]
+    accessions = latest_annual_accessions(normalized, db_path=db_path)
+    queue: list[str] = []
+    reasons: dict[str, str] = {}
+    for ticker in normalized:
+        if ticker in queue:
+            continue
+        accession = str((accessions or {}).get(ticker) or "").strip()
+        if not accession:
+            reasons[ticker] = "no_annual_filing"
+            continue
+        cached = None
+        try:
+            cached = product_summary.load_cached_summary(
+                ticker, accession, path=cache_path
+            )
+        except TypeError:
+            try:
+                cached = product_summary.load_cached_summary(ticker, accession)
+            except Exception:
+                cached = None
+        except Exception:
+            cached = None
+        if cached is not None:
+            reasons[ticker] = "valid_cache"
+            continue
+        queue.append(ticker)
+        reasons[ticker] = "missing_cache"
+    return queue, reasons
+
+
 def refresh_all_tickers(
     tickers: list[str], progress_callback=None, process_ai: bool = True,
     db_path=None,
 ) -> dict:
-    """Refresh every ticker sequentially: SEC strict-accession check then market.
+    """Strict 3-stage sequential refresh.
 
-    Phase 1 skips SEC ingestion entirely when all latest EDGAR accession_numbers
-    already exist in SQLite for a company with sec_sync_status='complete'
-    (preserving SEC tables and timestamps). Yahoo market/dividend refresh still
-    runs for every ticker. ``process_ai=False`` is used by the bulk two-phase
-    pipeline so no Local AI runs during Phase 1.
+    Stage 1/3 — Yahoo Batch: one scalable refresh_yahoo_portfolio_batch call
+                with dividends for all stored tickers up front.
+    Stage 2/3 — SEC Filing Check & Selective Ingestion: latest EDGAR accessions
+                compared with SQLite; up-to-date tickers skipped without
+                touching SEC timestamps, newer filings ingested.
+    Stage 3/3 — Local AI Product/Segment Summary: annual-filing tickers with
+                missing valid cache only, chunked summarization + VRAM cleanup.
     """
+    normalized_tickers: list[str] = []
+    for raw in tickers or []:
+        ticker = str(raw or "").strip().upper()
+        if ticker and ticker not in normalized_tickers:
+            normalized_tickers.append(ticker)
+    total = len(normalized_tickers)
     results: list[dict] = []
     errors: list[str] = []
-    phase1_logs: list[str] = []
-    total = len(tickers)
-    normalized_tickers = [str(ticker).upper() for ticker in tickers]
+    logs: list[str] = []
+    stage1_stats: dict = {}
+    stage3_reasons: dict[str, str] = {}
+    stage3_queue: list[str] = []
+    stage3_logs: list[str] = []
     batch_summary = None
+
+    # ------------------------------------------------------------------
+    # Stage 1/3 — Yahoo Batch (scalable, once up front)
+    # ------------------------------------------------------------------
+    if normalized_tickers:
+        stage1_progress = (
+            f"Stage 1/3 — Yahoo Batch: starting scalable Yahoo refresh "
+            f"for {total} ticker(s)"
+        )
+        _emit_phase1_progress(
+            progress_callback, 0, total, "", stage1_progress
+        )
+        try:
+            stage1_stats = refresh_yahoo_portfolio_batch(
+                normalized_tickers, include_dividends=True
+            )
+        except Exception as exc:
+            stage1_stats = {
+                "ok": False,
+                "rows": 0,
+                "dividend_rows": 0,
+                "errors": [f"{type(exc).__name__}: {exc}"],
+                "api": {},
+            }
+            errors.append(f"yahoo_batch: {type(exc).__name__}: {exc}")
+        if not isinstance(stage1_stats, dict):
+            stage1_stats = {}
+        trial_now = datetime.now(timezone.utc)
+        try:
+            stamp_portfolio_yahoo_refresh_timestamp(
+                db_path=db_path, now_utc=trial_now
+            )
+        except Exception:
+            pass
+        stage1_message = (
+            f"Stage 1/3 — Yahoo Batch: Yahoo: refreshed "
+            f"{int(stage1_stats.get('rows') or 0)} rows, "
+            f"{int(stage1_stats.get('dividend_rows') or 0)} dividend rows "
+            f"({int(stage1_stats.get('chunks') or 0)} chunks)"
+        )
+        logs.append(stage1_message)
+        _emit_phase1_progress(
+            progress_callback, 0, total, "", stage1_message
+        )
+        for message in stage1_stats.get("errors") or []:
+            errors.append(f"yahoo_batch: {message}")
+
+    # ------------------------------------------------------------------
+    # Stage 2/3 — SEC Filing Check & Selective Ingestion
+    # ------------------------------------------------------------------
     with product_summary.defer_ingest_summaries():
         for index, ticker in enumerate(normalized_tickers, start=1):
             sec_check: dict = {}
@@ -1832,54 +1948,69 @@ def refresh_all_tickers(
             else:
                 stats = pipeline_registry_sec(ticker, force_refresh=True)
                 sec_message = f"{ticker}: SEC: updated"
-            phase1_logs.append(sec_message)
+            stage2_message = f"Stage 2/3 — SEC: {sec_message}"
+            logs.append(stage2_message)
             _emit_phase1_progress(
-                progress_callback, index, total, ticker, sec_message
+                progress_callback, index, total, ticker, stage2_message
             )
-            market = pipeline_market_daily([ticker])
-            yahoo_message = f"{ticker}: Yahoo: refreshed"
-            phase1_logs.append(yahoo_message)
-            _emit_phase1_progress(
-                progress_callback, index, total, ticker, yahoo_message
-            )
+            per_ticker = {}
+            if isinstance(stage1_stats, dict):
+                per_ticker = (stage1_stats.get("per_ticker") or {}).get(
+                    ticker, {}
+                ) or {}
+            market = {
+                "pipeline": "market_daily_batch",
+                "rows": int(per_ticker.get("rows") or 0),
+                "dividend_rows": int(per_ticker.get("dividend_rows") or 0),
+                "errors": [],
+                "api": {},
+                "source": "stage1_yahoo_batch",
+                "skipped": False,
+            }
             results.append({
                 "ticker": ticker,
                 "stats": stats,
                 "market": market,
                 "sec_skipped": sec_up_to_date,
                 "sec_check": sec_check,
-                "logs": [sec_message, yahoo_message],
+                "logs": [sec_message],
             })
             for message in (stats or {}).get("errors", []) or []:
                 errors.append(f"{ticker}: {message}")
-            for message in (market or {}).get("errors", []) or []:
-                errors.append(f"{ticker}: {message}")
+
+    # ------------------------------------------------------------------
+    # Stage 3/3 — Local AI Product/Segment Summary
+    # ------------------------------------------------------------------
     if process_ai:
+        stage3_progress = (
+            "Stage 3/3 — Local AI Product/Segment Summary: "
+            "building missing-cache queue"
+        )
+        _emit_phase1_progress(
+            progress_callback, total, total, "", stage3_progress
+        )
         try:
-            uncached_tickers: list[str] = []
-            conn = get_connection()
-            try:
-                for ticker in normalized_tickers:
-                    meta = filing_text.get_latest_annual_filing_metadata(
-                        ticker, conn=conn
-                    )
-                    accession = str((meta or {}).get("accession_number") or "")
-                    if accession and product_summary.load_cached_summary(
-                        ticker, accession
-                    ) is not None:
-                        continue
-                    uncached_tickers.append(ticker)
-            finally:
-                conn.close()
-            if uncached_tickers:
+            stage3_queue, stage3_reasons = build_stage3_ai_queue(
+                normalized_tickers, db_path=db_path
+            )
+            if stage3_queue:
                 batch_summary = product_summary.summarize_tickers_batch(
-                    uncached_tickers
+                    stage3_queue
                 )
             else:
                 batch_summary = {
                     "ok": True, "processed": [], "skipped": list(normalized_tickers),
                     "errors": [],
                 }
+            stage3_message = (
+                f"Stage 3/3 — Local AI: queue {len(stage3_queue)} ticker "
+                f"· processed {len((batch_summary or {}).get('processed') or [])}"
+            )
+            stage3_logs.append(stage3_message)
+            logs.append(stage3_message)
+            _emit_phase1_progress(
+                progress_callback, total, total, "", stage3_message
+            )
         except Exception as exc:
             batch_summary = {
                 "ok": False, "processed": [], "skipped": [],
@@ -1887,7 +2018,7 @@ def refresh_all_tickers(
             }
             errors.append(f"product_summary: {type(exc).__name__}: {exc}")
             _log_product_summary_failure(
-                ",".join(normalized_tickers), "refresh_all_batch",
+                ",".join(normalized_tickers), "refresh_all_batch_stage3",
                 reason=str(exc), exc=exc,
             )
     st.cache_data.clear()
@@ -1899,8 +2030,12 @@ def refresh_all_tickers(
         "tickers": total,
         "results": results,
         "errors": errors,
-        "logs": phase1_logs,
-        "phase1_logs": phase1_logs,
+        "logs": logs,
+        "phase1_logs": logs,
+        "stage1_yahoo": stage1_stats,
+        "stage3_ai_queue": list(stage3_queue),
+        "stage3_ai_reasons": stage3_reasons,
+        "stage3_ai_logs": stage3_logs,
         "product_summary": batch_summary,
     }
 
@@ -1919,6 +2054,7 @@ def stored_tickers_for_refresh(db_path=None) -> list[str]:
     tickers: list[str] = []
     if db_path is not None:
         conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
                 "SELECT ticker FROM companies ORDER BY ticker COLLATE NOCASE"
@@ -2031,16 +2167,16 @@ def build_phase2_ai_queue(
             cached = product_summary.load_cached_summary(ticker, new_acc)
         except Exception:
             cached = None
+        if cached is not None:
+            # Valid cached summary for the latest annual accession is final;
+            # do not queue even when accession changed.
+            continue
         has_newer_filing = bool(new_acc != old_acc)
-        lacks_cache = cached is None
-        if has_newer_filing or lacks_cache:
-            queue.append(ticker)
-            if has_newer_filing and lacks_cache:
-                reasons[ticker] = "newer_10k_20f_and_missing_cache"
-            elif has_newer_filing:
-                reasons[ticker] = "newer_10k_20f"
-            else:
-                reasons[ticker] = "missing_cache"
+        queue.append(ticker)
+        if has_newer_filing:
+            reasons[ticker] = "newer_10k_20f_and_missing_cache"
+        else:
+            reasons[ticker] = "missing_cache"
     return queue, reasons
 
 
@@ -2086,6 +2222,14 @@ def bulk_refresh_sec_two_phase(
     }
     batch_summary: dict | None = None
     if queue:
+        if callable(phase2_progress_callback):
+            try:
+                phase2_progress_callback(
+                    f"Stage 3/3 — Local AI Product/Segment Summary: "
+                    f"queue {len(queue)} ticker"
+                )
+            except Exception:
+                pass
         reachable = False
         wake_session: dict = {}
         prepared_sessions: list[dict] = []
@@ -2241,6 +2385,11 @@ def bulk_refresh_sec_two_phase(
     except Exception:
         pass
     phase1_logs = list(phase1_result.get("logs") or [])
+    stage3_message = (
+        f"Stage 3/3 — Local AI Product/Segment Summary: "
+        f"queue {len(queue)} ticker · status {phase2.get('status')} · "
+        f"processed {len(phase2.get('processed') or [])}"
+    )
     phase1_payload = {
         "tickers": list(all_tickers),
         "updated": list(all_tickers),
@@ -2249,6 +2398,10 @@ def bulk_refresh_sec_two_phase(
         "errors": phase1_errors,
         "logs": phase1_logs,
         "completed_before_phase2": True,
+        "stage1_yahoo": dict(phase1_result.get("stage1_yahoo") or {}),
+        "stage2_sec_logs": [
+            item for item in phase1_logs if "Stage 2/3" in str(item)
+        ],
     }
     return {
         "tickers": len(all_tickers),
@@ -2257,12 +2410,14 @@ def bulk_refresh_sec_two_phase(
         "skipped": not_queued,
         "results": list(phase1_result.get("results") or []),
         "errors": phase1_errors + phase2_errors,
-        "logs": phase1_logs,
         "queue": list(queue),
         "ai_queue": list(queue),
         "queue_reasons": reasons,
         "phase1": phase1_payload,
         "phase2": phase2,
+        "stage1_yahoo": dict(phase1_result.get("stage1_yahoo") or {}),
+        "stage3_logs": [stage3_message],
+        "logs": phase1_logs + [stage3_message],
         "product_summary": batch_summary,
     }
 
@@ -3834,6 +3989,199 @@ def auto_refresh_macro_indicators_once(
     return stats
 
 
+YAHOO_PORTFOLIO_REFRESH_TTL_SECONDS = 3600
+YAHOO_PORTFOLIO_AUTO_CHECK_KEY = "_yahoo_portfolio_auto_checked_at"
+
+
+def refresh_yahoo_portfolio_batch(*args, **kwargs):
+    """Delegate to ingestor scalable batch Yahoo refresh (patchable seam)."""
+    return ingestor.refresh_yahoo_portfolio_batch(*args, **kwargs)
+
+
+def get_latest_portfolio_yahoo_refresh_at(db_path=None):
+    return ingestor.get_latest_portfolio_yahoo_refresh_at(db_path=db_path)
+
+
+def stamp_portfolio_yahoo_refresh_timestamp(db_path=None, now_utc=None):
+    return ingestor.stamp_portfolio_yahoo_refresh_timestamp(
+        db_path=db_path, now_utc=now_utc
+    )
+
+
+def get_latest_market_daily_fetched_at(ticker: str, db_path=None):
+    """Latest market_daily.fetched_at timestamp for one ticker from SQLite."""
+    ticker = str(ticker or "").strip().upper()
+    if not ticker:
+        return None
+    conn = None
+    try:
+        if db_path is not None:
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+        else:
+            conn = get_connection()
+        row = conn.execute(
+            "SELECT MAX(fetched_at) AS latest FROM market_daily"
+            " WHERE upper(ticker)=?",
+            (ticker,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            value = row["latest"]
+        except Exception:
+            value = row[0]
+        return parse_macro_timestamp(value)
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def market_daily_is_fresh(
+    ticker: str,
+    ttl_seconds: int = YAHOO_PORTFOLIO_REFRESH_TTL_SECONDS,
+    db_path=None,
+    now: datetime | None = None,
+) -> bool:
+    """True when ticker's market_daily fetched_at is younger than TTL (<1h)."""
+    latest = get_latest_market_daily_fetched_at(ticker, db_path=db_path)
+    if latest is None:
+        return False
+    now_utc = now or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    now_utc = now_utc.astimezone(timezone.utc)
+    age_seconds = (now_utc - latest).total_seconds()
+    return age_seconds < int(ttl_seconds)
+
+
+def auto_refresh_yahoo_portfolio_once(
+    state=None, db_path=None, now: datetime | None = None
+) -> dict | None:
+    """First-visit-of-day full Yahoo batch + hourly price-only TTL refresh.
+
+    Timestamp metadata is persisted in SQLite (portfolio-level MAX from
+    market_daily.fetched_at; stamped back to the latest row after refresh).
+    First visit of the day runs include_dividends=True; later same-day calls
+    run include_dividends=False when the 1-hour TTL expires and skip when fresh.
+    """
+    target_state = st.session_state if state is None else state
+    now_utc = now or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    now_utc = now_utc.astimezone(timezone.utc)
+    stamp_key = now_utc.isoformat()
+    try:
+        if target_state.get(YAHOO_PORTFOLIO_AUTO_CHECK_KEY) == stamp_key:
+            return None
+    except Exception:
+        return None
+    if os.environ.get("STOCK_APP_SKIP_YAHOO_PORTFOLIO_REFRESH") == "1":
+        try:
+            target_state[YAHOO_PORTFOLIO_AUTO_CHECK_KEY] = stamp_key
+        except Exception:
+            pass
+        return None
+    tickers = stored_tickers_for_refresh(db_path=db_path)
+    if not tickers:
+        try:
+            target_state[YAHOO_PORTFOLIO_AUTO_CHECK_KEY] = stamp_key
+        except Exception:
+            pass
+        return {
+            "pipeline": "market_daily_batch",
+            "refreshed": False,
+            "skipped": True,
+            "reason": "no_tickers",
+            "rows": 0,
+            "dividend_rows": 0,
+            "errors": [],
+        }
+    latest = get_latest_portfolio_yahoo_refresh_at(db_path=db_path)
+    latest_date = latest.astimezone(timezone.utc).date() if latest else None
+    first_of_day = latest is None or latest_date != now_utc.date()
+    age_seconds = (
+        (now_utc - latest).total_seconds() if latest is not None else None
+    )
+    if (
+        not first_of_day
+        and latest is not None
+        and age_seconds is not None
+        and age_seconds < YAHOO_PORTFOLIO_REFRESH_TTL_SECONDS
+    ):
+        try:
+            target_state[YAHOO_PORTFOLIO_AUTO_CHECK_KEY] = stamp_key
+        except Exception:
+            pass
+        return {
+            "pipeline": "market_daily_batch",
+            "refreshed": False,
+            "skipped": True,
+            "reason": "fresh_sqlite_cache",
+            "rows": 0,
+            "dividend_rows": 0,
+            "errors": [],
+            "latest_updated_at": latest.isoformat(),
+            "age_seconds": age_seconds,
+        }
+    include_dividends = bool(first_of_day)
+    reason = "first_visit_of_day" if first_of_day else "hourly_price_ttl_expired"
+    try:
+        with st.spinner(
+            "กำลังอัปเดตข้อมูล Yahoo ทั่วพอร์ตอัตโนมัติ..."
+            if include_dividends
+            else "กำลังอัปเดตราค้า Yahoo รายชั่วโมง..."
+        ):
+            stats = refresh_yahoo_portfolio_batch(
+                tickers, include_dividends=include_dividends
+            )
+    except Exception as exc:
+        stats = {
+            "pipeline": "market_daily_batch",
+            "rows": 0,
+            "dividend_rows": 0,
+            "errors": [f"{type(exc).__name__}: {exc}"],
+            "api": {},
+        }
+    stats = dict(stats or {})
+    stats.setdefault("pipeline", "market_daily_batch")
+    stats["skipped"] = False
+    stats["include_dividends"] = include_dividends
+    stats["reason"] = reason
+    has_errors = bool(stats.get("errors"))
+    if not has_errors or int(stats.get("rows") or 0) > 0:
+        try:
+            stamp_portfolio_yahoo_refresh_timestamp(
+                db_path=db_path, now_utc=now_utc
+            )
+        except Exception:
+            pass
+        stats["refreshed"] = True
+        stats["latest_updated_at"] = now_utc.isoformat()
+    else:
+        stats["refreshed"] = False
+        stats.setdefault("fallback", True)
+    if include_dividends:
+        try:
+            _clear_market_dependent_caches()
+        except Exception:
+            pass
+    try:
+        target_state[YAHOO_PORTFOLIO_AUTO_CHECK_KEY] = stamp_key
+    except Exception:
+        pass
+    try:
+        st.cache_data.clear()
+    except Exception:
+        pass
+    return stats
+
+
 def consume_ticker_query_param(ticker_options: list[str] | None = None) -> str | None:
     """Activate a stored ticker from ?ticker=<SYMBOL>, then clear query params."""
     try:
@@ -3964,7 +4312,7 @@ def render_refresh_sec_button() -> None:
     if not refresh_clicked:
         return
     with st.status(
-        "Phase 1 · กำลังอัปเดต SEC + Yahoo ของทุก ticker ใน companies...",
+        "Phase 1 · Stage 1–2 · กำลังอัปเดต Yahoo Batch + SEC ของทุก ticker ใน companies...",
         expanded=True,
     ) as status:
         def _phase1_progress(
@@ -3972,16 +4320,16 @@ def render_refresh_sec_button() -> None:
         ) -> None:
             if status_message:
                 st.write(
-                    f"[Phase 1 · SEC & Yahoo Updates] [{index}/{total}] {status_message}"
+                    f"[Phase 1 · Stage 1–2 · Yahoo Batch + SEC] [{index}/{total}] {status_message}"
                 )
             else:
                 st.write(
-                    f"[Phase 1 · SEC & Yahoo Updates] [{index}/{total}] {ticker}: "
-                    "กำลังอัปเดต SEC + Market/Dividends"
+                    f"[Phase 1 · Stage 2 · SEC] [{index}/{total}] {ticker}: "
+                    "กำลังตรวจสอบ SEC accession ล่าสุด"
                 )
 
         def _phase2_progress(label: str) -> None:
-            st.write(f"[Phase 2 · Local AI] {label}")
+            st.write(f"[Phase 2 · Stage 3 · Local AI] {label}")
 
         smart_result = smart_refresh_all_new_filings(
             progress_callback=_phase1_progress,
@@ -4026,6 +4374,7 @@ def render_market_overview() -> None:
     st.title("Market Overview")
     st.caption("ภาพรวมตลาดล่าสุด · Yahoo Finance ticker strip (cache 1 ชั่วโมง)")
     auto_refresh_macro_indicators_once()
+    auto_refresh_yahoo_portfolio_once()
     render_market_ticker_strip()
     latest = load_latest_macro()
     render_sentiment_gauges(latest)
@@ -11001,6 +11350,7 @@ def main() -> None:
     init_db()
     query_ticker = consume_ticker_query_param()
     auto_refresh_macro_indicators_once()
+    auto_refresh_yahoo_portfolio_once()
     st.sidebar.title("Stock Analysis")
     nav_options = ["Market Overview", "Stock Analysis", "Stock Ranking"]
     if query_ticker and query_ticker in {

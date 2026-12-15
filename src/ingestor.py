@@ -24,6 +24,7 @@ import os
 import re
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -4018,24 +4019,17 @@ def _compute_technical_indicators(hist: pd.DataFrame | None) -> dict:
     return result
 
 
-def _prepare_dividend_history(
+def _prepare_dividend_history_from_dividends(
     ticker: str,
-    handle,
+    dividends,
     info: dict,
     close_points: list[tuple[date, float]],
     cutoff: date,
 ) -> list[dict]:
-    """Build display-only dividend_history rows from Ticker.dividends.
-
-    yfinance's dividends index is the ex-dividend date, not the payment date.
-    pay_date is therefore always None (never fabricated).
-    """
-    try:
-        dividends = handle.dividends
-    except Exception:
-        dividends = None
+    """Build display-only dividend_history rows from a Yahoo dividends series."""
     if dividends is None:
         return []
+    info = info or {}
     currency = str(
         info.get("currency") or info.get("financialCurrency") or "USD"
     ).upper()
@@ -4071,6 +4065,452 @@ def _prepare_dividend_history(
             "fetched_at": fetched_at,
         })
     return rows
+
+
+def _prepare_dividend_history(
+    ticker: str,
+    handle,
+    info: dict,
+    close_points: list[tuple[date, float]],
+    cutoff: date,
+) -> list[dict]:
+    """Build display-only dividend_history rows from Ticker.dividends.
+
+    yfinance's dividends index is the ex-dividend date, not the payment date.
+    pay_date is therefore always None (never fabricated).
+    """
+    try:
+        dividends = handle.dividends
+    except Exception:
+        dividends = None
+    return _prepare_dividend_history_from_dividends(
+        ticker, dividends, info, close_points, cutoff
+    )
+
+
+def _extract_batch_history(
+    batch_data, ticker: str, single_ticker: bool = False
+) -> pd.DataFrame | None:
+    """Extract one ticker's OHLCV frame from yf.download(group_by='ticker')."""
+    if batch_data is None or not isinstance(batch_data, pd.DataFrame) or batch_data.empty:
+        return None
+    ticker_upper = str(ticker or "").strip().upper()
+    try:
+        if isinstance(batch_data.columns, pd.MultiIndex):
+            level0 = {str(v).strip().upper() for v in batch_data.columns.get_level_values(0)}
+            level1 = (
+                {str(v).strip().upper() for v in batch_data.columns.get_level_values(1)}
+                if batch_data.columns.nlevels > 1 else set()
+            )
+            matched_value = None
+            matched_level = None
+            for level in (0, 1):
+                if level >= batch_data.columns.nlevels:
+                    continue
+                for value in batch_data.columns.get_level_values(level):
+                    if str(value).strip().upper() == ticker_upper:
+                        matched_value = value
+                        matched_level = level
+                        break
+                if matched_value is not None:
+                    break
+            if matched_value is None:
+                return None
+            frame = batch_data.xs(
+                matched_value, axis=1, level=matched_level, drop_level=True
+            )
+            if isinstance(frame, pd.Series):
+                frame = frame.to_frame().T
+        else:
+            if not single_ticker:
+                return None
+            frame = batch_data.copy()
+    except Exception:
+        return None
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        return None
+    # Normalize column labels to standard Yahoo OHLCV names.
+    rename = {}
+    for column in frame.columns:
+        text_col = str(column).strip()
+        lowered = text_col.lower()
+        for standard in ("Open", "High", "Low", "Close", "Volume"):
+            if lowered == standard.lower():
+                rename[column] = standard
+                break
+    if rename:
+        frame = frame.rename(columns=rename)
+    if "Close" not in frame.columns:
+        return None
+    try:
+        frame = frame.copy()
+        frame.index = pd.to_datetime(frame.index, errors="coerce")
+        frame = frame[~frame.index.isna()].sort_index()
+        frame = frame[~frame.index.duplicated(keep="last")]
+        frame = frame.dropna(how="all")
+    except Exception:
+        return None
+    return frame if not frame.empty else None
+
+
+def _fetch_portfolio_ticker_details(ticker: str, include_dividends: bool):
+    """Worker: fetch per-ticker Yahoo info and optional display-only dividends."""
+    info: dict = {}
+    dividends = None
+    try:
+        _count("yfinance")
+        handle = yf.Ticker(ticker)
+    except Exception:
+        return ticker, info, dividends
+    try:
+        info = _with_retry(f"info {ticker}", lambda: handle.info) or {}
+    except Exception:
+        info = {}
+    if include_dividends:
+        try:
+            dividends = _with_retry(
+                f"dividends {ticker}", lambda: handle.dividends
+            )
+        except Exception:
+            dividends = None
+    return ticker, info, dividends
+
+
+def _parse_sqlite_utc_timestamp(value) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            try:
+                parsed = datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def get_latest_portfolio_yahoo_refresh_at(db_path=None) -> datetime | None:
+    """Portfolio-level Yahoo freshness timestamp from SQLite market_daily."""
+    conn = None
+    try:
+        conn = get_connection(db_path) if db_path is not None else get_connection()
+        row = conn.execute(
+            "SELECT MAX(fetched_at) AS latest FROM market_daily"
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            value = row["latest"]
+        except Exception:
+            value = row[0]
+        return _parse_sqlite_utc_timestamp(value)
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def stamp_portfolio_yahoo_refresh_timestamp(db_path=None, now_utc=None) -> bool:
+    """Persist portfolio Yahoo refresh time in SQLite market_daily metadata.
+
+    Uses the most recently priced market_daily row as the portfolio-level
+    freshness anchor without changing the 13-table schema. Real batch writes
+    already stamp each refreshed row; this guarantees a marker even when a
+    batch returns a mocked/empty update set.
+    """
+    conn = None
+    try:
+        conn = get_connection(db_path) if db_path is not None else get_connection()
+        stamp = now_utc or datetime.now(timezone.utc)
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        stamp = stamp.astimezone(timezone.utc)
+        stamp_text = stamp.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        row = conn.execute(
+            "SELECT ticker, price_date FROM market_daily"
+            " ORDER BY price_date DESC, ticker ASC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return False
+        try:
+            ticker_value = row["ticker"]
+            price_date_value = row["price_date"]
+        except Exception:
+            ticker_value, price_date_value = row[0], row[1]
+        conn.execute(
+            "UPDATE market_daily SET fetched_at=?"
+            " WHERE ticker=? AND price_date=?",
+            (stamp_text, ticker_value, price_date_value),
+        )
+        conn.commit()
+        return True
+    except Exception:
+        try:
+            if conn is not None:
+                conn.rollback()
+        except Exception:
+            pass
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def refresh_yahoo_portfolio_batch(
+    tickers: Iterable[str],
+    include_dividends: bool = True,
+    chunk_size: int = 50,
+    max_workers: int = 6,
+) -> dict:
+    """Scalable 3-stage Yahoo refresh: batch prices via yf.download + bounded details.
+
+    - Prices/technicals are fetched in scalable chunks (default 50 symbols per
+      yf.download call) so 30 or 200+ tickers never create URL/request bloat.
+    - When include_dividends=True, per-ticker .info/.dividends are fetched with
+      a bounded ThreadPoolExecutor(max_workers=6) and safe retry/backoff.
+      Yahoo dividend_history remains strictly display-only and never touches
+      SEC/canonical/valuation tables.
+    """
+    init_db()
+    chunk_size = max(1, int(chunk_size or 50))
+    max_workers = max(1, int(max_workers or 6))
+    stats = {
+        "pipeline": "market_daily_batch",
+        "rows": 0,
+        "dividend_rows": 0,
+        "errors": [],
+        "api": {},
+        "chunks": 0,
+        "tickers": [],
+        "updated": [],
+        "per_ticker": {},
+        "include_dividends": bool(include_dividends),
+        "chunk_size": chunk_size,
+        "max_workers": max_workers,
+        "refreshed_at": datetime.now(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S.%fZ"
+        ),
+    }
+    ordered: list[str] = []
+    for raw in tickers or []:
+        normalized = str(raw or "").strip().upper()
+        if normalized and normalized not in ordered:
+            ordered.append(normalized)
+    stats["tickers"] = list(ordered)
+    if not ordered:
+        stats["api"] = api_calls()
+        return stats
+    conn = get_connection()
+    try:
+        verify_schema_contract(conn)
+    finally:
+        conn.close()
+    today = _today_utc().date()
+    cutoff = today - timedelta(days=3653)
+    prepared_histories: dict[str, pd.DataFrame] = {}
+    for chunk_index in range(0, len(ordered), chunk_size):
+        chunk = ordered[chunk_index:chunk_index + chunk_size]
+        stats["chunks"] += 1
+        try:
+            _count("yfinance")
+            batch_data = _with_retry(
+                f"download {len(chunk)} tickers",
+                lambda selected=chunk: yf.download(
+                    tickers=selected,
+                    period="1y",
+                    interval="1d",
+                    group_by="ticker",
+                    auto_adjust=False,
+                    threads=False,
+                    progress=False,
+                    timeout=HTTP_TIMEOUT_SECONDS,
+                ),
+            )
+        except Exception as exc:
+            stats["errors"].append(
+                f"batch {chunk_index // chunk_size + 1}: yfinance "
+                f"{type(exc).__name__}: {exc}"[:200]
+            )
+            continue
+        for ticker in chunk:
+            hist = _extract_batch_history(
+                batch_data, ticker, single_ticker=len(chunk) == 1
+            )
+            if hist is None:
+                stats["errors"].append(f"{ticker}: no price history")
+                continue
+            prepared_histories[ticker] = hist
+    details: dict[str, tuple[dict, object]] = {}
+    if include_dividends and prepared_histories:
+        worker_tickers = list(prepared_histories.keys())
+        try:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = [
+                    executor.submit(
+                        _fetch_portfolio_ticker_details, ticker, True
+                    )
+                    for ticker in worker_tickers
+                ]
+                for future in as_completed(futures):
+                    try:
+                        ticker_value, info, dividends = future.result()
+                        details[ticker_value] = (info or {}, dividends)
+                    except Exception as exc:
+                        stats["errors"].append(
+                            f"details: {type(exc).__name__}: {exc}"[:160]
+                        )
+        except Exception as exc:
+            stats["errors"].append(
+                f"details executor: {type(exc).__name__}: {exc}"[:160]
+            )
+    prepared: list[dict] = []
+    prepared_dividends: list[dict] = []
+    for ticker, hist in prepared_histories.items():
+        closes = hist["Close"].dropna() if "Close" in hist.columns else pd.Series(dtype=float)
+        if len(closes) == 0:
+            stats["errors"].append(f"{ticker}: empty close series")
+            continue
+        price_date = _as_date(closes.index[-1]) or date.today()
+        price = float(closes.iloc[-1])
+        info = {}
+        dividends = None
+        if include_dividends:
+            info, dividends = details.get(ticker, ({}, None))
+        ex_date = _yahoo_timestamp_date(info.get("exDividendDate"))
+        if ex_date is not None and not (1990 <= ex_date.year <= today.year + 2):
+            ex_date = None
+        prepared.append({
+            "ticker": ticker,
+            "price_date": price_date.isoformat(),
+            "close_price_local": price,
+            "fx_to_usd": 1.0,
+            "close_price_usd": price,
+            "shares_outstanding": _num(info.get("sharesOutstanding")),
+            "market_cap_usd": _num(info.get("marketCap")),
+            "beta": _num(info.get("beta")),
+            "forward_eps_usd": _num(info.get("forwardEps")),
+            "growth_estimate": _num(info.get("earningsGrowth")),
+            "earnings_date": _next_earnings_date(info, None),
+            "yahoo_dividend_yield_pct": _num(info.get("dividendYield")),
+            "yahoo_dividend_rate": _num(info.get("dividendRate")),
+            "yahoo_five_year_avg_yield_pct": _num(
+                info.get("fiveYearAvgDividendYield")
+            ),
+            "yahoo_ex_dividend_date": ex_date.isoformat() if ex_date else None,
+            **_compute_technical_indicators(hist),
+            "source": "yfinance",
+            "fetch_status": "OK" if (info or not include_dividends) else "PARTIAL",
+            "quality_notes": None if (info or not include_dividends) else "info empty",
+        })
+        if include_dividends:
+            close_points = _history_close_points(hist)
+            prepared_dividends.extend(
+                _prepare_dividend_history_from_dividends(
+                    ticker, dividends, info, close_points, cutoff
+                )
+            )
+    conn = get_connection()
+    try:
+        verify_schema_contract(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        for row in prepared:
+            columns = list(MARKET_COLUMNS)
+            placeholders = ",".join("?" for _ in columns)
+            conn.execute(
+                f"""
+                INSERT INTO market_daily ({",".join(columns)})
+                VALUES ({placeholders})
+                ON CONFLICT(ticker, price_date) DO UPDATE SET
+                    close_price_local=excluded.close_price_local,
+                    fx_to_usd=excluded.fx_to_usd,
+                    close_price_usd=excluded.close_price_usd,
+                    shares_outstanding=COALESCE(excluded.shares_outstanding, market_daily.shares_outstanding),
+                    market_cap_usd=COALESCE(excluded.market_cap_usd, market_daily.market_cap_usd),
+                    beta=COALESCE(excluded.beta, market_daily.beta),
+                    forward_eps_usd=COALESCE(excluded.forward_eps_usd, market_daily.forward_eps_usd),
+                    growth_estimate=COALESCE(excluded.growth_estimate, market_daily.growth_estimate),
+                    earnings_date=COALESCE(excluded.earnings_date, market_daily.earnings_date),
+                    yahoo_dividend_yield_pct=COALESCE(excluded.yahoo_dividend_yield_pct, market_daily.yahoo_dividend_yield_pct),
+                    yahoo_dividend_rate=COALESCE(excluded.yahoo_dividend_rate, market_daily.yahoo_dividend_rate),
+                    yahoo_five_year_avg_yield_pct=COALESCE(excluded.yahoo_five_year_avg_yield_pct, market_daily.yahoo_five_year_avg_yield_pct),
+                    yahoo_ex_dividend_date=COALESCE(excluded.yahoo_ex_dividend_date, market_daily.yahoo_ex_dividend_date),
+                    ema_200=excluded.ema_200,
+                    price_vs_ema200_pct=excluded.price_vs_ema200_pct,
+                    rsi_14=excluded.rsi_14,
+                    macd_line=excluded.macd_line,
+                    macd_signal=excluded.macd_signal,
+                    macd_hist=excluded.macd_hist,
+                    volume_latest=excluded.volume_latest,
+                    volume_avg_20d=excluded.volume_avg_20d,
+                    volume_ratio=excluded.volume_ratio,
+                    candle_summary=excluded.candle_summary,
+                    tech_as_of_date=excluded.tech_as_of_date,
+                    source=excluded.source,
+                    fetch_status=excluded.fetch_status,
+                    quality_notes=COALESCE(excluded.quality_notes, market_daily.quality_notes),
+                    fetched_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                """,
+                [row[c] for c in columns],
+            )
+        div_columns = list(DIVIDEND_HISTORY_COLUMNS)
+        div_placeholders = ",".join("?" for _ in div_columns)
+        for row in prepared_dividends:
+            conn.execute(
+                f"""
+                INSERT INTO dividend_history ({",".join(div_columns)})
+                VALUES ({div_placeholders})
+                ON CONFLICT(ticker, ex_date, source) DO UPDATE SET
+                    fiscal_year=excluded.fiscal_year,
+                    amount=excluded.amount,
+                    currency=excluded.currency,
+                    price_on_ex_date=excluded.price_on_ex_date,
+                    price_date_used=excluded.price_date_used,
+                    yield_on_ex_date_pct=excluded.yield_on_ex_date_pct,
+                    pay_date=excluded.pay_date,
+                    fetched_at=excluded.fetched_at
+                """,
+                [row[c] for c in div_columns],
+            )
+        conn.commit()
+        stats["rows"] = len(prepared)
+        stats["dividend_rows"] = len(prepared_dividends)
+        for row in prepared:
+            ticker_value = row["ticker"]
+            stats["updated"].append(ticker_value)
+            stats["per_ticker"][ticker_value] = {
+                "rows": 1,
+                "price_date": row["price_date"],
+                "dividend_rows": sum(
+                    1 for item in prepared_dividends
+                    if item.get("ticker") == ticker_value
+                ),
+            }
+    except Exception as exc:
+        conn.rollback()
+        stats["errors"].append(
+            f"write: {type(exc).__name__}: {exc}"[:200]
+        )
+    finally:
+        conn.close()
+        stats["api"] = api_calls()
+    return stats
 
 
 def pipeline_market_daily(tickers: Iterable[str]) -> dict:

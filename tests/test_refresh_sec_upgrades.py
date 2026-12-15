@@ -91,15 +91,22 @@ def test_phase1_skips_sec_but_refreshes_yahoo_and_logs():
             mock.patch.object(app, "pipeline_registry_sec",
                               side_effect=lambda *a, **k: calls.append(("sec", a))), \
             mock.patch.object(app, "pipeline_market_daily",
-                              side_effect=lambda tickers: calls.append(("market", tickers)) or {"errors": []}):
+                              side_effect=lambda *a, **k: (_ for _ in ()).throw(
+                                  AssertionError("per-ticker market must not run"))), \
+            mock.patch.object(app, "refresh_yahoo_portfolio_batch",
+                              side_effect=lambda tickers, include_dividends=True:
+                              calls.append(("yahoo_batch", tuple(tickers), include_dividends))
+                              or {"rows": 1, "dividend_rows": 0, "errors": [],
+                                  "per_ticker": {"ACME": {"rows": 1, "dividend_rows": 0}}}), \
+            mock.patch.object(app, "stamp_portfolio_yahoo_refresh_timestamp",
+                              return_value=True):
         result = app.refresh_all_tickers(
             ["ACME"], progress_callback=lambda *args: messages.append(args[-1]),
             process_ai=False,
         )
-    assert not any(c[0] == "sec" for c in calls)
-    assert ("market", ["ACME"]) in calls
-    assert any("SEC: up-to-date (skipped)" in str(m) for m in messages)
-    assert any("Yahoo: refreshed" in str(m) for m in messages)
+    assert calls == [("yahoo_batch", ("ACME",), True)]
+    assert any("Stage 1/3" in str(m) and "Yahoo: refreshed" in str(m) for m in messages)
+    assert any("Stage 2/3" in str(m) and "SEC: up-to-date (skipped)" in str(m) for m in messages)
     assert result["results"][0]["sec_skipped"] is True
 
 
@@ -114,13 +121,19 @@ def test_phase1_newer_accession_calls_sec_pipeline_force_refresh():
                               {"gate": "FORCE_REFRESH", "product_summary": None,
                                "errors": []}), \
             mock.patch.object(app, "pipeline_market_daily",
-                              return_value={"errors": []}):
+                              side_effect=AssertionError("per-ticker market must not run")), \
+            mock.patch.object(app, "refresh_yahoo_portfolio_batch",
+                              side_effect=lambda tickers, include_dividends=True:
+                              calls.append(("yahoo_batch", tuple(tickers), include_dividends))
+                              or {"rows": 1, "errors": [], "per_ticker": {}}), \
+            mock.patch.object(app, "stamp_portfolio_yahoo_refresh_timestamp",
+                              return_value=True):
         app.refresh_all_tickers(
             ["ACME"], progress_callback=lambda *args: messages.append(args[-1]),
             process_ai=False,
         )
-    assert calls == [("sec", "ACME", True)]
-    assert any("SEC: updated" in str(m) for m in messages)
+    assert calls == [("yahoo_batch", ("ACME",), True), ("sec", "ACME", True)]
+    assert any("Stage 2/3" in str(m) and "SEC: updated" in str(m) for m in messages)
 
 
 def test_high_category_chunking_merges_under_same_accession(tmp_path):
