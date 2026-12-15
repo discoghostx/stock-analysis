@@ -52,6 +52,7 @@ from src.calc_engine import (  # noqa: E402
     build_geographic_map_data,
     compute_segment_analysis,
     compute_geographical_revenue,
+    compute_segment_operating_margin,
     compute_financial_income_breakdown,
     compute_balance_sheet_supplementals,
     compute_tangible_book_value,
@@ -802,6 +803,79 @@ def main() -> int:
     check("geo map: unknown/Other preserved with iso3=None",
           any(row["iso3"] is None and row["sec_region_label"] == "Other Countries"
               for row in geo_map), str(geo_map[-1]))
+
+    seg_conn = get_connection()
+    try:
+        seg_avgo = compute_segment_operating_margin(seg_conn, "AVGO", years=5)
+    finally:
+        seg_conn.close()
+    seg_avgo_by_name = {row["segment_name"]: row for row in seg_avgo.get("rows", [])}
+    check("Segment Operating Margin AVGO: USD Millions + margin + unallocated excluded",
+          seg_avgo["has_data"]
+          and seg_avgo["segments"] == ["Semiconductor Solutions", "Infrastructure Software"]
+          and "Unallocated Expenses" not in seg_avgo["segments"]
+          and close(seg_avgo_by_name["Semiconductor Solutions"]["latest_operating_income_usd_millions"], 21232.0)
+          and close(seg_avgo_by_name["Infrastructure Software"]["latest_operating_income_usd_millions"], 20765.0)
+          and abs(seg_avgo_by_name["Semiconductor Solutions"]["latest_operating_margin_pct"]
+                  - (21232.0 / 36858.0 * 100.0)) < 1e-6
+          and abs(seg_avgo_by_name["Infrastructure Software"]["latest_operating_margin_pct"]
+                  - (20765.0 / 27029.0 * 100.0)) < 1e-6
+          and seg_avgo["periods"] == sorted(seg_avgo["periods"])
+          and any(item["segment_name"] == "Unallocated Expenses"
+                  for item in seg_avgo["adjustments_eliminations"]),
+          str([(row["segment_name"], row["latest_operating_income_usd_millions"],
+                row["latest_operating_margin_pct"]) for row in seg_avgo.get("rows", [])]))
+    seg_mem = _sqlite3.connect(":memory:")
+    seg_mem.row_factory = _sqlite3.Row
+    seg_mem.executescript("""
+        CREATE TABLE companies (ticker TEXT, reporting_currency TEXT);
+        CREATE TABLE canonical_financials (
+            ticker TEXT, statement_type TEXT, line_item TEXT,
+            period_type TEXT, period_end_date TEXT, fiscal_year INTEGER,
+            fx_to_usd REAL, value_usd REAL
+        );
+        CREATE TABLE revenue_segments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ticker TEXT, fiscal_year INTEGER,
+            period_end TEXT, period_type TEXT, dimension_type TEXT,
+            segment_name TEXT, revenue REAL, cost_of_revenue REAL,
+            operating_income REAL, segment_da REAL, source_tag TEXT
+        );
+        INSERT INTO companies VALUES ('SEGTEST', 'USD');
+        INSERT INTO companies VALUES ('SEGNOOI', 'USD');
+        INSERT INTO revenue_segments
+            (ticker, fiscal_year, period_end, period_type, dimension_type,
+             segment_name, revenue, operating_income, source_tag) VALUES
+            ('SEGTEST', 2024, '2024-12-31', 'FY', 'SEGMENT', 'Solutions', 1000.0, 200.0, 'OperatingIncomeLoss'),
+            ('SEGTEST', 2024, '2024-12-31', 'FY', 'SEGMENT', 'Services', 500.0, 100.0, 'OperatingIncomeLoss'),
+            ('SEGTEST', 2024, '2024-12-31', 'FY', 'SEGMENT', 'Unallocated Expenses', NULL, -100.0, 'OperatingIncomeLoss'),
+            ('SEGTEST', 2025, '2025-12-31', 'FY', 'SEGMENT', 'Solutions', 1200.0, 300.0, 'OperatingIncomeLoss'),
+            ('SEGTEST', 2025, '2025-12-31', 'FY', 'SEGMENT', 'Services', 600.0, 0.0, 'OperatingIncomeLoss'),
+            ('SEGTEST', 2025, '2025-12-31', 'FY', 'SEGMENT', 'ZeroRev', 0.0, 50.0, 'OperatingIncomeLoss'),
+            ('SEGTEST', 2025, '2025-12-31', 'FY', 'SEGMENT', 'Unallocated Expenses', NULL, -120.0, 'OperatingIncomeLoss'),
+            ('SEGTEST', 2025, '2025-12-31', 'FY', 'SEGMENT', 'Eliminations', -10.0, -5.0, 'OperatingIncomeLoss'),
+            ('SEGTEST', 2025, '2025-12-31', 'FY', 'SEGMENT', 'Total Segments', 1800.0, 300.0, 'OperatingIncomeLoss'),
+            ('SEGNOOI', 2025, '2025-12-31', 'FY', 'SEGMENT', 'Only Revenue', 1000.0, NULL, 'Revenue');
+    """)
+    seg_test = compute_segment_operating_margin(seg_mem, "SEGTEST", years=5)
+    seg_test_by_name = {row["segment_name"]: row for row in seg_test["rows"]}
+    seg_no_oi = compute_segment_operating_margin(seg_mem, "SEGNOOI", years=5)
+    seg_mem.close()
+    check("Segment Operating Margin helper: null-safe margin N/A, zero/new/handling, corporate excluded, fallback",
+          seg_test["has_data"]
+          and set(seg_test["segments"]) == {"Solutions", "Services", "ZeroRev"}
+          and "Unallocated Expenses" not in seg_test["segments"]
+          and "Eliminations" not in seg_test["segments"]
+          and "Total Segments" not in seg_test["segments"]
+          and close(seg_test_by_name["Solutions"]["latest_operating_income_usd_millions"], 300.0 / 1_000_000.0)
+          and close(seg_test_by_name["Solutions"]["latest_operating_margin_pct"], 25.0)
+          and seg_test_by_name["Services"]["latest_operating_margin_pct"] is None
+          and close(seg_test_by_name["Services"]["values_operating_margin_pct"]["2024-12-31"], 20.0)
+          and seg_test_by_name["ZeroRev"]["latest_operating_margin_pct"] is None
+          and close(seg_test_by_name["ZeroRev"]["latest_operating_income_usd_millions"], 50.0 / 1_000_000.0)
+          and {item["segment_name"] for item in seg_test["adjustments_eliminations"]}
+          >= {"Unallocated Expenses", "Eliminations", "Total Segments"}
+          and not seg_no_oi["has_data"] and seg_no_oi["rows"] == [],
+          str((seg_test["segments"], seg_test.get("adjustments_eliminations"), seg_no_oi)))
 
     kpi_rows = [
         {"kpi_name": "EntityNumberOfEmployees", "segment_name": "Company-wide",

@@ -30,6 +30,7 @@ from src.canonical import (  # noqa: E402
     compute_ttm,
     convert_amount_usd,
     geography_member_level,
+    is_non_operating_segment_name,
     normalize_geography_member,
     convert_per_share_usd,
     metric_applicability,
@@ -593,6 +594,16 @@ def main() -> int:
           and geography_member_level("srt:AmericasMember") == "region"
           and geography_member_level("srt:AsiaPacificMember") == "region"
           and geography_member_level("us-gaap:EMEAMember") == "region")
+
+    check("Segment Operating Income: corporate/unallocated/elimination/summary rows excluded",
+          is_non_operating_segment_name("Unallocated Expenses")
+          and is_non_operating_segment_name("Corporate / Eliminations")
+          and is_non_operating_segment_name("Intersegment Eliminations")
+          and is_non_operating_segment_name("Reconciliation")
+          and is_non_operating_segment_name("Total Segments")
+          and not is_non_operating_segment_name("Semiconductor Solutions")
+          and not is_non_operating_segment_name("Infrastructure Software")
+          and not is_non_operating_segment_name("Cloud Services"))
 
     # ------------------------------------------------------------ summary
     print("\n=== RESULT ===")

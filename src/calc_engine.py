@@ -31,6 +31,7 @@ from src.database import DEFAULT_DB_PATH, get_connection
 from src.canonical import (
     convert_amount_usd,
     geography_member_level,
+    is_non_operating_segment_name,
     normalize_geography_member,
 )
 
@@ -3033,6 +3034,150 @@ def compute_geographical_revenue(conn, ticker: str, years: int = 5) -> dict:
 compute_geographic_revenue = compute_geographical_revenue
 
 
+def compute_segment_operating_margin(conn, ticker: str, years: int = 5) -> dict:
+    """Historical annual Segment Operating Income & Operating Margin (%).
+
+    Segment Operating Income is reported in USD Millions; Operating Margin is
+    ``Operating Income / Segment Revenue * 100``. Either value is ``None``
+    (N/A in UI) whenever segment operating income or segment revenue is
+    missing/zero. Corporate/unallocated/elimination/summary rows are excluded
+    from operating segments and reported separately in adjustments.
+    """
+    ticker = str(ticker or "").upper()
+    analysis = compute_segment_analysis(conn, ticker)
+    segment_rows = [
+        row for row in analysis.get("rows", [])
+        if row.get("dimension_type") == "SEGMENT"
+        and row.get("period_type") == "FY"
+    ]
+    if not segment_rows:
+        return {
+            "has_data": False, "ticker": ticker, "periods": [],
+            "latest_period": None, "segments": [], "rows": [],
+            "values_operating_income": pd.DataFrame(),
+            "values_operating_margin": pd.DataFrame(),
+            "adjustments_eliminations": [],
+        }
+    periods_all = sorted({str(row["period_end"]) for row in segment_rows})
+    selected_periods = periods_all[-int(years):] if years else periods_all
+    selected_set = set(selected_periods)
+    selected_rows = [
+        row for row in segment_rows if str(row.get("period_end")) in selected_set
+    ]
+
+    data_by_segment_period: dict[tuple[str, str], dict] = {}
+    adjustments: list[dict] = []
+    for row in selected_rows:
+        period = str(row.get("period_end"))
+        name = str(row.get("segment_name") or "").strip()
+        if not name:
+            continue
+        if is_non_operating_segment_name(name):
+            adjustments.append({
+                "segment_name": name,
+                "period_end": period,
+                "revenue": _f(row.get("revenue")),
+                "operating_income": _f(row.get("operating_income")),
+                "reason": "CORPORATE_UNALLOCATED_OR_ELIMINATION",
+            })
+            continue
+        revenue = _f(row.get("revenue"))
+        operating_income = _f(row.get("operating_income"))
+        if revenue is None and operating_income is None:
+            continue
+        data_by_segment_period[(name, period)] = {
+            "row": row,
+            "revenue": revenue,
+            "operating_income": operating_income,
+            "operating_income_usd": _f(row.get("operating_income_usd")),
+            "revenue_usd": _f(row.get("revenue_usd")),
+            "margin_pct": (
+                operating_income / revenue * 100.0
+                if revenue is not None and revenue != 0
+                and operating_income is not None and operating_income != 0
+                else None
+            ),
+        }
+    # Keep segment order consistent with Section 3 revenue charts so colors
+    # and legend order match exactly.
+    ordered_candidates = list(
+        analysis.get("segment_orders", {}).get("SEGMENT", [])
+    )
+    seen: list[str] = []
+    for name in ordered_candidates:
+        if (any(key[0] == name for key in data_by_segment_period)
+                and not is_non_operating_segment_name(name)
+                and name not in seen):
+            seen.append(name)
+    extra_names = sorted({
+        key[0] for key in data_by_segment_period if key[0] not in seen
+    })
+    segments = seen + extra_names
+    has_operating_income_data = any(
+        value.get("operating_income") is not None
+        for value in data_by_segment_period.values()
+    )
+    if not segments or not has_operating_income_data:
+        return {
+            "has_data": False, "ticker": ticker, "periods": selected_periods,
+            "latest_period": selected_periods[-1] if selected_periods else None,
+            "segments": segments, "rows": [],
+            "values_operating_income": pd.DataFrame(),
+            "values_operating_margin": pd.DataFrame(),
+            "adjustments_eliminations": adjustments,
+        }
+    latest_period = selected_periods[-1]
+    rows_out: list[dict] = []
+    for name in segments:
+        oi_by_period: dict[str, float | None] = {}
+        margin_by_period: dict[str, float | None] = {}
+        for period in selected_periods:
+            entry = data_by_segment_period.get((name, period), {})
+            oi_usd = entry.get("operating_income_usd")
+            oi_by_period[period] = oi_usd / 1_000_000.0 if oi_usd is not None else None
+            margin_by_period[period] = entry.get("margin_pct")
+        rows_out.append({
+            "segment_name": name,
+            "values_operating_income_usd_millions": oi_by_period,
+            "values_operating_margin_pct": margin_by_period,
+            "latest_operating_income_usd_millions": oi_by_period.get(latest_period),
+            "latest_operating_margin_pct": margin_by_period.get(latest_period),
+        })
+    oi_frame = pd.DataFrame.from_dict({
+        name: {
+            period: (data_by_segment_period.get((name, period), {})
+                     .get("operating_income_usd") or 0.0) / 1_000_000.0
+            if data_by_segment_period.get((name, period), {}).get(
+                "operating_income_usd") is not None else None
+            for period in selected_periods
+        }
+        for name in segments
+    }, orient="index", columns=selected_periods).T
+    margin_frame = pd.DataFrame.from_dict({
+        name: {
+            period: data_by_segment_period.get((name, period), {}).get("margin_pct")
+            for period in selected_periods
+        }
+        for name in segments
+    }, orient="index", columns=selected_periods).T
+    oi_frame.index.name = "period_end"
+    margin_frame.index.name = "period_end"
+    return {
+        "has_data": True,
+        "ticker": ticker,
+        "periods": selected_periods,
+        "latest_period": latest_period,
+        "segments": segments,
+        "rows": rows_out,
+        "values_operating_income": oi_frame,
+        "values_operating_margin": margin_frame,
+        "adjustments_eliminations": adjustments,
+    }
+
+
+compute_segment_operating_income = compute_segment_operating_margin
+
+
 GEO_COUNTRY_ISO3 = {
     "united states": "USA", "united states of america": "USA", "us": "USA",
     "usa": "USA", "u.s.": "USA", "u.s.a.": "USA",
@@ -5143,6 +5288,8 @@ __all__ = [
     "compute_segment_analysis",
     "compute_geographical_revenue",
     "compute_geographic_revenue",
+    "compute_segment_operating_margin",
+    "compute_segment_operating_income",
     "compute_financial_income_breakdown",
     "get_ratio_definitions",
     "build_ai_analysis_context",

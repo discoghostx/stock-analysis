@@ -59,6 +59,7 @@ from src.calc_engine import (
     compute_financial_income_breakdown,
     compute_geographical_revenue,
     compute_segment_analysis,
+    compute_segment_operating_margin,
     compute_tangible_book_value,
     compute_working_capital,
     dcf_value_per_share,
@@ -5018,6 +5019,125 @@ def _rpo_period_label(row: dict) -> str:
     return str(row.get("period_end_date") or "N/A")
 
 
+def load_segment_operating_margin(ticker: str, years: int = 5) -> dict:
+    """Load annual Segment Operating Income (USD Millions) & margin (%)."""
+    conn = get_connection()
+    try:
+        return compute_segment_operating_margin(conn, ticker, years=years)
+    finally:
+        conn.close()
+
+
+def render_segment_operating_margin(ticker: str) -> None:
+    st.markdown(
+        "#### กำไรจากการดำเนินงานและมาร์จิ้นแยกตามสายธุรกิจ "
+        "(Segment Operating Income & Margin)"
+    )
+    data = load_segment_operating_margin(ticker, years=5)
+    if not data.get("has_data") or not data.get("segments"):
+        st.info(
+            "SEC ไม่ได้เปิดเผยข้อมูลกำไรจากการดำเนินงานแยกตามสายธุรกิจ "
+            "(Segment Operating Income) สำหรับหุ้นนี้"
+        )
+        return
+    margin_values = data.get("values_operating_margin")
+    income_values = data.get("values_operating_income")
+    if (margin_values is None or margin_values.empty
+            or margin_values.dropna(how="all").empty):
+        st.info(
+            "SEC ไม่ได้เปิดเผยข้อมูลกำไรจากการดำเนินงานแยกตามสายธุรกิจ "
+            "(Segment Operating Income) สำหรับหุ้นนี้"
+        )
+        return
+    segments = [str(column) for column in margin_values.columns]
+    periods = [str(period) for period in margin_values.index]
+    colors = _dimension_bar_colors(segments)
+    fig = go.Figure()
+    for segment in segments:
+        margin_series = margin_values[segment].tolist()
+        income_series = (
+            income_values[segment].tolist() if income_values is not None
+            and segment in income_values.columns else [None] * len(periods)
+        )
+        income_hover = [
+            f"{float(value):,.2f}" if value is not None and pd.notna(value)
+            else "N/A"
+            for value in income_series
+        ]
+        fig.add_trace(go.Bar(
+            name=segment,
+            x=periods,
+            y=margin_series,
+            marker_color=colors[segment],
+            customdata=income_hover,
+            hovertemplate=(
+                f"<b>{html.escape(segment)}</b><br>"
+                "Fiscal Period: %{x}<br>"
+                "Operating Margin (%): %{y:.2f}%<br>"
+                "Operating Income ($M): %{customdata}<extra></extra>"
+            ),
+        ))
+    fig.update_layout(
+        barmode="group",
+        bargap=0.22,
+        bargroupgap=0.08,
+        height=380,
+        title="Segment Operating Margin (%)",
+        xaxis_title="Fiscal Period",
+        yaxis_title="Operating Margin (%)",
+        xaxis=dict(
+            type="category",
+            categoryorder="array",
+            categoryarray=periods,
+            automargin=True,
+        ),
+        yaxis=dict(automargin=True),
+        showlegend=True,
+        legend=dict(
+            orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0,
+            traceorder="normal", bgcolor="rgba(0,0,0,0)",
+        ),
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+    table_rows = []
+    for row in data.get("rows", []):
+        segment = row.get("segment_name")
+        for period in reversed(periods):
+            oi_value = (row.get("values_operating_income_usd_millions") or {}).get(period)
+            margin_value = (row.get("values_operating_margin_pct") or {}).get(period)
+            table_rows.append({
+                "กลุ่มธุรกิจ / Segment": segment,
+                "Fiscal Period": f"FY {period[:4]}",
+                "Segment Operating Income (USD Millions)": (
+                    f"{float(oi_value):,.2f}" if oi_value is not None else "N/A"
+                ),
+                "Operating Margin (%)": (
+                    f"{float(margin_value):,.2f}%" if margin_value is not None else "N/A"
+                ),
+            })
+    if table_rows:
+        frame = pd.DataFrame(table_rows)
+        frame = frame.loc[:, ~frame.columns.duplicated(keep="last")]
+        st.dataframe(frame, hide_index=True)
+    st.caption(
+        "Segment Operating Income แสดงใน USD Millions · "
+        "Operating Margin (%) = Segment Operating Income / Segment Revenue × 100 · "
+        "N/A = ไม่เปิดเผย/รายได้เป็น 0 (ไม่เติม 0) · "
+        "ตัดรายการ corporate / unallocated / elimination ออกจากกลุ่มปฏิบัติการ"
+    )
+    adjustments = data.get("adjustments_eliminations") or []
+    if adjustments:
+        notes = "; ".join(
+            f"{item.get('segment_name')} (FY {str(item.get('period_end'))[:4]})"
+            for item in adjustments
+            if item.get("operating_income") is not None
+            or item.get("revenue") is not None
+        )
+        if notes:
+            st.caption(f"หมายเหตุ — รายการที่ไม่นำมารวมในกราฟ/ตาราง: {notes}")
+
+
 def render_revenue_margin(ticker: str) -> None:
     st.subheader("เจาะลึกรายได้และมาร์จิ้น")
     st.caption("ข้อมูลจาก SEC XBRL dimensions และ MD&A — ไม่ใช้ข้อมูล Yahoo ในการคำนวณ")
@@ -5038,6 +5158,7 @@ def render_revenue_margin(ticker: str) -> None:
         "### 3. โครงสร้างรายได้แยกตามสายธุรกิจ (Business Segments)",
         "SEC ไม่ได้เปิดเผยมิติ SEGMENT ใน XBRL — ไม่มีกราฟให้แสดง",
     )
+    render_segment_operating_margin(ticker)
     if any(row.get("dimension_type") == "TIMING"
            and row.get("period_type") == "FY" for row in analysis.get("rows", [])):
         render_dimension_structure(

@@ -141,6 +141,36 @@ def is_country_level_geography_name(name) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Segment operating income helpers (StatementBusinessSegmentsAxis)
+# ---------------------------------------------------------------------------
+
+SEGMENT_NON_OPERATING_TOKENS = (
+    "unallocated",
+    "corporate",
+    "eliminat",
+    "intersegment",
+    "reconcil",
+    "consolidat",
+    "reportable",
+    "total",
+    "adjustment",
+)
+
+
+def is_non_operating_segment_name(name) -> bool:
+    """True for corporate/unallocated/elimination/summary segment rows.
+
+    These rows are disclosed alongside operating segments but are not
+    operating segments themselves; excluding them keeps segment margins and
+    charts undistorted.
+    """
+    lowered = str(name or "").strip().lower()
+    if not lowered:
+        return True
+    return any(token in lowered for token in SEGMENT_NON_OPERATING_TOKENS)
+
+
+# ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 

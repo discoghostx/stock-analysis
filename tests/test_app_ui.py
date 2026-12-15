@@ -1080,6 +1080,143 @@ def main() -> int:
           and any("SEC ไม่ได้เปิดเผยข้อมูล Geographical Revenue" in str(msg)
                   for msg in fallback_info),
           str(fallback_info))
+    seg_oi_synth_df = pd.DataFrame([
+        {"concept": "us-gaap:OperatingIncomeLoss",
+         "numeric_value": 21_232_000_000, "is_dimensioned": True,
+         "period_end": "2025-11-02", "fiscal_year": 2025, "fiscal_period": "FY",
+         "dim_us-gaap_StatementBusinessSegmentsAxis": "us-gaap:SemiconductorSolutionsMember"},
+        {"concept": "us-gaap:OperatingIncomeLoss",
+         "numeric_value": 20_765_000_000, "is_dimensioned": True,
+         "period_end": "2025-11-02", "fiscal_year": 2025, "fiscal_period": "FY",
+         "dim_us-gaap_StatementBusinessSegmentsAxis": "us-gaap:InfrastructureSoftwareMember"},
+        {"concept": "us-gaap:OperatingIncomeLoss",
+         "numeric_value": -12_345_000_000, "is_dimensioned": True,
+         "period_end": "2025-11-02", "fiscal_year": 2025, "fiscal_period": "FY",
+         "dim_us-gaap_StatementBusinessSegmentsAxis": "us-gaap:UnallocatedExpensesMember"},
+    ])
+    seg_oi_synth_rows = ingestor._segment_rows_from_dataframe(
+        seg_oi_synth_df, "AVGO", "10-K", date(2025, 11, 2), date(2025, 12, 18)
+    )
+    seg_oi_by_name = {row["segment_name"]: row for row in seg_oi_synth_rows
+                      if row["dimension_type"] == "SEGMENT"}
+    check("Segment Operating Income extraction: OperatingIncomeLoss under BusinessSegmentsAxis",
+          set(seg_oi_by_name) == {"Semiconductor Solutions", "Infrastructure Software",
+                                  "Unallocated Expenses"}
+          and seg_oi_by_name["Semiconductor Solutions"]["operating_income"] == 21_232_000_000
+          and seg_oi_by_name["Infrastructure Software"]["operating_income"] == 20_765_000_000
+          and seg_oi_by_name["Unallocated Expenses"]["operating_income"] == -12_345_000_000
+          and all(row["source_tag"] == "OperatingIncomeLoss"
+                  for row in seg_oi_by_name.values()),
+          str(seg_oi_by_name))
+    captured_seg_md, captured_seg_figs = [], []
+    captured_seg_frames = []
+    with (
+        mock.patch.object(
+            app.st, "markdown",
+            side_effect=lambda *a, **k: captured_seg_md.append(a)),
+        mock.patch.object(
+            app.st, "plotly_chart",
+            side_effect=lambda fig, **k: captured_seg_figs.append(fig)),
+        mock.patch.object(
+            app.st, "dataframe",
+            side_effect=lambda frame, **k: captured_seg_frames.append(frame)),
+        mock.patch.object(app.st, "caption"),
+        mock.patch.object(app.st, "info"),
+    ):
+        app.render_segment_operating_margin("AVGO")
+    seg_loaded = app.load_segment_operating_margin("AVGO", years=5)
+    seg_fig = captured_seg_figs[0] if captured_seg_figs else None
+    seg_frame = captured_seg_frames[0] if captured_seg_frames else None
+    expected_seg_colors = app._dimension_bar_colors(seg_loaded["segments"])
+    check("Segment Operating Income & Margin: grouped bar barmode=group with matching palette/hover",
+          len(captured_seg_figs) == 1
+          and any("กำไรจากการดำเนินงานและมาร์จิ้นแยกตามสายธุรกิจ (Segment Operating Income & Margin)"
+                  in str(arg) for args in captured_seg_md for arg in args)
+          and seg_fig is not None
+          and seg_fig.layout.barmode == "group"
+          and [trace.name for trace in seg_fig.data] == seg_loaded["segments"]
+          and list(seg_fig.data[0].x) == seg_loaded["periods"]
+          and seg_loaded["periods"] == sorted(seg_loaded["periods"])
+          and seg_fig.layout.yaxis.title.text == "Operating Margin (%)"
+          and seg_fig.layout.xaxis.categoryorder == "array"
+          and seg_fig.layout.showlegend
+          and all(trace.marker.color == expected_seg_colors[trace.name]
+                  for trace in seg_fig.data)
+          and all("Operating Margin (%)" in trace.hovertemplate
+                  and "Operating Income ($M)" in trace.hovertemplate
+                  for trace in seg_fig.data),
+          str([trace.name for trace in seg_fig.data]) if seg_fig else "missing")
+    seg_records = seg_frame.to_dict("records") if seg_frame is not None else []
+    check("Segment Operating Income & Margin table: historical annual USD Millions + Margin + N/A",
+          seg_frame is not None
+          and {"กลุ่มธุรกิจ / Segment", "Fiscal Period",
+               "Segment Operating Income (USD Millions)", "Operating Margin (%)"}
+          <= set(seg_frame.columns)
+          and any(row["กลุ่มธุรกิจ / Segment"] == "Semiconductor Solutions"
+                  and row["Fiscal Period"] == "FY 2025"
+                  and row["Segment Operating Income (USD Millions)"] == "21,232.00"
+                  and row["Operating Margin (%)"] == "57.60%"
+                  for row in seg_records)
+          and any(row["กลุ่มธุรกิจ / Segment"] == "Infrastructure Software"
+                  and row["Fiscal Period"] == "FY 2025"
+                  and row["Segment Operating Income (USD Millions)"] == "20,765.00"
+                  and row["Operating Margin (%)"] == "76.82%"
+                  for row in seg_records)
+          and not any(row["กลุ่มธุรกิจ / Segment"] == "Unallocated Expenses"
+                      for row in seg_records),
+          str(seg_records[:2]))
+    seg_fallback_info, seg_fallback_figs, seg_fallback_frames = [], [], []
+    with (
+        mock.patch.object(app.st, "markdown"),
+        mock.patch.object(app.st, "caption"),
+        mock.patch.object(
+            app.st, "plotly_chart",
+            side_effect=lambda fig, **k: seg_fallback_figs.append(fig)),
+        mock.patch.object(
+            app.st, "dataframe",
+            side_effect=lambda frame, **k: seg_fallback_frames.append(frame)),
+        mock.patch.object(
+            app.st, "info",
+            side_effect=lambda msg, **k: seg_fallback_info.append(msg)),
+    ):
+        app.render_segment_operating_margin("ASML")
+    check("Segment Operating Income & Margin: clean fallback when OI undisclosed",
+          bool(seg_fallback_info) and not seg_fallback_figs
+          and not seg_fallback_frames
+          and any("Segment Operating Income" in str(msg)
+                  for msg in seg_fallback_info),
+          str(seg_fallback_info))
+    na_seg_data = {
+        "has_data": True, "segments": ["Alpha"],
+        "periods": ["2024-12-31", "2025-12-31"], "latest_period": "2025-12-31",
+        "rows": [{
+            "segment_name": "Alpha",
+            "values_operating_income_usd_millions": {"2024-12-31": 100.0, "2025-12-31": None},
+            "values_operating_margin_pct": {"2024-12-31": 20.0, "2025-12-31": None},
+        }],
+        "values_operating_income": pd.DataFrame({"Alpha": [100.0, None]},
+                                                index=["2024-12-31", "2025-12-31"]),
+        "values_operating_margin": pd.DataFrame({"Alpha": [20.0, None]},
+                                                index=["2024-12-31", "2025-12-31"]),
+        "adjustments_eliminations": [],
+    }
+    na_frames = []
+    with (
+        mock.patch.object(app, "load_segment_operating_margin", return_value=na_seg_data),
+        mock.patch.object(app.st, "markdown"),
+        mock.patch.object(app.st, "caption"),
+        mock.patch.object(app.st, "plotly_chart"),
+        mock.patch.object(
+            app.st, "dataframe",
+            side_effect=lambda frame, **k: na_frames.append(frame)),
+    ):
+        app.render_segment_operating_margin("NA_TICKER")
+    na_rows = na_frames[0].to_dict("records") if na_frames else []
+    check("Segment Operating Income & Margin: null-safe N/A rows",
+          any(row["Fiscal Period"] == "FY 2025"
+              and row["Segment Operating Income (USD Millions)"] == "N/A"
+              and row["Operating Margin (%)"] == "N/A" for row in na_rows),
+          str(na_rows))
 
     # ----------------------------------------------- saved assumptions CRUD
     with tempfile.TemporaryDirectory() as tmp:
@@ -2536,10 +2673,16 @@ def main() -> int:
                   ("สัดส่วนโครงสร้างรายได้ล่าสุด",
                    "โครงสร้างรายได้แยกตามสินค้าและบริการ",
                    "โครงสร้างรายได้แยกตามสายธุรกิจ",
+                   "กำไรจากการดำเนินงานและมาร์จิ้นแยกตามสายธุรกิจ (Segment Operating Income & Margin)",
                    "4. โครงสร้างรายได้แยกตามภูมิภาค (Geographical Revenue)",
                    "ตารางเปรียบเทียบยอดขายและมาร์จิ้นรายกลุ่ม",
                    "ตัวชี้วัดเชิงปริมาณรายกลุ่ม")),
               revenue_text[:1000])
+        check("Revenue deep dive: Segment Operating Income & Margin อยู่หลัง Section 3 ก่อน Section 4",
+              revenue_text.index("3. โครงสร้างรายได้แยกตามสายธุรกิจ (Business Segments)")
+              < revenue_text.index("กำไรจากการดำเนินงานและมาร์จิ้นแยกตามสายธุรกิจ (Segment Operating Income & Margin)")
+              < revenue_text.index("4. โครงสร้างรายได้แยกตามภูมิภาค (Geographical Revenue)"),
+              revenue_text[:1600])
         check("Revenue deep dive: ไม่มี dropdown มุมมองโครงสร้างรายได้",
               not any("มุมมองโครงสร้างรายได้" in item.label for item in at.selectbox),
               str([item.label for item in at.selectbox]))
