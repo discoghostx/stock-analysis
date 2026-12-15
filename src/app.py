@@ -1911,11 +1911,53 @@ def bulk_refresh_sec_two_phase(
     batch_summary: dict | None = None
     if queue:
         reachable = False
+        wake_session: dict = {}
+        wake_attempted = False
         try:
-            detector = getattr(product_summary, "detect_local_llm", None)
-            reachable = bool(detector()) if callable(detector) else False
+            wake_fn = getattr(product_summary, "ensure_local_llm_awake", None)
+            if not callable(wake_fn):
+                wake_fn = getattr(product_summary, "_prepare_headless_session", None)
+            if callable(wake_fn):
+                wake_attempted = True
+                woke = wake_fn()
+                if isinstance(woke, dict):
+                    wake_session = woke
+            reachable = bool(isinstance(wake_session, dict)
+                             and wake_session.get("ready"))
         except Exception:
             reachable = False
+        if not reachable:
+            # Fallback probe after wake attempt (external/headless endpoint).
+            try:
+                detector = getattr(product_summary, "detect_local_llm", None)
+                detected = detector() if callable(detector) else None
+                if isinstance(detected, dict) and detected:
+                    provider = str(detected.get("provider") or "lmstudio")
+                    base_url = str(detected.get("base_url") or "")
+                    wake_session = {
+                        "provider": provider,
+                        "base_url": base_url,
+                        "ollama_base_url": base_url,
+                        "model": str(detected.get("model") or ""),
+                        "max_tokens": int(getattr(
+                            product_summary, "LOCAL_MAX_TOKENS", 2500
+                        )),
+                        "context_length": int(getattr(
+                            product_summary, "LOCAL_CONTEXT_LENGTH", 9600
+                        )),
+                        "ready": True,
+                        "lms_attempted": provider != "ollama",
+                        "lms_available": False,
+                        "lms_started_by_app": False,
+                        "ollama_started": False,
+                        "ollama_process": None,
+                        "started_by_app": False,
+                        "started_commands": [],
+                    }
+                    reachable = True
+            except Exception:
+                reachable = False
+        phase2["wake_attempted"] = wake_attempted
         if not reachable:
             offline_message = str(
                 getattr(product_summary, "OFFLINE_MESSAGE", "")
@@ -1935,17 +1977,16 @@ def bulk_refresh_sec_two_phase(
             }
         else:
             try:
+                _batch_kwargs = {
+                    "batch_size": batch_size,
+                    "progress_callback": phase2_progress_callback,
+                    "llm_info": wake_session if wake_session else None,
+                }
                 if cache_path is not None:
-                    batch_summary = product_summary.summarize_tickers_batch(
-                        queue, batch_size=batch_size,
-                        progress_callback=phase2_progress_callback,
-                        cache_path=cache_path,
-                    )
-                else:
-                    batch_summary = product_summary.summarize_tickers_batch(
-                        queue, batch_size=batch_size,
-                        progress_callback=phase2_progress_callback,
-                    )
+                    _batch_kwargs["cache_path"] = cache_path
+                batch_summary = product_summary.summarize_tickers_batch(
+                    queue, **_batch_kwargs
+                )
                 phase2.update({
                     "status": "complete" if batch_summary.get("ok") else "error",
                     "reason": "processed" if batch_summary.get("ok") else "batch_error",

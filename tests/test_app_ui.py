@@ -5881,6 +5881,13 @@ def main() -> int:
         bulk_events.append(("ai", tuple(tickers), kwargs.get("batch_size")))
         return {"ok": True, "processed": list(tickers), "skipped": [],
                 "errors": [], "batches": [{"batch": 1, "tickers": list(tickers)}]}
+    bulk_wake_calls = []
+    bulk_wake_session = {"ready": True, "provider": "lmstudio",
+                         "model": "qwen/qwen3.5-9b"}
+    def _bulk_wake():
+        bulk_wake_calls.append("wake")
+        bulk_events.append(("wake",))
+        return bulk_wake_session
     with (
         mock.patch.object(app, "pipeline_registry_sec", side_effect=_bulk_registry),
         mock.patch.object(app, "pipeline_market_daily", side_effect=_bulk_market),
@@ -5888,9 +5895,10 @@ def main() -> int:
                           side_effect=[old_bulk_acc, new_bulk_acc]),
         mock.patch.object(app.product_summary, "load_cached_summary",
                           return_value=None),
+        mock.patch.object(app.product_summary, "ensure_local_llm_awake",
+                          side_effect=_bulk_wake),
         mock.patch.object(app.product_summary, "detect_local_llm",
-                          return_value={"provider": "lmstudio",
-                                        "model": "qwen/qwen3.5-9b"}),
+                          return_value=None),
         mock.patch.object(app.product_summary, "summarize_tickers_batch",
                           side_effect=_bulk_ai),
     ):
@@ -5898,12 +5906,21 @@ def main() -> int:
     first_ai_index = next(
         (idx for idx, event in enumerate(bulk_events) if event[0] == "ai"), None
     )
+    first_wake_index = next(
+        (idx for idx, event in enumerate(bulk_events) if event[0] == "wake"), None
+    )
     pre_ai_events = bulk_events[:first_ai_index] if first_ai_index is not None else []
-    check("Refresh SEC two-phase: ALL SEC/Yahoo updates finish before first Local AI call",
+    ai_call_kwargs = []
+    check("Refresh SEC two-phase: ALL SEC/Yahoo updates finish before wake + first Local AI call",
           first_ai_index is not None
+          and first_wake_index is not None
           and sum(1 for e in pre_ai_events if e[0] == "sec") == 6
           and sum(1 for e in pre_ai_events if e[0] == "market") == 6
           and all(e[2] is True for e in pre_ai_events if e[0] == "sec")
+          and max(i for i, e in enumerate(bulk_events) if e[0] in ("sec", "market"))
+              < first_wake_index < first_ai_index
+          and bulk_wake_calls == ["wake"]
+          and bulk_result.get("phase2", {}).get("wake_attempted") is True
           and bulk_events[first_ai_index][1] == tuple(ordered_bulk)
           and bulk_events[first_ai_index][2] == 5
           and bulk_result.get("queue") == ordered_bulk
@@ -5922,6 +5939,11 @@ def main() -> int:
     def _offline_ai_should_not_run(*args, **kwargs):
         offline_events.append(("ai", tuple(args), kwargs))
         raise AssertionError("summarize_tickers_batch must not run when offline")
+    offline_wake_calls = []
+    def _offline_prepare_headless(*args, **kwargs):
+        offline_wake_calls.append((args, kwargs))
+        offline_events.append(("wake",))
+        return {"ready": False}
     with (
         mock.patch.object(app, "pipeline_registry_sec", side_effect=_offline_registry),
         mock.patch.object(app, "pipeline_market_daily", side_effect=_offline_market),
@@ -5930,24 +5952,31 @@ def main() -> int:
                                        {"O1": "a2", "O2": "b2"}]),
         mock.patch.object(app.product_summary, "load_cached_summary",
                           return_value=None),
+        mock.patch.object(app.product_summary, "_prepare_headless_session",
+                          side_effect=_offline_prepare_headless),
         mock.patch.object(app.product_summary, "detect_local_llm",
                           return_value=None),
         mock.patch.object(app.product_summary, "summarize_tickers_batch",
                           side_effect=_offline_ai_should_not_run),
     ):
         offline_bulk = app.bulk_refresh_sec_two_phase(tickers=["O1", "O2"])
-    check("Refresh SEC Phase 2 offline: skip Local AI non-blocking, keep Phase 1 updates",
+    check("Refresh SEC Phase 2 offline: auto-wake attempted before offline skip; Phase 1 kept",
           [e for e in offline_events if e[0] == "sec"] == [("sec", "O1"), ("sec", "O2")]
           and [e for e in offline_events if e[0] == "market"]
               == [("market", ("O1",)), ("market", ("O2",))]
+          and len(offline_wake_calls) == 1
+          and any(e[0] == "wake" for e in offline_events)
+          and max(i for i, e in enumerate(offline_events) if e[0] in ("sec", "market"))
+              < next(i for i, e in enumerate(offline_events) if e[0] == "wake")
           and not any(e[0] == "ai" for e in offline_events)
+          and offline_bulk.get("phase2", {}).get("wake_attempted") is True
           and offline_bulk.get("phase2", {}).get("status") == "offline"
           and offline_bulk.get("phase2", {}).get("offline") is True
           and offline_bulk.get("phase2", {}).get("message")
           and offline_bulk.get("queue") == ["O1", "O2"]
           and offline_bulk.get("updated") == ["O1", "O2"]
           and len(offline_bulk.get("results") or []) == 2,
-          str(offline_bulk))
+          str((offline_events, offline_wake_calls, offline_bulk)))
     # Deduplicated AI queue: newer 10-K/20-F OR missing/stale accession cache.
     queue_cache = {
         "UP_OK": {"accession_number": "c"},
@@ -5989,6 +6018,11 @@ def main() -> int:
           and "refresh_all_tickers(" in _bulk_src_phase
           and "process_ai=False" in _bulk_src_phase
           and "detect_local_llm" in _bulk_src_phase
+          and "ensure_local_llm_awake" in _bulk_src_phase
+          and "_prepare_headless_session" in _bulk_src_phase
+          and "wake_attempted" in _bulk_src_phase
+          and _bulk_src_phase.index("ensure_local_llm_awake")
+              < _bulk_src_phase.index("local_llm_offline")
           and "summarize_tickers_batch(" in _bulk_src_phase
           and "build_phase2_ai_queue(" in _bulk_src_phase,
           _refresh_src_phase[:500])

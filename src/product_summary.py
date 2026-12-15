@@ -663,6 +663,27 @@ def _prepare_headless_session(
         return session
 
 
+def ensure_local_llm_awake(
+    preferred_model: str | None = None,
+    timeout: float = DETECT_TIMEOUT,
+) -> dict:
+    """Auto-wake/launch Local LLM using the single-ticker headless helper.
+
+    Reuses ``_prepare_headless_session`` so LM Studio / Bionic or Ollama is
+    started/loaded exactly like the single-ticker product-summary flow.
+    Never raises; returns a session dict (``ready=False`` when offline).
+    """
+    try:
+        return _prepare_headless_session(
+            preferred_model=preferred_model, timeout=timeout
+        )
+    except Exception as exc:
+        return {"ready": False, "error": str(exc)}
+
+
+wake_local_llm = ensure_local_llm_awake
+
+
 def _unload_ollama_model(base_url: str, model: str | None) -> None:
     base = _normalize_base(base_url)
     if not base:
@@ -1893,6 +1914,7 @@ def summarize_tickers_batch(
     progress_callback=None,
     keep_alive: str | int = BULK_AI_KEEP_ALIVE,
     inter_batch_delay: float = BULK_AI_INTER_BATCH_DELAY_SECONDS,
+    llm_info: dict | None = None,
 ) -> dict:
     """Micro-batched (default 5) Local AI summarization with save-per-ticker.
 
@@ -1948,7 +1970,10 @@ def summarize_tickers_batch(
         total_batches = (len(pending) + batch_size - 1) // batch_size
         session: dict[str, Any] = {}
         try:
-            session = _prepare_headless_session(preferred_model=preferred_model)
+            if llm_info is not None:
+                session = llm_info
+            else:
+                session = _prepare_headless_session(preferred_model=preferred_model)
             if not session.get("ready"):
                 result["ok"] = False
                 result["error"] = "offline"
