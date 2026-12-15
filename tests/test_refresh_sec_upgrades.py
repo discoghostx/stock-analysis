@@ -222,6 +222,83 @@ def test_bulk_phase2_cleans_woken_session_on_error():
     assert len(cleanup_calls) >= 1
 
 
+def test_bank_margin_invokes_product_descriptions_without_commercial_tables():
+    calls = []
+    with mock.patch.object(app, "load_financial_income_breakdown",
+                           return_value={"components": []}), \
+            mock.patch.object(app, "is_bdc_company", return_value=False), \
+            mock.patch.object(app, "_bank_currency", return_value="USD"), \
+            mock.patch.object(app, "render_bank_income_mix"), \
+            mock.patch.object(app, "render_bank_income_trend"), \
+            mock.patch.object(app, "render_bank_spread"), \
+            mock.patch.object(app, "render_geographical_revenue"), \
+            mock.patch.object(app, "render_bank_income_table"), \
+            mock.patch.object(app.st, "subheader"), \
+            mock.patch.object(app.st, "caption"), \
+            mock.patch.object(app, "render_product_descriptions",
+                              side_effect=lambda ticker: calls.append(("desc", ticker))), \
+            mock.patch.object(app, "render_dimension_description_block",
+                              side_effect=lambda ticker, dimension, heading:
+                              calls.append(("dimension", ticker, dimension))):
+        app.render_bank_revenue_margin("JPM")
+    assert ("desc", "JPM") in calls
+    assert ("dimension", "JPM", "PRODUCT_SERVICE") in calls
+    assert ("dimension", "JPM", "SEGMENT") in calls
+
+
+def test_bank_margin_description_heading_and_button_for_jpm_arcc():
+    records = {
+        "JPM": {
+            "ticker": "JPM", "accession_number": "ACC-JPM",
+            "form_type": "10-K", "filing_date": "2026-02-13", "model": "local",
+            "categories": {"PRODUCT_SERVICE": [], "SEGMENT": [
+                "Consumer & Community Banking", "Commercial & Investment Bank",
+                "Asset & Wealth Management", "Corporate",
+            ]},
+            "summaries": {"SEGMENT": {
+                "Consumer & Community Banking": ["บริการทางการเงินสำหรับผู้บริโภค"],
+                "Commercial & Investment Bank": ["บริการการธนาคารเพื่อการลงทุน"],
+                "Asset & Wealth Management": ["บริการจัดการสินทรัพย์"],
+                "Corporate": ["กิจกรรมสนับสนุนอื่นๆ ของบริษัท"],
+            }},
+        },
+        "ARCC": {
+            "ticker": "ARCC", "accession_number": "ACC-ARCC",
+            "form_type": "10-K", "filing_date": "2026-02-04", "model": "local",
+            "categories": {"PRODUCT_SERVICE": ["Investment Products and Services"],
+                           "SEGMENT": []},
+            "summaries": {"PRODUCT_SERVICE": {
+                "Investment Products and Services": ["บริการสินเชื่อและการลงทุน"],
+            }},
+        },
+    }
+    for ticker, record in records.items():
+        markdowns, button_labels = [], []
+        with mock.patch.object(
+                    app, "load_latest_annual_filing_metadata",
+                    return_value={"accession_number": record["accession_number"],
+                                  "form_type": "10-K", "filed_date": record["filing_date"]}), \
+                mock.patch.object(product_summary, "load_cached_summary",
+                                  return_value=record), \
+                mock.patch.object(app, "_is_bank_or_bdc_margin_ticker", return_value=True), \
+                mock.patch.object(app.st, "markdown",
+                                  side_effect=lambda value, *a, **k:
+                                  markdowns.append(str(value))), \
+                mock.patch.object(app.st, "button",
+                                  side_effect=lambda label, **kwargs:
+                                  button_labels.append(str(label)) or False), \
+                mock.patch.object(app.st, "caption"):
+            app.render_product_descriptions(ticker)
+        joined = " ".join(markdowns)
+        assert app.PRODUCT_SERVICE_DESCRIPTION_HEADING in joined
+        assert "สรุป/อัปเดตคำอธิบาย (Local AI)" in button_labels
+        assert any(
+            name in joined for name in record["summaries"].get("SEGMENT", {})
+        ) or any(
+            name in joined for name in record["summaries"].get("PRODUCT_SERVICE", {})
+        )
+
+
 def test_already_ticker_auto_summarizes_missing_cache_and_bank_margin_ui():
     generated = []
     with mock.patch.object(app, "pipeline_registry_sec",

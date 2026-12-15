@@ -6283,10 +6283,33 @@ def _run_product_description_progress(ticker: str) -> dict:
             pass
 
 
+def _is_bank_or_bdc_margin_ticker(ticker: str) -> bool:
+    normalized = str(ticker or "").strip().upper()
+    if not normalized:
+        return False
+    try:
+        if is_bdc_company(normalized):
+            return True
+    except Exception:
+        pass
+    try:
+        for row in load_companies():
+            if str(row.get("ticker") or "").strip().upper() == normalized:
+                return normalize_capital_model(row.get("capital_model")) == "bank"
+    except Exception:
+        pass
+    return False
+
+
 def render_product_descriptions(
     ticker: str, allowed_categories: dict | None = None
 ) -> None:
-    st.markdown(f"#### {PRODUCT_DESCRIPTION_HEADING}")
+    heading = (
+        PRODUCT_SERVICE_DESCRIPTION_HEADING
+        if _is_bank_or_bdc_margin_ticker(ticker)
+        else PRODUCT_DESCRIPTION_HEADING
+    )
+    st.markdown(f"#### {heading}")
     meta = load_latest_annual_filing_metadata(ticker) or {}
     accession = str(meta.get("accession_number") or "").strip()
     cached_record = (
