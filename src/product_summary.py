@@ -999,6 +999,76 @@ def extract_backlog_rpo_note(raw_text: str | None) -> str:
     return ""
 
 
+_POINT_KEY_ALIASES = {
+    "backlogrpopoints", "backlogrponumericpoints", "narrativebacklogrpopoints",
+    "backlogpoints", "rpobacklogpoints", "narrativepoints",
+}
+
+
+def extract_backlog_rpo_points_from_response(raw_text: str | None) -> list[dict]:
+    """Parse optional structured backlog_rpo_points from LLM JSON response."""
+    cleaned = _clean_json_text(raw_text or "")
+    parsed = None
+    if cleaned:
+        for candidate in (cleaned, re.sub(r",(\s*[}\]])", r"\1", cleaned)):
+            try:
+                value = json.loads(candidate)
+            except Exception:
+                continue
+            if isinstance(value, dict):
+                parsed = value
+                break
+    if not isinstance(parsed, dict):
+        return []
+
+    def find_points(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if _note_key_norm(key) in _POINT_KEY_ALIASES and isinstance(value, list):
+                    return value
+            for value in node.values():
+                found = find_points(value)
+                if found is not None:
+                    return found
+        elif isinstance(node, list):
+            for value in node:
+                found = find_points(value)
+                if found is not None:
+                    return found
+        return None
+
+    raw_points = find_points(parsed)
+    if not isinstance(raw_points, list):
+        return []
+    points: list[dict] = []
+    for item in raw_points:
+        if not isinstance(item, dict):
+            continue
+        metric_raw = str(
+            item.get("metric_type") or item.get("type") or item.get("metric") or ""
+        ).strip().lower()
+        if "rpo" in metric_raw or "remaining performance" in metric_raw:
+            metric_type = "rpo"
+        elif "backlog" in metric_raw:
+            metric_type = "backlog"
+        else:
+            continue
+        amount = item.get("amount")
+        if amount is None:
+            amount = item.get("value")
+        try:
+            amount = float(amount)
+        except (TypeError, ValueError):
+            continue
+        point = dict(item)
+        point["metric_type"] = metric_type
+        point["amount"] = amount
+        point["currency"] = str(item.get("currency") or "USD").upper()
+        point["period_label"] = str(item.get("period_label") or item.get("period") or "").strip()
+        points.append(point)
+    return points
+
+
 parse_llm_json = parse_summary_json
 parse_product_summary_json = parse_summary_json
 
@@ -1252,6 +1322,7 @@ def save_cached_summary(
     model: str | None = None,
     categories: dict | None = None,
     backlog_rpo_note: str | None = None,
+    backlog_rpo_points: list | None = None,
     path: str | Path | None = None,
 ) -> dict:
     record = {
@@ -1265,6 +1336,7 @@ def save_cached_summary(
         "categories": categories or {},
         "summaries": summaries or {},
         "backlog_rpo_note": str(backlog_rpo_note or "").strip(),
+        "backlog_rpo_points": list(backlog_rpo_points or []),
     }
     cache = load_cache(path)
     cache[cache_key(ticker, accession_number)] = record
@@ -1322,7 +1394,12 @@ def _try_summarize_with_model(
             "model": model_name,
         }
     note = extract_backlog_rpo_note(cleaned_response)
-    return summaries, {"model": model_name, "backlog_rpo_note": note}
+    response_points = extract_backlog_rpo_points_from_response(cleaned_response)
+    return summaries, {
+        "model": model_name,
+        "backlog_rpo_note": note,
+        "backlog_rpo_points": response_points,
+    }
 
 
 def _summarize_with_llm_info(
@@ -1338,6 +1415,7 @@ def _summarize_with_llm_info(
     timeout: float,
     progress_callback=None,
     backlog_rpo_text: str = "",
+    backlog_rpo_points: list | None = None,
 ) -> dict:
     ticker = str(ticker or "").strip().upper()
     if not narrative_text or not str(narrative_text).strip():
@@ -1439,6 +1517,23 @@ def _summarize_with_llm_info(
         or (attempts[-1].get("backlog_rpo_note") if attempts else "")
         or ""
     ).strip()
+    merged_points: list[dict] = []
+    seen_point_keys: set[tuple[str, str]] = set()
+    for point in list(backlog_rpo_points or []) + list(
+        (attempt_info.get("backlog_rpo_points") if attempts else None)
+        or (attempts[-1].get("backlog_rpo_points") if attempts else None)
+        or []
+    ):
+        if not isinstance(point, dict):
+            continue
+        point_key = (
+            str(point.get("metric_type") or point.get("line_item") or "").lower(),
+            str(point.get("period_label") or point.get("period_end") or "").upper(),
+        )
+        if point_key in seen_point_keys:
+            continue
+        seen_point_keys.add(point_key)
+        merged_points.append(point)
     record = save_cached_summary(
         ticker, accession_number, summaries,
         filing_date=filing_date,
@@ -1446,6 +1541,7 @@ def _summarize_with_llm_info(
         model=used_model,
         categories=categories,
         backlog_rpo_note=summary_note,
+        backlog_rpo_points=merged_points,
         path=cache_path,
     )
     return {
@@ -1473,6 +1569,7 @@ def summarize_filing_products(
     preferred_model: str | None = None,
     progress_callback=None,
     backlog_rpo_text: str = "",
+    backlog_rpo_points: list | None = None,
 ) -> dict:
     """Summarize narrative with local LLM and persist JSON cache (no raise).
 
@@ -1502,6 +1599,7 @@ def summarize_filing_products(
                 timeout=timeout,
                 progress_callback=progress_callback,
                 backlog_rpo_text=backlog_rpo_text,
+                backlog_rpo_points=backlog_rpo_points,
             )
         finally:
             _cleanup_headless_session(session)
@@ -1520,12 +1618,37 @@ def summarize_filing_products(
             timeout=timeout,
             progress_callback=progress_callback,
             backlog_rpo_text=backlog_rpo_text,
-        )
+            backlog_rpo_points=backlog_rpo_points,
+            )
     except Exception as exc:
         return {"ok": False, "error": "headless_failed",
                 "message": f"สรุปรายละเอียดสินค้าไม่สำเร็จ: {exc}"}
     finally:
         _cleanup_headless_session(session)
+
+
+def _points_from_filing_data(
+    filing_data: dict, ticker: str, conn: sqlite3.Connection | None = None
+) -> list[dict]:
+    points = filing_data.get("backlog_rpo_points")
+    if isinstance(points, list) and points:
+        return points
+    text = "\n".join(
+        str(filing_data.get(key) or "")
+        for key in ("backlog_rpo_text", "narrative_text", "text")
+    )
+    if not text.strip():
+        return []
+    try:
+        reporting_currency = filing_text.get_reporting_currency(ticker, conn=conn)
+    except Exception:
+        reporting_currency = "USD"
+    try:
+        return filing_text.extract_backlog_rpo_points(
+            text, reporting_currency=reporting_currency
+        )
+    except Exception:
+        return []
 
 
 def generate_product_description(
@@ -1584,6 +1707,9 @@ def generate_product_description(
                 }
             if filing_data is not None:
                 emit(40, PROGRESS_40)
+                filing_points = _points_from_filing_data(
+                    filing_data, ticker, conn=conn
+                )
                 if llm_info is not None:
                     result = summarize_filing_products(
                         ticker,
@@ -1598,6 +1724,7 @@ def generate_product_description(
                         timeout=timeout,
                         progress_callback=emit,
                         backlog_rpo_text=str(filing_data.get("backlog_rpo_text") or ""),
+                        backlog_rpo_points=filing_points,
                     )
                 else:
                     try:
@@ -1623,7 +1750,8 @@ def generate_product_description(
                                 timeout=timeout,
                                 progress_callback=emit,
                                 backlog_rpo_text=str(filing_data.get("backlog_rpo_text") or ""),
-                            )
+                                backlog_rpo_points=filing_points,
+                                )
                     except Exception as exc:
                         result = {
                             "ok": False, "error": "headless_failed",
@@ -1733,6 +1861,9 @@ def summarize_tickers_batch(
                         filing_data.get("accession_number")
                         or meta.get("accession_number") or ""
                     )
+                    filing_points = _points_from_filing_data(
+                        filing_data, ticker, conn=local_conn
+                    )
                     item_result = _summarize_with_llm_info(
                         ticker,
                         filing_data.get("narrative_text")
@@ -1751,6 +1882,7 @@ def summarize_tickers_batch(
                         llm_info=session,
                         timeout=timeout,
                         backlog_rpo_text=str(filing_data.get("backlog_rpo_text") or ""),
+                        backlog_rpo_points=filing_points,
                     )
                     result["results"][ticker] = item_result
                     if item_result.get("ok"):

@@ -566,16 +566,162 @@ def main() -> int:
             "AVGO", "ACC-NOTE", {"Product": ["ชิป"]},
             filing_date="2025-12-18", form_type="10-K", model="qwen/qwen3.5-9b",
             categories={"PRODUCT_SERVICE": ["Product"]},
-            backlog_rpo_note=parsed_note, path=note_cache,
+            backlog_rpo_note=parsed_note,
+            backlog_rpo_points=[{
+                "period_label": "FY2024", "amount": 4_860_000_000.0,
+                "currency": "EUR", "metric_type": "backlog",
+            }],
+            path=note_cache,
         )
         loaded_note_record = product_summary.load_cached_summary(
             "AVGO", "ACC-NOTE", path=note_cache
         )
-    check("Product summary cache persists backlog_rpo_note in same record",
+    check("Product summary cache persists backlog_rpo_note + backlog_rpo_points in same record",
           note_record.get("backlog_rpo_note") == parsed_note
           and loaded_note_record is not None
-          and loaded_note_record.get("backlog_rpo_note") == parsed_note,
+          and loaded_note_record.get("backlog_rpo_note") == parsed_note
+          and isinstance(loaded_note_record.get("backlog_rpo_points"), list)
+          and loaded_note_record["backlog_rpo_points"][0]["currency"] == "EUR"
+          and len(loaded_note_record["backlog_rpo_points"]) == 1,
           str(note_record.get("backlog_rpo_note")))
+    eur_narrative = (
+        "Our total order backlog was €4.86 billion as of December 31, 2024, "
+        "compared with €3.50 billion as of December 31, 2023. "
+        "As of December 31, 2024, remaining performance obligations were $9.4 billion."
+    )
+    extracted_points = filing_text.extract_backlog_rpo_points(
+        eur_narrative, reporting_currency="EUR"
+    )
+    backlog_2024 = next((point for point in extracted_points
+                         if point["metric_type"] == "backlog"
+                         and point["period_label"] == "FY2024"), None)
+    rpo_2024 = next((point for point in extracted_points
+                     if point["metric_type"] == "rpo"
+                     and point["period_label"] == "FY2024"), None)
+    check("Filing narrative: structured Backlog/RPO numeric points with currency + period",
+          len(extracted_points) == 3
+          and backlog_2024 is not None
+          and abs(backlog_2024["amount"] - 4_860_000_000.0) < 1.0
+          and backlog_2024["currency"] == "EUR"
+          and rpo_2024 is not None
+          and abs(rpo_2024["amount"] - 9_400_000_000.0) < 1.0
+          and rpo_2024["currency"] == "USD",
+          str(extracted_points))
+    parsed_points_from_filing = product_summary._points_from_filing_data(
+        {"narrative_text": "Order backlog was EUR 4.5 billion as of December 31, 2024.",
+         "backlog_rpo_points": []},
+        "ASML",
+    )
+    check("Product summary: structured backlog_rpo_points extracted from filing narrative",
+          parsed_points_from_filing
+          and parsed_points_from_filing[0]["metric_type"] == "backlog"
+          and parsed_points_from_filing[0]["currency"] == "EUR"
+          and abs(parsed_points_from_filing[0]["amount"] - 4_500_000_000.0) < 1.0,
+          str(parsed_points_from_filing))
+    narrative_mem = sqlite3.connect(":memory:")
+    narrative_mem.row_factory = sqlite3.Row
+    narrative_mem.executescript("""
+        CREATE TABLE companies (ticker TEXT, reporting_currency TEXT);
+        CREATE TABLE canonical_financials (
+            ticker TEXT, line_item TEXT, period_end_date TEXT, period_type TEXT,
+            fiscal_year INTEGER, fiscal_period TEXT, value_usd REAL,
+            reporting_currency TEXT, source_tag TEXT, statement_type TEXT,
+            fx_to_usd REAL
+        );
+        CREATE TABLE segment_kpis (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ticker TEXT, segment_name TEXT,
+            kpi_name TEXT, unit TEXT, period_label TEXT, kpi_value REAL,
+            source_note TEXT, source TEXT
+        );
+        INSERT INTO companies VALUES ('NAREUR', 'EUR');
+        INSERT INTO canonical_financials VALUES
+            ('NAREUR','rpo','2025-12-31','I',2025,'FY',50000000000.0,'EUR','RevenueRemainingPerformanceObligation','BS',1.10),
+            ('NAREUR','revenue','2024-12-31','Y',2024,'FY',30000000000.0,'EUR','Revenues','IS',1.08);
+    """)
+    narrative_points_record = {
+        "ticker": "NAREUR", "accession_number": "ACC-NARR",
+        "backlog_rpo_points": [
+            {"period_label": "FY2024", "amount": 4_860_000_000.0,
+             "currency": "EUR", "metric_type": "backlog", "fiscal_year": 2024,
+             "period_end": "2024-12-31"},
+            {"period_label": "FY2024", "amount": 1_500_000_000.0,
+             "currency": "EUR", "metric_type": "rpo", "fiscal_year": 2024,
+             "period_end": "2024-12-31"},
+            {"period_label": "FY2024", "amount": 9_999_000_000.0,
+             "currency": "EUR", "metric_type": "backlog", "fiscal_year": 2024,
+             "period_end": "2024-12-31"},
+        ],
+    }
+    orig_narrative_get_conn = app.get_connection
+    orig_narrative_record_loader = app.load_product_description_record
+    app.get_connection = lambda: narrative_mem
+    app.load_product_description_record = lambda ticker: narrative_points_record
+    try:
+        app.load_rpo_backlog_data.clear()
+        narrative_rpo_data = app.load_rpo_backlog_data("NAREUR")
+    finally:
+        app.get_connection = orig_narrative_get_conn
+        app.load_product_description_record = orig_narrative_record_loader
+        narrative_mem.close()
+        app.load_rpo_backlog_data.clear()
+    narrative_rows = narrative_rpo_data.get("rows") or []
+    narrative_backlog_rows = [r for r in narrative_rows
+                              if r.get("line_item") == "backlog"]
+    narrative_rpo_fy2024 = [r for r in narrative_rows
+                            if r.get("line_item") == "rpo"
+                            and r.get("period_label") == "FY2024"]
+    narrative_rpo_2025 = [
+        r for r in narrative_rows
+        if r.get("line_item") == "rpo" and r.get("period_end_date") == "2025-12-31"
+    ]
+    check("Narrative Backlog/RPO: EUR -> USD via existing FX helper, XBRL kept, no duplicates",
+          len(narrative_backlog_rows) == 1
+          and abs(float(narrative_backlog_rows[0]["value_usd"]) - 4_860_000_000.0 * 1.08) < 1.0
+          and narrative_backlog_rows[0]["source"] == "filing_narrative"
+          and len(narrative_rpo_fy2024) == 1
+          and abs(float(narrative_rpo_fy2024[0]["value_usd"]) - 1_500_000_000.0 * 1.08) < 1.0
+          and len(narrative_rpo_2025) == 1
+          and abs(float(narrative_rpo_2025[0]["value_usd"]) - 50_000_000_000.0) < 1.0
+          and narrative_rpo_2025[0].get("source") != "filing_narrative"
+          and abs(float(narrative_rpo_data["metrics"]["backlog"]["value"]) - 4_860_000_000.0 * 1.08) < 1.0,
+          str(narrative_rows))
+    chart_md, chart_cap, chart_info, chart_frames, chart_figs = [], [], [], [], []
+    chart_fake_cols = mock.MagicMock()
+    chart_fake_cols.__getitem__.side_effect = lambda idx: mock.MagicMock()
+    with (
+        mock.patch.object(app, "load_rpo_backlog_data",
+                          return_value=narrative_rpo_data),
+        mock.patch.object(app, "load_segment_kpi_rows", return_value=[]),
+        mock.patch.object(app, "load_ticker_kpi_fx_map", return_value={}),
+        mock.patch.object(app, "load_backlog_rpo_note", return_value=None),
+        mock.patch.object(app.st, "markdown",
+                          side_effect=lambda *a, **k: chart_md.append(" ".join(str(x) for x in a))),
+        mock.patch.object(app.st, "caption",
+                          side_effect=lambda *a, **k: chart_cap.append(" ".join(str(x) for x in a))),
+        mock.patch.object(app.st, "info",
+                          side_effect=lambda *a, **k: chart_info.append(" ".join(str(x) for x in a))),
+        mock.patch.object(app.st, "dataframe",
+                          side_effect=lambda frame, **k: chart_frames.append(frame)),
+        mock.patch.object(app.st, "plotly_chart",
+                          side_effect=lambda fig, **k: chart_figs.append(fig)),
+        mock.patch.object(app.st, "columns", return_value=chart_fake_cols),
+    ):
+        app.render_segment_kpis("NAREUR", [], analysis=None)
+    trace_names = [trace.name for fig in chart_figs for trace in fig.data]
+    narrative_table = next(
+        (frame for frame in chart_frames
+         if "RPO (USD)" in frame.columns and "Order Backlog (USD)" in frame.columns),
+        None,
+    )
+    check("Section 6 chart/table: distinct RPO + Order Backlog USD series and breakdown columns",
+          "RPO (ASC 606)" in trace_names
+          and "Order Backlog" in trace_names
+          and narrative_table is not None
+          and any(row.get("Period") == "FY2024"
+                  and row.get("RPO (USD)") == "$1.62B"
+                  and row.get("Order Backlog (USD)") == "$5.25B"
+                  for _, row in narrative_table.iterrows()),
+          str((trace_names, narrative_table.to_dict("records") if narrative_table is not None else None)))
     gaap_bridge_df = pd.DataFrame([
         {"concept": "us-gaap:NonoperatingIncomeExpense",
          "numeric_value": 455_000_000, "is_dimensioned": False,

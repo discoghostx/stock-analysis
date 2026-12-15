@@ -115,7 +115,7 @@ from src.pdf_exporter import (  # noqa: E402
     render_pdf_bytes,
 )
 from src import non_gaap_prototype  # noqa: E402
-from src import filing_text, product_summary  # noqa: E402
+from src import filing_text, product_summary, ingestor  # noqa: E402
 
 from src.ai_engine import (  # noqa: E402
     AIEngineError,
@@ -5126,9 +5126,41 @@ def render_segment_kpis(ticker: str, segments: list[str],
     )
     st.plotly_chart(fig, use_container_width=True)
     st.caption(
-        "หน่วย USD ($) — แปลง FX จาก canonical_financials; "
+        "หน่วย USD ($) — แปลง FX จาก canonical_financials / existing FX pipeline; "
         "ไม่หารด้วย adr_ratio และไม่เติม 0 เมื่อไม่เปิดเผย"
     )
+    period_entries: dict[str, dict] = {}
+    for row in chart_rows_sorted:
+        period_key = str(row.get("period_end_date") or _rpo_period_label(row))
+        entry = period_entries.setdefault(period_key, {
+            "Period": _rpo_period_label(row),
+            "RPO (USD)": None,
+            "Order Backlog (USD)": None,
+            "_sources": set(),
+        })
+        value = _safe_float(row.get("value_usd"))
+        if value is not None:
+            if row.get("line_item") == "rpo":
+                entry["RPO (USD)"] = format_enterprise_value(value, "USD")
+            elif row.get("line_item") == "backlog":
+                entry["Order Backlog (USD)"] = format_enterprise_value(value, "USD")
+        source_name = (
+            "Filing Narrative (10-K / 20-F)"
+            if str(row.get("source") or "") == "filing_narrative"
+            else "SEC XBRL"
+        )
+        entry["_sources"].add(source_name)
+    breakdown_rows = []
+    for period_key in sorted(period_entries):
+        entry = period_entries[period_key]
+        breakdown_rows.append({
+            "Period": entry["Period"],
+            "RPO (USD)": entry["RPO (USD)"] or "N/A",
+            "Order Backlog (USD)": entry["Order Backlog (USD)"] or "N/A",
+            "Source": ", ".join(sorted(entry["_sources"])),
+        })
+    st.markdown("#### ตารางสรุป RPO และ Order Backlog รายงวด (USD)")
+    st.dataframe(pd.DataFrame(breakdown_rows), hide_index=True)
 
 
 def load_financial_income_breakdown(ticker: str) -> dict:
@@ -5310,6 +5342,201 @@ def render_bank_revenue_margin(ticker: str) -> None:
     render_bank_income_table(breakdown, currency)
 
 
+_NARRATIVE_CURRENCY_MAP = {
+    "US$": "USD", "$": "USD", "USD": "USD", "DOLLARS": "USD", "DOLLAR": "USD",
+    "€": "EUR", "EUR": "EUR", "EUROS": "EUR", "EURO": "EUR",
+    "£": "GBP", "GBP": "GBP", "¥": "JPY", "JPY": "JPY",
+    "TWD": "TWD", "NT$": "TWD", "NOK": "NOK", "KR": "NOK",
+    "CAD": "CAD", "AUD": "AUD", "CHF": "CHF", "CNY": "CNY",
+    "HKD": "HKD", "SGD": "SGD", "KRW": "KRW", "INR": "INR",
+    "BRL": "BRL", "MXN": "MXN",
+}
+
+
+def _normalize_narrative_currency(token: str | None, fallback: str = "USD") -> str:
+    raw = str(token or "").strip()
+    if not raw:
+        return str(fallback or "USD").upper()
+    upper = raw.upper()
+    if upper in _NARRATIVE_CURRENCY_MAP:
+        return _NARRATIVE_CURRENCY_MAP[upper]
+    if raw in _NARRATIVE_CURRENCY_MAP:
+        return _NARRATIVE_CURRENCY_MAP[raw]
+    base = upper.replace(" ", "").rstrip("S")
+    if base in _NARRATIVE_CURRENCY_MAP:
+        return _NARRATIVE_CURRENCY_MAP[base]
+    return base or "USD"
+
+
+def _normalize_narrative_metric_type(point: dict) -> str | None:
+    raw = str(
+        point.get("metric_type") or point.get("line_item")
+        or point.get("metric") or point.get("type") or ""
+    ).strip().lower()
+    if "rpo" in raw or "remaining performance" in raw or "performance obligation" in raw:
+        return "rpo"
+    if "backlog" in raw or "unfilled" in raw:
+        return "backlog"
+    return None
+
+
+def _parse_narrative_amount(value) -> float | None:
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    match = re.search(
+        r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+        r"\s*(billion|billions|bn|million|millions|mn|thousand|thousands|k|b|m)?",
+        raw, re.IGNORECASE,
+    )
+    if not match:
+        return None
+    try:
+        number = float(match.group(1).replace(",", ""))
+    except ValueError:
+        return None
+    scale = (match.group(2) or "").lower()
+    multiplier = {
+        "billion": 1e9, "billions": 1e9, "bn": 1e9, "b": 1e9,
+        "million": 1e6, "millions": 1e6, "mn": 1e6, "m": 1e6,
+        "thousand": 1e3, "thousands": 1e3, "k": 1e3,
+    }.get(scale, 1.0)
+    return number * multiplier
+
+
+def _rpo_logical_period_key(row: dict) -> str:
+    fiscal_year = _safe_int(row.get("fiscal_year"))
+    if fiscal_year is None:
+        for source_key in ("period_label", "period_end_date", "period_end"):
+            match = re.search(r"((?:19|20)\d{2})", str(row.get(source_key) or ""))
+            if match:
+                fiscal_year = int(match.group(1))
+                break
+    fiscal_period = str(row.get("fiscal_period") or "").strip().upper()
+    if not fiscal_period:
+        label_upper = str(row.get("period_label") or "").strip().upper()
+        q_match = re.search(r"Q([1-4])", label_upper)
+        fiscal_period = f"Q{q_match.group(1)}" if q_match else "FY"
+    elif fiscal_period in {"Y", "YEAR", "ANNUAL"}:
+        fiscal_period = "FY"
+    if fiscal_year is not None:
+        return f"{fiscal_year}:{fiscal_period or 'FY'}"
+    label = str(row.get("period_label") or row.get("period_end_date") or "").strip().upper()
+    return label
+
+
+def _narrative_period_date(point: dict) -> str:
+    explicit = str(
+        point.get("period_end") or point.get("period_end_date")
+        or point.get("date") or ""
+    ).strip()
+    if explicit:
+        return explicit[:10]
+    period_label = str(point.get("period_label") or "").strip()
+    fiscal_year = _safe_int(point.get("fiscal_year"))
+    if fiscal_year is None:
+        year_match = re.search(r"((?:19|20)\d{2})", period_label)
+        if year_match:
+            fiscal_year = int(year_match.group(1))
+    fiscal_period = str(point.get("fiscal_period") or "").strip().upper()
+    if not fiscal_period:
+        q_match = re.search(r"Q([1-4])", period_label.upper())
+        fiscal_period = f"Q{q_match.group(1)}" if q_match else "FY"
+    if fiscal_year is not None:
+        quarter_end = {"Q1": "03-31", "Q2": "06-30", "Q3": "09-30", "Q4": "12-31"}
+        return f"{fiscal_year}-{quarter_end.get(fiscal_period, '12-31')}"
+    return period_label
+
+
+def _narrative_point_to_usd_row(
+    point: dict,
+    fx_rates: dict,
+    reporting_currency: str = "USD",
+) -> dict | None:
+    if not isinstance(point, dict):
+        return None
+    metric_type = _normalize_narrative_metric_type(point)
+    if metric_type not in ("rpo", "backlog"):
+        return None
+    amount = _parse_narrative_amount(
+        point.get("amount") if point.get("amount") is not None
+        else point.get("value") if point.get("value") is not None
+        else point.get("numeric_value")
+    )
+    if amount is None:
+        return None
+    currency = _normalize_narrative_currency(
+        point.get("currency") or point.get("unit") or reporting_currency,
+        fallback=reporting_currency,
+    )
+    period_label = str(
+        point.get("period_label") or point.get("label") or point.get("period") or ""
+    ).strip()
+    period_end = str(
+        point.get("period_end") or point.get("period_end_date")
+        or point.get("date") or ""
+    ).strip()[:10]
+    fiscal_year = _safe_int(point.get("fiscal_year"))
+    if fiscal_year is None:
+        year_match = re.search(r"((?:19|20)\d{2})", period_label or period_end)
+        if year_match:
+            fiscal_year = int(year_match.group(1))
+    fiscal_period = str(point.get("fiscal_period") or "").strip().upper()
+    if not fiscal_period:
+        q_match = re.search(r"Q([1-4])", period_label.upper())
+        fiscal_period = f"Q{q_match.group(1)}" if q_match else "FY"
+    if not period_label and fiscal_year is not None:
+        period_label = (
+            f"{fiscal_period} {fiscal_year}" if fiscal_period.startswith("Q")
+            else f"FY{fiscal_year}"
+        )
+    converted, _unit = convert_operational_kpi_value(
+        amount, currency,
+        fx_rates=fx_rates,
+        period_end=period_end or None,
+        fiscal_year=fiscal_year,
+        period_label=period_label or None,
+    )
+    reporting_upper = str(
+        (fx_rates or {}).get("reporting_currency") or reporting_currency or ""
+    ).upper()
+    if currency != "USD" and (converted is None or reporting_upper == "USD"):
+        # FX map for a USD reporter has no foreign currency rate (and a
+        # mismatched reporting currency cannot convert it); resolve via the
+        # existing ingestor yfinance FX pipeline (period-end, no adr_ratio).
+        rate = None
+        try:
+            rate = ingestor.fx_rate_to_usd(currency, period_end=period_end or None)
+        except Exception:
+            rate = None
+        if rate is not None and rate > 0:
+            converted = amount * rate
+        elif converted is not None and reporting_upper != "USD":
+            pass
+        else:
+            converted = None
+    if converted is None:
+        return None
+    period_end_date = _narrative_period_date(point)
+    return {
+        "line_item": metric_type,
+        "period_end_date": period_end_date,
+        "period_type": "I",
+        "fiscal_year": fiscal_year,
+        "fiscal_period": fiscal_period,
+        "period_label": period_label,
+        "value_usd": float(converted),
+        "reporting_currency": "USD",
+        "source_tag": "FilingNarrative",
+        "source": "filing_narrative",
+        "narrative_amount": amount,
+        "narrative_currency": currency,
+    }
+
+
 @st.cache_data(show_spinner=False)
 def load_rpo_backlog_data(ticker: str) -> dict:
     """Load separate canonical RPO/Order Backlog history in USD.
@@ -5340,6 +5567,16 @@ def load_rpo_backlog_data(ticker: str) -> dict:
             "SELECT * FROM segment_kpis WHERE ticker=? ORDER BY id", (ticker,)
         ).fetchall()]
         fx_rates = load_kpi_fx_map(conn, ticker)
+        reporting_currency = "USD"
+        try:
+            company_row = conn.execute(
+                "SELECT reporting_currency FROM companies WHERE ticker=?",
+                (ticker,),
+            ).fetchone()
+            if company_row is not None and company_row["reporting_currency"]:
+                reporting_currency = str(company_row["reporting_currency"]).upper()
+        except Exception:
+            reporting_currency = "USD"
     finally:
         conn.close()
 
@@ -5406,6 +5643,44 @@ def load_rpo_backlog_data(ticker: str) -> dict:
             "source": "segment_kpis",
         })
         canonical_keys.add((metric_key, date_key))
+    known_logical_periods = {
+        (str(row.get("line_item")), _rpo_logical_period_key(row))
+        for row in rows
+    }
+    narrative_record = None
+    try:
+        narrative_record = load_product_description_record(ticker)
+    except Exception:
+        narrative_record = None
+    if narrative_record is None:
+        try:
+            narrative_record = product_summary.get_latest_cached_summary(ticker)
+        except Exception:
+            narrative_record = None
+    narrative_points = []
+    if isinstance(narrative_record, dict):
+        for key_name in (
+            "backlog_rpo_points", "narrative_backlog_rpo_points",
+            "backlog_rpo_numeric_points",
+        ):
+            value = narrative_record.get(key_name)
+            if isinstance(value, list) and value:
+                narrative_points.extend(value)
+                break
+    for point in narrative_points:
+        narrative_row = _narrative_point_to_usd_row(
+            point, fx_rates, reporting_currency=reporting_currency
+        )
+        if narrative_row is None:
+            continue
+        logical_key = (
+            str(narrative_row.get("line_item")),
+            _rpo_logical_period_key(narrative_row),
+        )
+        if logical_key in known_logical_periods:
+            continue
+        rows.append(narrative_row)
+        known_logical_periods.add(logical_key)
     rows.sort(key=lambda item: str(item.get("period_end_date") or ""))
 
     clean_rows = []
@@ -5488,6 +5763,9 @@ def load_rpo_backlog_data(ticker: str) -> dict:
 
 
 def _rpo_period_label(row: dict) -> str:
+    explicit_label = str(row.get("period_label") or "").strip()
+    if explicit_label:
+        return explicit_label
     fiscal_period = str(row.get("fiscal_period") or "").strip().upper()
     fiscal_year = _safe_int(row.get("fiscal_year"))
     if fiscal_period.startswith("Q") and fiscal_year:

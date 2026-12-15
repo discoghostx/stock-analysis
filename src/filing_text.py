@@ -390,6 +390,216 @@ def extract_backlog_rpo_paragraphs(
     return cap_narrative_text("\n\n".join(matched), max_chars)
 
 
+_BACKLOG_RPO_POINT_AMOUNT_RE = re.compile(
+    r"(?P<prefix>US\$|USD|EUR|GBP|JPY|TWD|NT\$|NOK|CAD|AUD|CHF|CNY|HKD|SGD|KRW|INR|BRL|MXN|\$|€|£|¥|kr)?"
+    r"\s*(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"\s*(?P<scale>billion|billions|bn|million|millions|mn|thousand|thousands|b|m|k)?"
+    r"\s*(?P<suffix>euros?|dollars?|USD|EUR|GBP|JPY|TWD|NOK|CAD|AUD|CHF|CNY|HKD|SGD|KRW|INR|BRL|MXN|US\$)?"
+    r"(?![A-Za-z%])",
+    re.IGNORECASE,
+)
+_SCALE_MULTIPLIERS = {
+    "billion": 1_000_000_000.0, "billions": 1_000_000_000.0,
+    "bn": 1_000_000_000.0, "b": 1_000_000_000.0,
+    "million": 1_000_000.0, "millions": 1_000_000.0,
+    "mn": 1_000_000.0, "m": 1_000_000.0,
+    "thousand": 1_000.0, "thousands": 1_000.0, "k": 1_000.0,
+}
+_CURRENCY_TOKEN_MAP = {
+    "US$": "USD", "$": "USD", "USD": "USD", "DOLLAR": "USD", "DOLLARS": "USD",
+    "€": "EUR", "EUR": "EUR", "EURO": "EUR", "EUROS": "EUR",
+    "£": "GBP", "GBP": "GBP", "POUND": "GBP", "POUNDS": "GBP",
+    "¥": "JPY", "JPY": "JPY", "YEN": "JPY",
+    "TWD": "TWD", "NT$": "TWD", "NOK": "NOK", "KR": "NOK",
+    "CAD": "CAD", "AUD": "AUD", "CHF": "CHF", "CNY": "CNY",
+    "HKD": "HKD", "SGD": "SGD", "KRW": "KRW", "INR": "INR",
+    "BRL": "BRL", "MXN": "MXN",
+}
+_MONTH_DATE_RE = re.compile(
+    r"\b(?:January|February|March|April|May|June|July|August|September|"
+    r"October|November|December|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|"
+    r"Aug\.?|Sep\.?|Sept\.?|Oct\.?|Nov\.?|Dec\.?)"
+    r"\s+\d{1,2},\s*(?:19|20)\d{2}\b",
+    re.IGNORECASE,
+)
+_QUARTER_RE = re.compile(r"\bQ([1-4])\s*[-/]?\s*((?:19|20)\d{2})\b", re.IGNORECASE)
+_FY_RE = re.compile(r"\b(?:FY\s*'?|fiscal\s+(?:year\s+)?)((?:19|20)\d{2})\b", re.IGNORECASE)
+_YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
+
+
+def _point_currency(value: str | None, fallback: str = "USD") -> str:
+    token = str(value or "").strip()
+    if not token:
+        return (fallback or "USD").upper()
+    upper = token.upper().replace(" ", "")
+    if upper in _CURRENCY_TOKEN_MAP:
+        return _CURRENCY_TOKEN_MAP[upper]
+    if token in _CURRENCY_TOKEN_MAP:
+        return _CURRENCY_TOKEN_MAP[token]
+    cleaned = token.rstrip("s").upper()
+    return _CURRENCY_TOKEN_MAP.get(cleaned, token.upper())
+
+
+def _parse_point_date(raw: str) -> date | None:
+    text = re.sub(r"\s+", " ", str(raw or "").strip())
+    for fmt in ("%B %d, %Y", "%b %d, %Y", "%b. %d, %Y"):
+        try:
+            return datetime.strptime(text.replace(".", ""), fmt.replace(".", "")).date()
+        except Exception:
+            continue
+    return None
+
+
+def extract_backlog_rpo_points(
+    text: str | None,
+    reporting_currency: str = "USD",
+) -> list[dict]:
+    """Extract explicit Backlog / RPO numeric points from filing narrative.
+
+    Returns dicts with period_label, amount, currency, metric_type plus
+    fiscal_year / period_end when available. No currency conversion here.
+    """
+    raw = str(text or "")
+    if not raw.strip():
+        return []
+    if "<" in raw and ">" in raw:
+        raw = strip_html_to_text(raw)
+    raw = re.sub(r"[ \t]+", " ", raw)
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", raw)
+    points: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    last_metric: str | None = None
+    for sentence in sentences:
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        rpo_matches = list(re.finditer(
+            r"\b(?:remaining\s+performance\s+obligations?|RPOs?)\b",
+            sentence, re.IGNORECASE,
+        ))
+        backlog_matches = list(re.finditer(
+            r"\b(?:order\s+backlog|total\s+backlog|backlog)\b",
+            sentence, re.IGNORECASE,
+        ))
+        metric_positions: list[tuple[int, str]] = []
+        for match in rpo_matches:
+            metric_positions.append((match.start(), "rpo"))
+        for match in backlog_matches:
+            # Do not let "order backlog" double-count as generic backlog.
+            if any(abs(match.start() - other[0]) < 12 for other in metric_positions):
+                continue
+            metric_positions.append((match.start(), "backlog"))
+        metric_positions.sort()
+        amount_matches = list(_BACKLOG_RPO_POINT_AMOUNT_RE.finditer(sentence))
+        if not amount_matches:
+            continue
+        sentence_metric = metric_positions[0][1] if metric_positions else None
+        if sentence_metric is not None:
+            last_metric = sentence_metric
+        period_candidates: list[tuple[int, int, str, str | None, str]] = []
+        # (position, end, period_label, period_end_iso, fiscal_period)
+        for match in _MONTH_DATE_RE.finditer(sentence):
+            parsed_date = _parse_point_date(match.group(0))
+            if parsed_date is None:
+                continue
+            fiscal_year = parsed_date.year
+            quarter_match = None
+            for qmatch in _QUARTER_RE.finditer(sentence):
+                if abs(qmatch.start() - match.start()) < 90:
+                    quarter_match = qmatch
+                    break
+            if quarter_match and int(quarter_match.group(2)) == fiscal_year:
+                fp_label = f"Q{int(quarter_match.group(1))} {fiscal_year}"
+                period_candidates.append((
+                    match.start(), match.end(), fp_label,
+                    parsed_date.isoformat(), f"Q{int(quarter_match.group(1))}",
+                ))
+            else:
+                period_candidates.append((
+                    match.start(), match.end(), f"FY{fiscal_year}",
+                    parsed_date.isoformat(), "FY",
+                ))
+        for match in _QUARTER_RE.finditer(sentence):
+            if any(abs(match.start() - c[0]) < 30 for c in period_candidates):
+                continue
+            fy = int(match.group(2))
+            period_candidates.append((
+                match.start(), match.end(), f"Q{int(match.group(1))} {fy}",
+                None, f"Q{int(match.group(1))}",
+            ))
+        for match in _FY_RE.finditer(sentence):
+            fy = int(match.group(1))
+            if any(abs(match.start() - c[0]) < 20 for c in period_candidates):
+                continue
+            period_candidates.append((
+                match.start(), match.end(), f"FY{fy}", None, "FY",
+            ))
+        if not period_candidates:
+            for match in _YEAR_RE.finditer(sentence):
+                fy = int(match.group(1))
+                period_candidates.append((
+                    match.start(), match.end(), f"FY{fy}", None, "FY",
+                ))
+        for amount_match in amount_matches:
+            prefix = amount_match.group("prefix") or ""
+            suffix = amount_match.group("suffix") or ""
+            scale = (amount_match.group("scale") or "").lower()
+            if not prefix and not suffix and not scale:
+                continue
+            number_text = amount_match.group("num").replace(",", "")
+            try:
+                amount = float(number_text)
+            except ValueError:
+                continue
+            if scale:
+                amount *= _SCALE_MULTIPLIERS.get(scale, 1.0)
+            elif amount < 1_000:
+                # Currency symbol with small bare number is too ambiguous.
+                if not (prefix or suffix):
+                    continue
+            currency = _point_currency(prefix or suffix, reporting_currency)
+            if metric_positions:
+                nearest_metric = min(
+                    metric_positions,
+                    key=lambda item: abs(item[0] - amount_match.start()),
+                )
+                metric_type = nearest_metric[1]
+            else:
+                has_continuation = bool(re.search(
+                    r"\b(?:compared\s+with|versus|vs\.?|down\s+from|up\s+from)\b",
+                    sentence, re.IGNORECASE,
+                ))
+                if last_metric and has_continuation:
+                    metric_type = last_metric
+                else:
+                    metric_type = sentence_metric or last_metric or ""
+            if metric_type not in ("backlog", "rpo"):
+                continue
+            if not period_candidates:
+                continue
+            nearest_period = min(
+                period_candidates,
+                key=lambda item: abs(item[0] - amount_match.start()),
+            )
+            _, _, period_label, period_end_iso, fiscal_period = nearest_period
+            year_match = re.search(r"((?:19|20)\d{2})", period_label)
+            fiscal_year = int(year_match.group(1)) if year_match else None
+            dedupe_key = (metric_type, period_label)
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            points.append({
+                "period_label": period_label,
+                "amount": amount,
+                "currency": currency,
+                "metric_type": metric_type,
+                "fiscal_year": fiscal_year,
+                "fiscal_period": fiscal_period,
+                "period_end": period_end_iso,
+            })
+    return points
+
+
 def extract_clean_narrative(
     html: str | bytes | None,
     form_type: str = "10-K",
@@ -433,6 +643,28 @@ def _filing_html(filing: Any) -> str:
     if isinstance(html, bytes):
         html = html.decode("utf-8", errors="replace")
     return str(html or "")
+
+
+def get_reporting_currency(
+    ticker: str, conn: sqlite3.Connection | None = None
+) -> str:
+    ticker = str(ticker or "").strip().upper()
+    owns = conn is None
+    local_conn = None
+    try:
+        local_conn = _get_connection(conn)
+        row = local_conn.execute(
+            "SELECT reporting_currency FROM companies WHERE UPPER(ticker)=?",
+            (ticker,),
+        ).fetchone()
+        if row is not None:
+            return str(row[0] or "USD").upper() or "USD"
+    except Exception:
+        pass
+    finally:
+        if owns and local_conn is not None:
+            local_conn.close()
+    return "USD"
 
 
 def fetch_latest_annual_filing(
@@ -491,6 +723,10 @@ def fetch_latest_annual_filing(
     narrative = extract_clean_narrative(html, form_type)
     cleaned_full = strip_html_to_text(html)
     backlog_rpo_text = extract_backlog_rpo_paragraphs(cleaned_full)
+    reporting_currency = get_reporting_currency(ticker, conn=conn)
+    backlog_rpo_points = extract_backlog_rpo_points(
+        cleaned_full, reporting_currency=reporting_currency
+    )
     accession = str(
         _filing_field(filing, "accession_no", "accession_number") or ""
     )
@@ -509,6 +745,7 @@ def fetch_latest_annual_filing(
         "narrative_text": narrative,
         "text": narrative,
         "backlog_rpo_text": backlog_rpo_text,
+        "backlog_rpo_points": backlog_rpo_points,
     }
 
 

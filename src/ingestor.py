@@ -2043,6 +2043,57 @@ def _fx_series(currency: str, earliest: date | None = None) -> tuple[list[date],
     return None
 
 
+def fx_rate_to_usd(
+    currency: str,
+    period_end: str | date | None = None,
+    earliest: date | None = None,
+) -> float | None:
+    """Resolve a currency-to-USD FX rate from the existing yfinance FX pipeline.
+
+    Uses period-end historical rate (never divides by adr_ratio). Returns None
+    when the currency is unsupported/unavailable so callers display N/A rather
+    than fabricating a value.
+    """
+    currency = str(currency or "").strip().upper()
+    if not currency:
+        return None
+    if currency == "USD":
+        return 1.0
+    end_date = _as_date(period_end) if period_end is not None else None
+    series = _fx_series(currency, earliest or end_date)
+    if series is None:
+        return None
+    dates, values, _pair = series
+    if not dates:
+        return None
+    if end_date is None:
+        last_series_value = values[-1] if values else None
+        return float(last_series_value) if last_series_value is not None else None
+    candidates = [
+        (idx_date, value) for idx_date, value in zip(dates, values)
+        if idx_date is not None and idx_date <= end_date and value is not None
+    ]
+    if candidates:
+        return float(candidates[-1][1])
+    return None
+
+
+def convert_narrative_amount_to_usd(
+    amount: float | int | str | None,
+    currency: str,
+    period_end: str | date | None = None,
+) -> float | None:
+    """Convert a narrative amount using the existing FX rate pipeline."""
+    try:
+        number = float(amount)
+    except (TypeError, ValueError):
+        return None
+    rate = fx_rate_to_usd(currency, period_end=period_end)
+    if rate is None or rate <= 0:
+        return None
+    return number * rate
+
+
 def _build_fx_rates(raw_facts: Sequence[RawFact]) -> tuple[list[FxRate], list[str]]:
     """สร้าง FxRate ต่อ (currency, period_end) — average สำหรับ IS/CF, end สำหรับ BS"""
     wanted: dict[tuple[str, date], tuple[date | None, date]] = {}
