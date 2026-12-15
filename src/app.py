@@ -80,7 +80,11 @@ from src.calc_engine import (
     value_all,
     value_stock,
 )
-from src.canonical import detect_split_events, split_factor_for_year  # noqa: E402
+from src.canonical import (  # noqa: E402
+    detect_split_events,
+    geography_member_level,
+    split_factor_for_year,
+)
 from src.database import (  # noqa: E402
     DEFAULT_DB_PATH,
     delete_ai_analysis,
@@ -4668,11 +4672,261 @@ def build_geographical_revenue_choropleth(map_data: list[dict]):
     return fig
 
 
+OTHER_COUNTRIES_RESIDUAL_LABEL = "Other Countries (Unallocated)"
+
+
+def _geo_residual_is_other_label(name: str) -> bool:
+    lowered = str(name or "").strip().lower()
+    return any(token in lowered for token in
+               ("other", "unallocated", "elimination", "consolidat"))
+
+
+def _geo_residual_is_individual_country(name: str) -> bool:
+    label = str(name or "").strip()
+    if not label or _geo_residual_is_other_label(label):
+        return False
+    try:
+        return geography_member_level(label) == "country"
+    except Exception:
+        return False
+
+
+def _consolidated_revenue_map(conn, ticker: str) -> dict:
+    """Return annual consolidated SEC revenue in USD keyed by period/year."""
+    ticker = str(ticker or "").strip().upper()
+    by_end: dict[str, float] = {}
+    by_year: dict[int, float] = {}
+    if conn is None or not ticker:
+        return {"by_end": by_end, "by_year": by_year}
+    try:
+        rows = conn.execute(
+            "SELECT period_end_date, fiscal_year, value_usd"
+            " FROM canonical_financials WHERE UPPER(ticker)=?"
+            " AND statement_type='IS' AND line_item='revenue'"
+            " AND period_type='Y' AND value_usd IS NOT NULL"
+            " ORDER BY period_end_date ASC",
+            (ticker,),
+        ).fetchall()
+    except Exception:
+        return {"by_end": by_end, "by_year": by_year}
+    for row in rows:
+        try:
+            value = float(row["value_usd"] if hasattr(row, "keys") else row[2])
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(value) or value <= 0:
+            continue
+        end = str(row["period_end_date"] if hasattr(row, "keys") else row[0] or "")[:10]
+        if end:
+            by_end[end] = value
+        try:
+            fy_raw = row["fiscal_year"] if hasattr(row, "keys") else row[1]
+            if fy_raw is not None:
+                by_year[int(fy_raw)] = value
+        except (TypeError, ValueError):
+            pass
+    return {"by_end": by_end, "by_year": by_year}
+
+
+def reconcile_geographical_revenue_with_total(
+    data: dict | None,
+    ticker: str | None = None,
+    conn=None,
+    revenue_by_period: dict | None = None,
+) -> dict:
+    """Append 'Other Countries (Unallocated)' when disclosed countries <95%.
+
+    Compares the sum of disclosed geographical revenue rows for each fiscal
+    year with SEC Consolidated Revenue from canonical_financials. Latest %
+    Mix is recomputed against total reconciled revenue. The residual row is
+    deliberately an Other/Unallocated label so map markers skip it.
+    """
+    if not isinstance(data, dict) or not data.get("has_data", True):
+        return data or {}
+    source_rows = data.get("rows") or []
+    if not isinstance(source_rows, list) or not source_rows:
+        return data
+
+    rows = []
+    for raw_row in source_rows:
+        if not isinstance(raw_row, dict):
+            continue
+        row = dict(raw_row)
+        row_name = str(row.get("segment_name") or "")
+        if row_name.strip() == OTHER_COUNTRIES_RESIDUAL_LABEL:
+            continue
+        if _geo_residual_is_other_label(row_name):
+            pass
+        row_values = row.get("values_usd_millions")
+        row["values_usd_millions"] = dict(row_values) if isinstance(row_values, dict) else {}
+        rows.append(row)
+    if not rows:
+        return data
+
+    periods: list[str] = []
+    raw_periods = data.get("periods")
+    if isinstance(raw_periods, (list, tuple)):
+        periods = [str(period) for period in raw_periods]
+    if not periods:
+        values_frame = data.get("values_usd_millions")
+        if isinstance(values_frame, pd.DataFrame) and not values_frame.empty:
+            periods = [str(period) for period in values_frame.index]
+    if not periods:
+        period_set = set()
+        for row in rows:
+            period_set.update(str(period) for period in row["values_usd_millions"].keys())
+        periods = sorted(period_set)
+    if not periods:
+        return data
+    latest_period = str(data.get("latest_period") or periods[-1])
+    if latest_period not in periods:
+        latest_period = periods[-1]
+
+    if revenue_by_period is not None and isinstance(revenue_by_period, dict):
+        if isinstance(revenue_by_period.get("by_end"), dict):
+            revenue_map = {
+                "by_end": {
+                    str(key)[:10]: float(value)
+                    for key, value in revenue_by_period.get("by_end", {}).items()
+                    if value is not None
+                },
+                "by_year": dict(revenue_by_period.get("by_year") or {}),
+            }
+        else:
+            by_end = {}
+            by_year = {}
+            for key, value in revenue_by_period.items():
+                if value is None:
+                    continue
+                try:
+                    numeric = float(value)
+                except (TypeError, ValueError):
+                    continue
+                end_key = str(key)[:10]
+                by_end[end_key] = numeric
+                year_match = re.search(r"((?:19|20)\d{2})", end_key)
+                if year_match:
+                    by_year[int(year_match.group(1))] = numeric
+            revenue_map = {"by_end": by_end, "by_year": by_year}
+    else:
+        revenue_map = _consolidated_revenue_map(conn, str(ticker or data.get("ticker") or ""))
+
+    def _consolidated_millions(period: str) -> float | None:
+        end_value = (revenue_map.get("by_end") or {}).get(period[:10])
+        if end_value is not None:
+            return float(end_value) / 1_000_000.0
+        year_match = re.search(r"((?:19|20)\d{2})", period)
+        if year_match:
+            year_value = (revenue_map.get("by_year") or {}).get(int(year_match.group(1)))
+            if year_value is not None:
+                try:
+                    return float(year_value) / 1_000_000.0
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    residual_by_period: dict[str, float] = {}
+    for period in periods:
+        disclosed_sum_m = 0.0
+        has_disclosed_country = False
+        for row in rows:
+            value = row["values_usd_millions"].get(period)
+            if value is None:
+                continue
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError):
+                continue
+            if numeric <= 0:
+                continue
+            disclosed_sum_m += numeric
+            if _geo_residual_is_individual_country(str(row.get("segment_name") or "")):
+                has_disclosed_country = True
+        if disclosed_sum_m <= 0 or not has_disclosed_country:
+            continue
+        consolidated_m = _consolidated_millions(period)
+        if consolidated_m is None or consolidated_m <= 0:
+            continue
+        if disclosed_sum_m < 0.95 * consolidated_m:
+            residual_m = consolidated_m - disclosed_sum_m
+            if residual_m > 0:
+                residual_by_period[period] = residual_m
+
+    for row in rows:
+        latest_value = row["values_usd_millions"].get(latest_period)
+        if latest_value is None:
+            row["latest_share_pct"] = row.get("latest_share_pct")
+        else:
+            row["latest_share_pct"] = row.get("latest_share_pct")
+
+    if not residual_by_period:
+        data["rows"] = rows
+        return data
+
+    residual_values = {
+        period: residual_by_period.get(period) for period in periods
+    }
+    residual_row = {
+        "segment_name": OTHER_COUNTRIES_RESIDUAL_LABEL,
+        "region": OTHER_COUNTRIES_RESIDUAL_LABEL,
+        "values_usd_millions": residual_values,
+        "latest_revenue_usd_millions": residual_values.get(latest_period),
+        "latest_share_pct": None,
+        "yoy_pct": None,
+        "is_residual": True,
+    }
+    prior_period = periods[-2] if len(periods) >= 2 else None
+    if (prior_period is not None
+            and residual_values.get(latest_period) is not None
+            and residual_values.get(prior_period) not in (None, 0)):
+        residual_row["yoy_pct"] = (
+            (float(residual_values[latest_period])
+             / float(residual_values[prior_period]) - 1.0) * 100.0
+        )
+    rows.append(residual_row)
+
+    latest_total = 0.0
+    for row in rows:
+        latest_value = row["values_usd_millions"].get(latest_period)
+        if latest_value is not None:
+            try:
+                latest_total += float(latest_value)
+            except (TypeError, ValueError):
+                pass
+    for row in rows:
+        latest_value = row["values_usd_millions"].get(latest_period)
+        if latest_value is not None and latest_total > 0:
+            row["latest_share_pct"] = float(latest_value) / latest_total * 100.0
+        else:
+            row["latest_share_pct"] = None
+
+    region_names = [
+        str(row.get("segment_name") or row.get("region") or "").strip()
+        for row in rows
+    ]
+    data["regions"] = [name for name in region_names if name]
+    data["rows"] = rows
+    data["periods"] = periods
+    data["latest_period"] = latest_period
+    data["values_usd_millions"] = pd.DataFrame(
+        {
+            str(row.get("segment_name") or ""): [
+                row["values_usd_millions"].get(period) for period in periods
+            ]
+            for row in rows
+        },
+        index=periods,
+    )
+    data["values_usd_millions"].index.name = "period_end"
+    return data
+
+
 def load_geographical_revenue(ticker: str, years: int = 5) -> dict:
     """Load annual geographical revenue breakdown (USD Millions, mix, YoY)."""
     conn = get_connection()
     try:
-        return compute_geographical_revenue(conn, ticker, years=years)
+        data = compute_geographical_revenue(conn, ticker, years=years)
+        return reconcile_geographical_revenue_with_total(data, ticker, conn=conn)
     finally:
         conn.close()
 
@@ -4680,6 +4934,20 @@ def load_geographical_revenue(ticker: str, years: int = 5) -> dict:
 def render_geographical_revenue(ticker: str) -> None:
     st.markdown("### 4. โครงสร้างรายได้แยกตามภูมิภาค (Geographical Revenue)")
     data = load_geographical_revenue(ticker, years=5)
+    if data and not any(
+        str(row.get("segment_name") or "") == OTHER_COUNTRIES_RESIDUAL_LABEL
+        for row in (data.get("rows") or [])
+    ):
+        try:
+            conn = get_connection()
+            try:
+                data = reconcile_geographical_revenue_with_total(
+                    data, ticker, conn=conn
+                )
+            finally:
+                conn.close()
+        except Exception:
+            pass
     if not data.get("has_data") or not data.get("periods"):
         st.info("SEC ไม่ได้เปิดเผยข้อมูล Geographical Revenue สำหรับหุ้นนี้")
         return
@@ -4744,6 +5012,17 @@ def render_geographical_revenue(ticker: str) -> None:
         ),
     )
     st.plotly_chart(fig, use_container_width=True)
+
+    has_residual_row = any(
+        str(row.get("segment_name") or "") == OTHER_COUNTRIES_RESIDUAL_LABEL
+        for row in (data.get("rows") or [])
+    )
+    if has_residual_row:
+        st.caption(
+            "Other Countries (Unallocated) = Consolidated Revenue − "
+            "Sum(Disclosed Countries); Latest % Mix คำนวณจากรายได้รวมที่ reconcile แล้ว "
+            "· ไม่แสดงบนแผนที่ประเทศ"
+        )
 
     # 3) Breakdown Table — historical annual USD Millions/mix/YoY.
     latest_period = str(data.get("latest_period") or periods[-1])

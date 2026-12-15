@@ -5416,6 +5416,94 @@ def main() -> int:
           and "ไม่สามารถประเมินโซนราคาได้" not in " ".join(val_infos),
           str((val_metric_map, val_caption_text[-400:], val_infos)))
 
+    geo_mem = sqlite3.connect(":memory:")
+    geo_mem.row_factory = sqlite3.Row
+    geo_mem.executescript("""
+        CREATE TABLE canonical_financials (
+            ticker TEXT, statement_type TEXT, line_item TEXT,
+            period_type TEXT, period_end_date TEXT,
+            fiscal_year INTEGER, value_usd REAL
+        );
+        INSERT INTO canonical_financials VALUES
+            ('PMGEO','IS','revenue','Y','2025-12-31',2025,40000000000.0);
+    """)
+    japan_only_geo = {
+        "has_data": True, "ticker": "PMGEO",
+        "periods": ["2025-12-31"], "latest_period": "2025-12-31",
+        "regions": ["Japan"],
+        "rows": [{
+            "segment_name": "Japan", "region": "Japan",
+            "values_usd_millions": {"2025-12-31": 4200.0},
+            "latest_revenue_usd_millions": 4200.0,
+            "latest_share_pct": 100.0, "yoy_pct": None,
+        }],
+        "values_usd_millions": pd.DataFrame(
+            {"Japan": [4200.0]}, index=["2025-12-31"]
+        ),
+        "adjustments_eliminations": [],
+    }
+    reconciled_geo = app.reconcile_geographical_revenue_with_total(
+        japan_only_geo, "PMGEO",
+        revenue_by_period={"2025-12-31": 40_000_000_000.0},
+    )
+    recon_rows = {str(row.get("segment_name")): row for row in reconciled_geo["rows"]}
+    check("Section 4 residual: Japan-only 4,200M vs 40,000M → Other Countries 35,800M, Japan 10.50%",
+          "Other Countries (Unallocated)" in recon_rows
+          and abs(float(recon_rows["Other Countries (Unallocated)"]["latest_revenue_usd_millions"]) - 35_800.0) < 1e-6
+          and abs(float(recon_rows["Japan"]["latest_share_pct"]) - 10.50) < 1e-6
+          and abs(float(recon_rows["Other Countries (Unallocated)"]["latest_share_pct"]) - 89.50) < 1e-6
+          and list(reconciled_geo["values_usd_millions"].columns)
+              == ["Japan", "Other Countries (Unallocated)"],
+          str(recon_rows))
+    geo_ui_md, geo_ui_cap, geo_ui_figs, geo_ui_frames = [], [], [], []
+    orig_geo_get_conn = app.get_connection
+    orig_geo_loader = app.load_geographical_revenue
+    app.get_connection = lambda: geo_mem
+    app.load_geographical_revenue = lambda ticker, years=5: japan_only_geo
+    try:
+        with (
+            mock.patch.object(
+                app.st, "markdown",
+                side_effect=lambda *a, **k: geo_ui_md.append(" ".join(str(x) for x in a))),
+            mock.patch.object(
+                app.st, "caption",
+                side_effect=lambda *a, **k: geo_ui_cap.append(" ".join(str(x) for x in a))),
+            mock.patch.object(
+                app.st, "plotly_chart",
+                side_effect=lambda fig, **k: geo_ui_figs.append(fig)),
+            mock.patch.object(
+                app.st, "dataframe",
+                side_effect=lambda frame, **k: geo_ui_frames.append(frame)),
+            mock.patch.object(app.st, "info"),
+        ):
+            app.render_geographical_revenue("PMGEO")
+    finally:
+        app.get_connection = orig_geo_get_conn
+        app.load_geographical_revenue = orig_geo_loader
+        geo_mem.close()
+    geo_ui_table = geo_ui_frames[0] if geo_ui_frames else None
+    geo_ui_table_map = (
+        {str(row["ภูมิภาค / ประเทศ"]): row for _, row in geo_ui_table.iterrows()}
+        if geo_ui_table is not None else {}
+    )
+    geo_ui_map_locations = []
+    geo_ui_bar_names = []
+    if len(geo_ui_figs) >= 2:
+        map_trace = geo_ui_figs[0].data[0] if geo_ui_figs[0].data else None
+        if map_trace is not None and getattr(map_trace, "locations", None) is not None:
+            geo_ui_map_locations = list(map_trace.locations)
+        geo_ui_bar_names = [trace.name for trace in geo_ui_figs[1].data]
+    check("Section 4 UI: residual row rendered in chart/table, excluded from choropleth, share 10.50%",
+          geo_ui_table is not None
+          and geo_ui_table_map.get("Japan", {}).get("Latest % Mix") == "10.50%"
+          and geo_ui_table_map.get("Other Countries (Unallocated)", {}).get("Revenue (USD Millions)") == "35,800.00"
+          and geo_ui_table_map.get("Other Countries (Unallocated)", {}).get("Latest % Mix") == "89.50%"
+          and "Other Countries (Unallocated)" in geo_ui_bar_names
+          and "JPN" in geo_ui_map_locations
+          and "Other Countries (Unallocated)" not in geo_ui_map_locations
+          and any("Other Countries (Unallocated)" in text for text in geo_ui_cap),
+          str((geo_ui_table_map, geo_ui_bar_names, geo_ui_map_locations, geo_ui_cap)))
+
     print("\n=== RESULT ===")
     if failures:
         print(f"FAILED — {len(failures)}/{checks} checks ล้มเหลว")
