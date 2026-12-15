@@ -6727,6 +6727,20 @@ def render_export_pdf_tab(ticker: str) -> None:
         )
 
 
+FINANCIAL_CHART_TYPE_KEYS = (
+    "chart_type_fin_IS", "chart_type_fin_BS",
+    "chart_type_fin_CF", "chart_type_fin_DIV",
+)
+
+
+def _sync_financial_chart_type(source_key: str) -> None:
+    value = st.session_state.get(source_key, "กราฟแท่ง")
+    st.session_state["chart_type_global"] = value
+    for key in FINANCIAL_CHART_TYPE_KEYS:
+        if key != source_key:
+            st.session_state[key] = value
+
+
 def render_stock_analysis() -> None:
     st.title("Stock Analysis")
 
@@ -6917,26 +6931,46 @@ def render_stock_analysis() -> None:
         render_price_chart(ticker)
 
     with tab_financials:
-        render_compact_company_identity(ticker, badges["company_name"], badges["capital_model"])
-        chart_type = st.selectbox(
-            "ประเภทกราฟ",
-            options=["กราฟเส้น", "กราฟแท่ง"],
-            index=1,
-            key="chart_type_global",
-        )
+        # Sub-menu bar sits first: directly beneath the main top navigation
+        # and ABOVE the stock logo / company header.
         fin_is_tab, fin_bs_tab, fin_cf_tab, fin_div_tab = st.tabs([
             "งบกำไรขาดทุน",
             "งบดุล",
             "งบกระแสเงินสด",
             "Dividends + Buybacks vs FCF",
         ])
+
+        def _render_financial_subtab_header(tab_key: str) -> str:
+            # Shared header + chart selector rendered INSIDE the active
+            # sub-menu panel, below the sub-menu bar and above its content.
+            render_compact_company_identity(
+                ticker, badges["company_name"], badges["capital_model"]
+            )
+            st.session_state.setdefault("chart_type_global", "กราฟแท่ง")
+            widget_key = f"chart_type_fin_{tab_key}"
+            st.session_state.setdefault(
+                widget_key, st.session_state["chart_type_global"]
+            )
+            return st.selectbox(
+                "ประเภทกราฟ",
+                options=["กราฟเส้น", "กราฟแท่ง"],
+                index=1,
+                key=widget_key,
+                on_change=_sync_financial_chart_type,
+                args=(widget_key,),
+            )
+
         with fin_is_tab:
+            chart_type = _render_financial_subtab_header("IS")
             render_statement_pair(ticker, "IS", "งบกำไรขาดทุน", chart_type)
         with fin_bs_tab:
+            chart_type = _render_financial_subtab_header("BS")
             render_statement_pair(ticker, "BS", "งบดุล", chart_type)
         with fin_cf_tab:
+            chart_type = _render_financial_subtab_header("CF")
             render_statement_pair(ticker, "CF", "งบกระแสเงินสด", chart_type)
         with fin_div_tab:
+            chart_type = _render_financial_subtab_header("DIV")
             render_dividends_buybacks_vs_fcf(ticker, chart_type)
 
     with tab_revenue:

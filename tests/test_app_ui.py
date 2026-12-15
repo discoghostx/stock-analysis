@@ -1560,6 +1560,31 @@ def main() -> int:
               and 'render_net_income_bridge(ticker, view="annual"' in pair_source
               and 'render_supplemental_non_gaap(ticker, view="annual"' in pair_source,
               "financial sub-tab mapping")
+        check("งบการเงิน: 4 sub-menu bar above stock logo/header + beneath main nav",
+              app_source.index('tab_overview, tab_financials') <
+              app_source.index("with tab_financials:")
+              and fin_section.index("st.tabs([")
+              < fin_section.index("def _render_financial_subtab_header(")
+              < fin_section.index("render_compact_company_identity(")
+              < fin_section.index('with fin_is_tab:')
+              and fin_section.index("render_compact_company_identity(")
+              < fin_section.index('render_statement_pair(ticker, "IS", "งบกำไรขาดทุน", chart_type)')
+              and fin_section.index("render_compact_company_identity(")
+              < fin_section.index('render_statement_pair(ticker, "BS", "งบดุล", chart_type)')
+              and fin_section.index("render_compact_company_identity(")
+              < fin_section.index('render_statement_pair(ticker, "CF", "งบกระแสเงินสด", chart_type)')
+              and fin_section.index("render_compact_company_identity(")
+              < fin_section.index("render_dividends_buybacks_vs_fcf(ticker, chart_type)")
+              and fin_section.count('_render_financial_subtab_header("') == 4
+              and fin_section.index('chart_type = _render_financial_subtab_header("IS")')
+              < fin_section.index('render_statement_pair(ticker, "IS"')
+              and fin_section.index('chart_type = _render_financial_subtab_header("BS")')
+              < fin_section.index('render_statement_pair(ticker, "BS"')
+              and fin_section.index('chart_type = _render_financial_subtab_header("CF")')
+              < fin_section.index('render_statement_pair(ticker, "CF"')
+              and fin_section.index('chart_type = _render_financial_subtab_header("DIV")')
+              < fin_section.index("render_dividends_buybacks_vs_fcf(ticker, chart_type)"),
+              "submenu/header order")
         check("Overview: เนื้อหาถึงกราฟราคาในแท็บแรก",
               "ภาพรวมหุ้น (Overview)" in " ".join(
                   str(item.value) for item in at.markdown)
@@ -2270,11 +2295,13 @@ def main() -> int:
                       for item in at.expander),
               str([getattr(item, "label", "") for item in at.expander]))
         check("Stock Analysis: annual/quarterly range controls อยู่ในหัวข้อ",
-              [item.label for item in at.selectbox[:8]] ==
-              ["Ticker ใน DB", "ประเภทกราฟ", "งบรายปี (Annual)", "งบรายไตรมาส (Quarterly)",
-               "งบรายปี (Annual)", "งบรายไตรมาส (Quarterly)",
-               "งบรายปี (Annual)", "งบรายไตรมาส (Quarterly)"],
-              str([item.label for item in at.selectbox[:8]]))
+              [item.label for item in at.selectbox[:11]] ==
+              ["Ticker ใน DB",
+               "ประเภทกราฟ", "งบรายปี (Annual)", "งบรายไตรมาส (Quarterly)",
+               "ประเภทกราฟ", "งบรายปี (Annual)", "งบรายไตรมาส (Quarterly)",
+               "ประเภทกราฟ", "งบรายปี (Annual)", "งบรายไตรมาส (Quarterly)",
+               "ประเภทกราฟ"],
+              str([item.label for item in at.selectbox[:11]]))
         metric_labels = [item.label for item in at.metric]
         markdown_after_valuation = [str(item.value) for item in at.markdown]
         check("Stock Analysis: การ์ดตลาด Yahoo 4 ใบก่อนกราฟ",
@@ -2645,8 +2672,8 @@ def main() -> int:
 
         at.selectbox[2].set_value("5 ปี").run()
         check("sync ช่วงเวลารายปีทั้ง 3 งบ",
-              [at.selectbox[index].value for index in (2, 4, 6)] == ["5 ปี"] * 3,
-              str([at.selectbox[index].value for index in (2, 4, 6)]))
+              [at.selectbox[index].value for index in (2, 5, 8)] == ["5 ปี"] * 3,
+              str([at.selectbox[index].value for index in (2, 5, 8)]))
 
         at.selectbox[0].set_value("JPM").run()
         check("เลือก JPM: ไม่มี exception", len(at.exception) == 0, str(list(at.exception)))
