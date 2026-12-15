@@ -1565,7 +1565,7 @@ def main() -> int:
           and detected_ollama["model"] == "google/gemma-4-12b-qat"
           and detected_offline is None,
           str((detected_ollama, detected_offline)))
-    # Grammar schema + max_tokens 3000 + Qwen /no_think + HTTP 400 fallback.
+    # Grammar schema + max_tokens 2500 + Qwen /no_think + HTTP 400 fallback.
     schema_posts = []
     valid_schema_content = "<think>reasoning</think>```json\n" + json.dumps({
         "Hyperion": ["ชิป AI accelerator", "ใช้ในศูนย์ข้อมูล", "สำหรับเวิร์กโหลด AI"],
@@ -1595,10 +1595,12 @@ def main() -> int:
     schema_payload = schema_posts[0][1] if schema_posts else {}
     schema_spec = schema_payload.get("response_format", {}).get("json_schema", {})
     schema_props = schema_spec.get("schema", {}).get("properties", {})
-    check("Structured Outputs: dynamic strict JSON schema + max_tokens 3000 + Qwen /no_think",
+    check("Structured Outputs: dynamic strict JSON schema + max_tokens 2500 + Qwen /no_think",
           schema_result.get("ok")
-          and schema_payload.get("max_tokens") == 3000
+          and schema_payload.get("max_tokens") == 2500
           and schema_payload.get("temperature") == 0.1
+          and schema_payload.get("reasoning_effort") == "none"
+          and schema_payload.get("chat_template_kwargs", {}).get("enable_thinking") is False
           and schema_payload.get("response_format", {}).get("type") == "json_schema"
           and schema_spec.get("name") == "product_summary"
           and schema_spec.get("strict") is True
@@ -1625,14 +1627,14 @@ def main() -> int:
                            side_effect=fake_400_then_ok):
         call_local_llm_text = product_summary.call_local_llm(
             "prompt", "http://localhost:1234/v1", "qwen/qwen3.5-9b",
-            max_tokens=3000,
+            max_tokens=2500,
             response_format=product_summary.build_product_summary_response_format(categories),
         )
     check("Structured Outputs: HTTP 400 json_schema unsupported falls back without response_format",
           len(fallback_posts) == 2
           and "response_format" in fallback_posts[0]
           and "response_format" not in fallback_posts[1]
-          and fallback_posts[1].get("max_tokens") == 3000
+          and fallback_posts[1].get("max_tokens") == 2500
           and "Hyperion" in call_local_llm_text,
           str((len(fallback_posts), [list(p) for p in fallback_posts])))
     # Parsing hardening: fences, think (closed/unclosed), nested wrapper, case/space keys.
@@ -1750,6 +1752,232 @@ def main() -> int:
           and len(twice_result.get("attempts", [])) == 2,
           str(twice_result))
 
+    # Markdown '### Category' + '- bullet' fallback + trailing comma repair.
+    tagged_raw = (
+        "<think>heading mode</think>\n"
+        "### Hyperion\n"
+        "- ชิป AI accelerator\n"
+        "- ใช้ในศูนย์ข้อมูล\n"
+        "### TOMAHAWK\n"
+        "- สวิตช์ Ethernet\n"
+        "### Semiconductor Solutions\n"
+        "- กลุ่มชิปและสวิตช์\n"
+    )
+    parsed_tagged = product_summary._parse_summary_json(
+        tagged_raw, parse_categories
+    )
+    trailing_comma_raw = (
+        '{"Hyperion": ["ชิป",], "TOMAHAWK": ["สวิตช์",], '
+        '"Semiconductor Solutions": ["กลุ่มชิป",],}'
+    )
+    parsed_trailing = product_summary.parse_summary_json(
+        trailing_comma_raw, parse_categories
+    )
+    check("JSON parsing: Markdown ### Category + - bullet fallback and trailing commas",
+          parsed_tagged.get("PRODUCT_SERVICE", {}).get("Hyperion")
+          == ["ชิป AI accelerator", "ใช้ในศูนย์ข้อมูล"]
+          and parsed_tagged.get("PRODUCT_SERVICE", {}).get("Tomahawk")
+          == ["สวิตช์ Ethernet"]
+          and parsed_tagged.get("SEGMENT", {}).get("Semiconductor Solutions")
+          == ["กลุ่มชิปและสวิตช์"]
+          and parsed_trailing.get("PRODUCT_SERVICE", {}).get("Hyperion")
+          == ["ชิป"]
+          and parsed_trailing.get("SEGMENT", {}).get("Semiconductor Solutions")
+          == ["กลุ่มชิป"],
+          str((parsed_tagged, parsed_trailing)))
+
+    # Forced gemma fallback headless: unload qwen -> load gemma -> retry -> cleanup.
+    fb_calls, fb_gc = [], []
+    fb_posts = []
+    def fake_fb_run(cmd, **kwargs):
+        fb_calls.append((list(cmd), dict(kwargs)))
+        return types.SimpleNamespace(returncode=0)
+    def fake_fb_post(url, **kwargs):
+        payload = kwargs.get("json") or {}
+        fb_posts.append(payload)
+        if len(fb_posts) == 1:
+            return FakeHttpResponse({
+                "choices": [{"message": {"content": "not valid json"}}]
+            })
+        return FakeHttpResponse({
+            "choices": [{"message": {"content": json.dumps({
+                "Hyperion": ["ชิป AI accelerator", "ใช้ในศูนย์ข้อมูล", "สำหรับ AI"],
+                "Tomahawk": ["สวิตช์ Ethernet", "ศูนย์ข้อมูล", "แบนด์วิดธ์สูง"],
+                "Semiconductor Solutions": ["ชิปและสวิตช์", "Hyperion", "Tomahawk"],
+                "Infrastructure Software": ["VMware Cloud Foundation",
+                                             "ซอฟต์แวร์เมนเฟรม",
+                                             "โซลูชันโครงสร้างพื้นฐาน"],
+            }, ensure_ascii=False)}}]
+        })
+    with tempfile.TemporaryDirectory() as tmp:
+        fb_cache = Path(tmp) / "fb_cache.json"
+        with (
+            mock.patch.object(product_summary, "get_revenue_segment_categories",
+                              return_value=categories),
+            mock.patch.object(product_summary.subprocess, "run",
+                              side_effect=fake_fb_run),
+            mock.patch.object(product_summary.requests, "get",
+                              side_effect=ConnectionError("not running")),
+            mock.patch.object(product_summary.requests, "post",
+                              side_effect=fake_fb_post),
+            mock.patch.object(product_summary.gc, "collect",
+                              side_effect=lambda: fb_gc.append(1)),
+        ):
+            fb_result = product_summary.generate_product_description(
+                "AVGO", cache_path=fb_cache,
+                filing={
+                    "ticker": "AVGO", "form_type": "10-K",
+                    "accession_number": "FB-GEMMA",
+                    "filing_date": "2025-12-18",
+                    "narrative_text": "Broadcom designs AI accelerators and switches.",
+                },
+                force=True,
+            )
+    fb_cmds = [cmd for cmd, _ in fb_calls]
+    check("True gemma fallback: unload qwen -> load gemma --gpu max --context 9600 -y, cleanup intact",
+          fb_result.get("ok")
+          and fb_result.get("fallback_used") is True
+          and fb_result["record"]["model"] == "google/gemma-4-12b-qat"
+          and [p.get("model") for p in fb_posts]
+          == ["qwen/qwen3.5-9b", "google/gemma-4-12b-qat"]
+          and ["lms", "unload", "--all"] in fb_cmds
+          and ["lms", "load", "google/gemma-4-12b-qat", "--gpu", "max",
+               "--context-length", "9600", "-y"] in fb_cmds
+          and fb_cmds.index(["lms", "unload", "--all"])
+              < fb_cmds.index(["lms", "load", "google/gemma-4-12b-qat",
+                               "--gpu", "max", "--context-length", "9600", "-y"])
+          and sum(1 for cmd in fb_cmds
+                  if cmd == ["lms", "load", "qwen/qwen3.5-9b", "--gpu", "max",
+                             "--context-length", "9600", "-y"]) == 1
+          and fb_cmds[-2:] == [["lms", "unload", "--all"],
+                               ["lms", "server", "stop"]]
+          and len(fb_gc) == 1,
+          str((fb_result, fb_cmds, [p.get("model") for p in fb_posts])))
+
+    # Progress callback emissions (15 -> 40 -> 70 -> 90 -> 100 and 75 retry).
+    def fake_progress_post_ok(url, **kwargs):
+        return FakeHttpResponse({
+            "choices": [{"message": {"content": json.dumps({
+                "Hyperion": ["ชิป", "ศูนย์ข้อมูล", "AI"],
+                "Tomahawk": ["สวิตช์", "เครือข่าย", "ศูนย์ข้อมูล"],
+                "Semiconductor Solutions": ["ชิป", "สวิตช์", "กลุ่มผลิตภัณฑ์"],
+                "Infrastructure Software": ["VMware", "ซอฟต์แวร์", "บริการ"],
+            }, ensure_ascii=False)}}]
+        })
+    progress_events = []
+    with tempfile.TemporaryDirectory() as tmp:
+        with (
+            mock.patch.object(product_summary, "get_revenue_segment_categories",
+                              return_value=categories),
+            mock.patch.object(product_summary.requests, "post",
+                              side_effect=fake_progress_post_ok),
+            mock.patch.object(product_summary.subprocess, "run",
+                              side_effect=lambda cmd, **kw: types.SimpleNamespace(returncode=0)),
+        ):
+            progress_result = product_summary.generate_product_description(
+                "AVGO", cache_path=Path(tmp) / "prog.json",
+                filing={
+                    "ticker": "AVGO", "form_type": "10-K",
+                    "accession_number": "PROG-OK",
+                    "filing_date": "2025-12-18",
+                    "narrative_text": "Broadcom products.",
+                },
+                llm_info={
+                    "provider": "lmstudio",
+                    "base_url": "http://localhost:1234/v1",
+                    "model": "qwen/qwen3.5-9b",
+                },
+                force=True,
+                progress_callback=lambda p, label: progress_events.append((p, label)),
+            )
+    check("Progress callback: 15 -> 40 -> 70 -> 90 -> 100 with exact step labels",
+          progress_result.get("ok")
+          and [p for p, _ in progress_events] == [15, 40, 70, 90, 100]
+          and [label for _, label in progress_events] == [
+              product_summary.PROGRESS_15,
+              product_summary.PROGRESS_40,
+              product_summary.PROGRESS_70,
+              product_summary.PROGRESS_90,
+              product_summary.PROGRESS_100,
+          ],
+          str(progress_events))
+    retry_events = []
+    retry_progress_posts = []
+    def fake_progress_retry_post(url, **kwargs):
+        retry_progress_posts.append(kwargs.get("json") or {})
+        if len(retry_progress_posts) == 1:
+            return FakeHttpResponse({"choices": [{"message": {"content": "bad json"}}]})
+        return fake_progress_post_ok(url, **kwargs)
+    with tempfile.TemporaryDirectory() as tmp:
+        with (
+            mock.patch.object(product_summary, "get_revenue_segment_categories",
+                              return_value=categories),
+            mock.patch.object(product_summary.requests, "post",
+                              side_effect=fake_progress_retry_post),
+            mock.patch.object(product_summary.subprocess, "run",
+                              side_effect=lambda cmd, **kw: types.SimpleNamespace(returncode=0)),
+        ):
+            retry_progress_result = product_summary.generate_product_description(
+                "AVGO", cache_path=Path(tmp) / "prog_retry.json",
+                filing={
+                    "ticker": "AVGO", "form_type": "10-K",
+                    "accession_number": "PROG-RETRY",
+                    "filing_date": "2025-12-18",
+                    "narrative_text": "Broadcom products.",
+                },
+                llm_info={
+                    "provider": "lmstudio",
+                    "base_url": "http://localhost:1234/v1",
+                    "model": "qwen/qwen3.5-9b",
+                },
+                force=True,
+                progress_callback=lambda p, label: retry_events.append((p, label)),
+            )
+    check("Progress callback retry: 70 -> 75 gemma fallback -> 90 -> 100",
+          retry_progress_result.get("ok")
+          and [p for p, _ in retry_events] == [15, 40, 70, 75, 90, 100]
+          and dict(retry_events)[75] == product_summary.PROGRESS_75,
+          str(retry_events))
+    fail_events = []
+    malformed_long = "not json " + ("Z" * 260)
+    with tempfile.TemporaryDirectory() as tmp:
+        with (
+            mock.patch.object(product_summary, "get_revenue_segment_categories",
+                              return_value=categories),
+            mock.patch.object(
+                product_summary.requests, "post",
+                side_effect=lambda url, **kw: FakeHttpResponse({
+                    "choices": [{"message": {"content": malformed_long}}]
+                }),
+            ),
+            mock.patch.object(product_summary.subprocess, "run",
+                              side_effect=lambda cmd, **kw: types.SimpleNamespace(returncode=0)),
+        ):
+            fail_progress_result = product_summary.generate_product_description(
+                "AVGO", cache_path=Path(tmp) / "prog_fail.json",
+                filing={
+                    "ticker": "AVGO", "form_type": "10-K",
+                    "accession_number": "PROG-FAIL",
+                    "filing_date": "2025-12-18",
+                    "narrative_text": "Broadcom products.",
+                },
+                llm_info={
+                    "provider": "lmstudio",
+                    "base_url": "http://localhost:1234/v1",
+                    "model": "qwen/qwen3.5-9b",
+                },
+                force=True,
+                progress_callback=lambda p, label: fail_events.append((p, label)),
+            )
+    check("Progress error path: 90 cleanup still emitted, no 100, raw snippet truncated 200",
+          fail_progress_result.get("ok") is False
+          and [p for p, _ in fail_events] == [15, 40, 70, 75, 90]
+          and dict(fail_events)[90] == product_summary.PROGRESS_90
+          and len(fail_progress_result.get("raw_snippet", "")) <= 200
+          and fail_progress_result.get("raw_snippet") in fail_progress_result.get("message", "")
+          and len(fail_progress_result.get("raw_snippet", "")) > 0,
+          str((fail_events, fail_progress_result)))
+
     sample_cache_record = {
         "ticker": "AVGO",
         "accession_number": "000AVGO-NEW",
@@ -1832,6 +2060,57 @@ def main() -> int:
                   for args in uncached_info for msg in args),
           str((uncached_buttons, uncached_info)))
 
+    app_source_layout = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
+    showcase_source = app_source_layout[
+        app_source_layout.index("def render_product_showcase("):
+        app_source_layout.index("SEGMENT_BAR_PALETTE = (")
+    ]
+    right_start = showcase_source.index("with right:")
+    right_block = showcase_source[right_start:]
+    check("Product descriptions rendered inside right_col directly beneath Revenue Mix table",
+          showcase_source.count("render_product_descriptions(ticker)") == 1
+          and right_block.index("st.dataframe(pd.DataFrame(table_rows), hide_index=True)")
+              < right_block.index("render_product_descriptions(ticker)")
+          and "with left:" in showcase_source,
+          showcase_source[:800])
+    ui_progress_calls, placeholder_empty_calls = [], []
+    placeholder_mock = mock.MagicMock()
+    placeholder_mock.empty.side_effect = lambda: placeholder_empty_calls.append(1)
+    def fake_ui_generate(ticker, progress_callback=None):
+        if progress_callback:
+            progress_callback(15, product_summary.PROGRESS_15)
+            progress_callback(90, product_summary.PROGRESS_90)
+        return {"ok": False, "message": "offline test", "error": "offline"}
+    with (
+        mock.patch.object(app, "load_latest_annual_filing_metadata",
+                          return_value={"accession_number": "UI-PROG",
+                                        "form_type": "10-K",
+                                        "filed_date": "2025-12-18"}),
+        mock.patch.object(product_summary, "load_cached_summary", return_value=None),
+        mock.patch.object(product_summary, "detect_local_llm", return_value=None),
+        mock.patch.object(
+            app, "_generate_product_description",
+            side_effect=fake_ui_generate),
+        mock.patch.object(
+            app.st, "button", side_effect=lambda *a, **k: True),
+        mock.patch.object(app.st, "empty", return_value=placeholder_mock),
+        mock.patch.object(
+            app.st, "progress",
+            side_effect=lambda pct, text=None: ui_progress_calls.append((pct, text))),
+        mock.patch.object(app.st, "markdown"),
+        mock.patch.object(app.st, "caption"),
+        mock.patch.object(app.st, "info"),
+    ):
+        app.render_product_descriptions("AVGO")
+    check("UI progress: st.progress + status caption beneath button, placeholder cleared in finally",
+          placeholder_mock.container.called
+          and (15, product_summary.PROGRESS_15) in ui_progress_calls
+          and (90, product_summary.PROGRESS_90) in ui_progress_calls
+          and placeholder_empty_calls
+          and "def _run_product_description_progress" in app_source_layout
+          and "progress_placeholder.empty()" in app_source_layout,
+          str((ui_progress_calls, placeholder_empty_calls)))
+
     headless_calls, headless_gc = [], []
     def fake_headless_run(cmd, **kwargs):
         headless_calls.append((list(cmd), dict(kwargs)))
@@ -1883,7 +2162,8 @@ def main() -> int:
                       for kw in ok_kwargs)
               and ok_posts
               and ok_posts[0]["temperature"] == 0.1
-              and ok_posts[0]["max_tokens"] == 3000
+              and ok_posts[0]["max_tokens"] == 2500
+              and ok_posts[0].get("reasoning_effort") == "none"
               and ok_posts[0].get("response_format", {}).get("type") == "json_schema"
               and "/no_think" in ok_posts[0]["messages"][1]["content"]
               and ok_posts[0].get("think") is False
@@ -2101,6 +2381,8 @@ def main() -> int:
             side_effect=lambda tickers, **kwargs: (
                 refresh_all_batch_calls.append((list(tickers), kwargs))
                 or {"ok": True, "processed": [], "skipped": [], "errors": []})),
+        mock.patch.object(
+            app.product_summary, "load_cached_summary", return_value=None),
     ):
         refresh_all_result = app.refresh_all_tickers(["AVGO", "TSM"])
     check("Refresh All: deferred per-ticker + single summarize_tickers_batch call",

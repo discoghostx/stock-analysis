@@ -4088,11 +4088,12 @@ def load_latest_annual_filing_metadata(ticker: str) -> dict | None:
         conn.close()
 
 
-def _generate_product_description(ticker: str) -> dict:
+def _generate_product_description(ticker: str, progress_callback=None) -> dict:
     conn = get_connection()
     try:
         return product_summary.generate_product_description(
-            ticker, conn=conn, force=True
+            ticker, conn=conn, force=True,
+            progress_callback=progress_callback,
         )
     except Exception as exc:
         return {
@@ -4153,6 +4154,28 @@ def _render_product_description_groups(record: dict) -> None:
         st.caption("ยังไม่มีข้อความสรุปที่ใช้งานได้ในแคช")
 
 
+def _run_product_description_progress(ticker: str) -> dict:
+    progress_placeholder = st.empty()
+
+    def _progress(percent: int, step_label: str) -> None:
+        try:
+            with progress_placeholder.container():
+                st.progress(int(percent), text=step_label)
+                st.caption(step_label)
+        except Exception:
+            pass
+
+    try:
+        return _generate_product_description(
+            ticker, progress_callback=_progress
+        )
+    finally:
+        try:
+            progress_placeholder.empty()
+        except Exception:
+            pass
+
+
 def render_product_descriptions(ticker: str) -> None:
     st.markdown(f"#### {PRODUCT_DESCRIPTION_HEADING}")
     meta = load_latest_annual_filing_metadata(ticker) or {}
@@ -4170,7 +4193,7 @@ def render_product_descriptions(ticker: str) -> None:
             help="สร้างคำอธิบายสินค้า/บริการจากรายงาน 10-K / 20-F ใหม่ด้วย Local AI",
         )
         if update_clicked:
-            result = _generate_product_description(ticker)
+            result = _run_product_description_progress(ticker)
             if result.get("ok") and result.get("record"):
                 cached_record = result["record"]
             else:
@@ -4191,7 +4214,7 @@ def render_product_descriptions(ticker: str) -> None:
         help="อ่าน Item 1 Business / Item 4 ของรายงานประจำปีและสรุปด้วย Local AI",
     )
     if generate_clicked:
-        result = _generate_product_description(ticker)
+        result = _run_product_description_progress(ticker)
         if result.get("ok") and result.get("record"):
             cached_record = result["record"]
             st.caption(
@@ -4227,7 +4250,6 @@ def render_product_showcase(ticker: str) -> None:
     )
     if dimension is None:
         st.info("SEC ยังไม่เปิดเผย Revenue Mix ที่มีรายได้เป็นบวกในปีล่าสุด")
-        render_product_descriptions(ticker)
         return
     st.caption(f"มุมมอง: {SEGMENT_DIMENSION_LABELS.get(dimension, dimension)} "
                "— แยกหัวข้อ Product / Service และ Business Segments ด้านล่าง")
@@ -4252,6 +4274,7 @@ def render_product_showcase(ticker: str) -> None:
             })
         st.markdown(f"**สรุปสัดส่วนรายได้ปี {str(mix['period_end'])[:4]}**")
         st.dataframe(pd.DataFrame(table_rows), hide_index=True)
+        render_product_descriptions(ticker)
         adjustments = mix.get("adjustments_eliminations", [])
         if adjustments:
             notes = "; ".join(
@@ -4262,7 +4285,6 @@ def render_product_showcase(ticker: str) -> None:
             st.caption(f"หมายเหตุ — รายการที่ตัดออกจากพาย: {notes}")
         else:
             st.caption("ไม่มีรายการหักล้าง/ศูนย์ที่ต้องแสดงเพิ่มเติม")
-    render_product_descriptions(ticker)
 
 
 SEGMENT_BAR_PALETTE = (

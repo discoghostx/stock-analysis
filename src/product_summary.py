@@ -37,7 +37,7 @@ LOCAL_MODEL_PRIMARY = "qwen/qwen3.5-9b"
 LOCAL_MODEL_FALLBACK = "google/gemma-4-12b-qat"
 PREFERRED_LOCAL_MODELS = (LOCAL_MODEL_PRIMARY, LOCAL_MODEL_FALLBACK)
 LOCAL_CONTEXT_LENGTH = 9600
-LOCAL_MAX_TOKENS = 3000
+LOCAL_MAX_TOKENS = 2500
 LOCAL_TEMPERATURE = 0.1
 OLLAMA_NUM_GPU = 999
 DEFAULT_MAX_TOKENS = LOCAL_MAX_TOKENS
@@ -48,6 +48,22 @@ OFFLINE_MESSAGE = (
     "กรุณาติดตั้ง LM Studio CLI (lms) หรือ Ollama เพื่อสรุปด้วย Local AI "
     "(ข้อมูล SEC และหน้านี้ยังทำงานได้ตามปกติ)"
 )
+
+PROGRESS_15 = "15% · กำลังดึงเนื้อหาจากรายงานประจำปี SEC (10-K / 20-F)..."
+PROGRESS_40 = "40% · กำลังปลุก Local AI และโหลดโมเดลเข้า GPU..."
+PROGRESS_70 = "70% · กำลังวิเคราะห์และสรุปรายละเอียดสินค้า..."
+PROGRESS_75 = "75% · สลับใช้โมเดลสำรอง google/gemma-4-12b-qat..."
+PROGRESS_90 = "90% · กำลังบันทึกแคชและเคลียร์หน่วยความจำ GPU/RAM..."
+PROGRESS_100 = "100% · สรุปข้อมูลและเคลียร์ทรัพยากรเสร็จสมบูรณ์"
+
+
+def _emit_progress(progress_callback, percent: int, label: str) -> None:
+    if progress_callback is None:
+        return
+    try:
+        progress_callback(int(percent), label)
+    except Exception:
+        pass
 
 _INGEST_SUMMARY_DEFERRED: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "ingest_summary_deferred", default=False
@@ -728,65 +744,142 @@ def _collect_summary_flat_map(parsed: dict) -> dict[str, Any]:
     return flat
 
 
+def _parse_tagged_sections(
+    raw_text: str, categories: dict[str, list[str]]
+) -> dict[str, dict[str, list[str]]]:
+    """Fallback parser for Markdown headings + '- bullet' lines."""
+    cleaned = strip_think_tags(raw_text)
+    cleaned = re.sub(r"```(?:json|markdown|md)?", "", cleaned,
+                     flags=re.IGNORECASE)
+    expected_map: dict[str, str] = {}
+    for names in (categories or {}).values():
+        for name in names or []:
+            exact = str(name)
+            if exact.strip():
+                expected_map[_norm_summary_key(exact)] = exact
+    collected: dict[str, list[str]] = {}
+    current: str | None = None
+    heading_re = re.compile(r"^\s{0,3}#{1,6}\s*(.+?)\s*$")
+    bold_heading_re = re.compile(r"^\s*\*\*(.+?)\*\*\s*:?\s*$")
+    bullet_re = re.compile(r"^\s*(?:[-*•–—]|\d+[.)])\s+(.+?)\s*$")
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        heading = None
+        match = heading_re.match(line)
+        if match:
+            heading = match.group(1).strip().strip("*:").strip()
+        else:
+            match = bold_heading_re.match(line)
+            if match:
+                heading = match.group(1).strip().strip(":").strip()
+        if heading is None:
+            # Accept an unadorned exact category heading line as well.
+            normalized_line = _norm_summary_key(line.rstrip(":"))
+            if normalized_line in expected_map:
+                heading = line.rstrip(":").strip()
+        if heading is not None:
+            normalized_heading = _norm_summary_key(heading)
+            current = expected_map.get(normalized_heading)
+            if current is not None:
+                collected.setdefault(current, [])
+            continue
+        if current is None:
+            continue
+        bullet_match = bullet_re.match(line)
+        if bullet_match:
+            bullet = bullet_match.group(1).strip().strip("*").strip()
+            if bullet:
+                collected.setdefault(current, []).append(bullet)
+    result: dict[str, dict[str, list[str]]] = {}
+    if not collected:
+        return result
+    for dimension, names in (categories or {}).items():
+        dim_result: dict[str, list[str]] = {}
+        for name in names or []:
+            exact = str(name)
+            bullets = collected.get(exact) or []
+            if bullets:
+                dim_result[exact] = [
+                    item.strip().lstrip("-•* ").strip()
+                    for item in bullets if item and item.strip()
+                ][:5]
+        if dim_result:
+            result[dimension] = dim_result
+    return result
+
+
 def parse_summary_json(
     raw_text: str, categories: dict[str, list[str]]
 ) -> dict[str, dict[str, list[str]]]:
-    """Parse strict JSON output into {dimension: {exact_name: [bullets]}}."""
+    """Parse strict/lenient JSON or Markdown tagged headings into categories."""
     expected_names = [
         str(name) for names in (categories or {}).values()
         for name in (names or []) if str(name).strip()
     ]
     cleaned = _clean_json_text(raw_text)
-    if not cleaned:
-        return {}
-    try:
-        parsed = json.loads(cleaned)
-    except Exception:
-        return {}
-    if not isinstance(parsed, dict):
-        return {}
-    parsed = _unwrap_single_wrapper(parsed, expected_names)
-    if not isinstance(parsed, dict):
-        return {}
-    flat = _collect_summary_flat_map(parsed)
-    # Also support explicit dimension-nested output directly.
-    for dimension, names in (categories or {}).items():
-        dim_value = parsed.get(dimension)
-        if isinstance(dim_value, dict):
-            for key, value in dim_value.items():
-                normalized = _norm_summary_key(key)
-                if normalized not in flat and isinstance(value, (list, str)):
-                    flat[normalized] = value
-    result: dict[str, dict[str, list[str]]] = {}
-    for dimension, names in (categories or {}).items():
-        dim_result: dict[str, list[str]] = {}
-        for name in names or []:
-            exact_name = str(name)
-            value = flat.get(_norm_summary_key(exact_name))
-            if value is None:
-                # Fallback direct exact lookup (strict schema responses).
-                value = parsed.get(exact_name)
-            bullets: list[str] = []
-            if isinstance(value, str):
-                bullet = value.strip().lstrip("-•* ").strip()
-                if bullet:
-                    bullets = [bullet]
-            elif isinstance(value, list):
-                for item in value:
-                    if isinstance(item, str):
-                        bullet = item.strip().lstrip("-•* ").strip()
-                        if bullet:
-                            bullets.append(bullet)
-                    elif isinstance(item, dict):
-                        for key in ("bullet", "text", "description", "summary"):
-                            if isinstance(item.get(key), str) and item[key].strip():
-                                bullets.append(item[key].strip().lstrip("-•* ").strip())
-                                break
-            if bullets:
-                dim_result[exact_name] = bullets[:5]
-        if dim_result:
-            result[dimension] = dim_result
-    return result
+    parsed = None
+    if cleaned:
+        candidates = [cleaned]
+        # Repair common trailing commas before closing braces/brackets.
+        repaired = re.sub(r",(\s*[}\]])", r"\1", cleaned)
+        if repaired != cleaned:
+            candidates.append(repaired)
+        for candidate in candidates:
+            try:
+                value = json.loads(candidate)
+            except Exception:
+                continue
+            if isinstance(value, dict):
+                parsed = value
+                break
+    if isinstance(parsed, dict):
+        parsed = _unwrap_single_wrapper(parsed, expected_names)
+    if isinstance(parsed, dict):
+        flat = _collect_summary_flat_map(parsed)
+        # Also support explicit dimension-nested output directly.
+        for dimension, names in (categories or {}).items():
+            dim_value = parsed.get(dimension)
+            if isinstance(dim_value, dict):
+                for key, value in dim_value.items():
+                    normalized = _norm_summary_key(key)
+                    if normalized not in flat and isinstance(value, (list, str)):
+                        flat[normalized] = value
+        result: dict[str, dict[str, list[str]]] = {}
+        for dimension, names in (categories or {}).items():
+            dim_result: dict[str, list[str]] = {}
+            for name in names or []:
+                exact_name = str(name)
+                value = flat.get(_norm_summary_key(exact_name))
+                if value is None:
+                    value = parsed.get(exact_name)
+                bullets: list[str] = []
+                if isinstance(value, str):
+                    bullet = value.strip().lstrip("-•* ").strip()
+                    if bullet:
+                        bullets = [bullet]
+                elif isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, str):
+                            bullet = item.strip().lstrip("-•* ").strip()
+                            if bullet:
+                                bullets.append(bullet)
+                        elif isinstance(item, dict):
+                            for key in ("bullet", "text", "description", "summary"):
+                                if isinstance(item.get(key), str) and item[key].strip():
+                                    bullets.append(
+                                        item[key].strip().lstrip("-•* ").strip()
+                                    )
+                                    break
+                if bullets:
+                    dim_result[exact_name] = bullets[:5]
+            if dim_result:
+                result[dimension] = dim_result
+        if result:
+            return result
+    # Dual-format fallback: Markdown '### Category' + '- bullet' sections.
+    return _parse_tagged_sections(raw_text, categories)
 
 
 _parse_summary_json = parse_summary_json
@@ -812,7 +905,12 @@ def build_product_summary_prompt(
         "3) แต่ละ key มีค่าเป็น list ของข้อความภาษาไทย 3–5 ข้อสั้น ๆ "
         "ระบุตระกูลผลิตภัณฑ์ ฮาร์ดแวร์/ชิป ซอฟต์แวร์ หรือบริการที่ระบุในรายงาน "
         "(qualitative เท่านั้น ไม่ต้องใส่ตัวเลขรายได้/กำไร)\n"
-        "4) ห้ามมีข้อความอื่นนอก JSON และห้ามใช้ markdown code fence\n\n"
+        "4) ห้ามมีข้อความอื่นนอก JSON และห้ามใช้ markdown code fence "
+        "หลีกเลี่ยงเครื่องหมายอัญประกาศคู่ (\") ภายในข้อความภาษาไทย "
+        "ให้ใช้คำพูดธรรมดาหรือเครื่องหมายอื่นแทน\n"
+        "5) หากไม่สามารถตอบเป็น JSON ได้ ให้ตอบเป็นหัวข้อ Markdown รูปแบบ "
+        "'### <ชื่อกลุ่ม>' แล้วตามด้วยบรรทัด '- <bullet>' ภาษาไทย 3–5 ข้อ "
+        "โดยใช้ชื่อกลุ่มตรงตามรายการด้านล่าง\n\n"
         f"รายการกลุ่มที่ต้องสรุป:\n{category_json}\n\n"
         f"ข้อความรายงาน (ตัดความยาวแล้ว):\n{narrative_text}\n"
     )
@@ -921,6 +1019,7 @@ def call_local_llm(
             "max_tokens": max_tokens,
             "stream": False,
             "think": False,
+            "reasoning_effort": "none",
             "chat_template_kwargs": {"enable_thinking": False},
         }
         if response_format:
@@ -1075,6 +1174,7 @@ def _try_summarize_with_model(
             "error": "llm_request_failed",
             "message": f"เรียก Local LLM ไม่สำเร็จ: {exc}",
             "model": model_name,
+            "raw_response": str(exc)[:200],
         }
     cleaned_response = strip_think_tags(raw_response)
     summaries = parse_summary_json(cleaned_response, categories)
@@ -1082,7 +1182,7 @@ def _try_summarize_with_model(
         return None, {
             "error": "invalid_summary_json",
             "message": "Local LLM ไม่ได้ตอบเป็น JSON ตามรูปแบบที่กำหนด",
-            "raw_response": cleaned_response[:2000],
+            "raw_response": str(cleaned_response or raw_response)[:2000],
             "model": model_name,
         }
     return summaries, {"model": model_name}
@@ -1099,11 +1199,13 @@ def _summarize_with_llm_info(
     cache_path: str | Path | None,
     llm_info: dict,
     timeout: float,
+    progress_callback=None,
 ) -> dict:
     ticker = str(ticker or "").strip().upper()
     if not narrative_text or not str(narrative_text).strip():
         return {"ok": False, "error": "empty_filing_text",
                 "message": "ไม่สามารถดึงข้อความรายงานประจำปีได้"}
+    _emit_progress(progress_callback, 70, PROGRESS_70)
     primary_model = str(llm_info.get("model") or LOCAL_MODEL_PRIMARY)
     summaries, attempt_info = _try_summarize_with_model(
         ticker, narrative_text, categories,
@@ -1114,47 +1216,83 @@ def _summarize_with_llm_info(
     used_model = primary_model
     fallback_used = False
     if summaries is None:
-        # One fallback retry: prefer google/gemma-4-12b-qat when primary is
-        # another model; if primary already gemma, retry the same model once.
-        retry_model = primary_model
-        if _norm_summary_key(primary_model) != _norm_summary_key(LOCAL_MODEL_FALLBACK):
+        primary_norm = _norm_summary_key(primary_model)
+        fallback_norm = _norm_summary_key(LOCAL_MODEL_FALLBACK)
+        retry_model = None
+        if primary_norm != fallback_norm:
             retry_model = LOCAL_MODEL_FALLBACK
-            if (str(llm_info.get("provider") or "lmstudio").lower() == "lmstudio"
-                    and llm_info.get("lms_available")):
+            provider = str(llm_info.get("provider") or "lmstudio").lower()
+            lms_available = llm_info.get("lms_available")
+            if provider == "lmstudio" and lms_available is True:
+                # True fallback: flush qwen VRAM before loading gemma.
+                _emit_progress(progress_callback, 75, PROGRESS_75)
+                _run_lms(["unload", "--all"], timeout=30.0)
                 loaded = _run_lms([
                     "load", retry_model, "--gpu", "max",
                     "--context-length", str(LOCAL_CONTEXT_LENGTH), "-y",
                 ], timeout=120.0)
                 if not loaded:
-                    retry_model = primary_model
-                else:
+                    raw_snippet = str(
+                        attempts[0].get("raw_response")
+                        or attempts[0].get("message") or ""
+                    )[:200]
+                    return {
+                        "ok": False,
+                        "error": "fallback_model_load_failed",
+                        "message": (
+                            f"Local LLM ล้มเหลวทั้ง primary {primary_model} และ "
+                            f"โหลด fallback {retry_model} ไม่สำเร็จ | "
+                            f"raw: {raw_snippet}"
+                        ),
+                        "attempts": attempts,
+                        "raw_snippet": raw_snippet,
+                    }
+                llm_info["model"] = retry_model
+            elif provider == "lmstudio":
+                _emit_progress(progress_callback, 75, PROGRESS_75)
+                # Explicit/external server path: still issue unload + gemma
+                # load when CLI is available; allow direct HTTP retry if CLI
+                # is absent (tests/external server managed by caller).
+                _run_lms(["unload", "--all"], timeout=30.0)
+                loaded = _run_lms([
+                    "load", retry_model, "--gpu", "max",
+                    "--context-length", str(LOCAL_CONTEXT_LENGTH), "-y",
+                ], timeout=120.0)
+                if loaded:
                     llm_info["model"] = retry_model
-            elif (str(llm_info.get("provider") or "lmstudio").lower() == "lmstudio"
-                  and llm_info.get("lms_available") is False):
-                retry_model = primary_model
-        summaries, retry_info = _try_summarize_with_model(
-            ticker, narrative_text, categories,
-            form_type=form_type, llm_info=llm_info,
-            model_name=retry_model, timeout=timeout,
-        )
-        attempts.append(retry_info)
-        if summaries is not None:
-            used_model = retry_model
-            fallback_used = retry_model != primary_model
-        else:
+            else:
+                _emit_progress(progress_callback, 75, PROGRESS_75)
+            summaries, retry_info = _try_summarize_with_model(
+                ticker, narrative_text, categories,
+                form_type=form_type, llm_info=llm_info,
+                model_name=retry_model, timeout=timeout,
+            )
+            attempts.append(retry_info)
+            if summaries is not None:
+                used_model = retry_model
+                fallback_used = True
+        if summaries is None:
             primary_error = attempts[0].get("message") or attempts[0].get("error")
-            retry_error = attempts[1].get("message") or attempts[1].get("error")
-            final_error = attempts[1].get("error") or "invalid_summary_json"
+            retry_error = (
+                attempts[1].get("message") or attempts[1].get("error")
+                if len(attempts) > 1 else "no different fallback model available"
+            )
+            final_attempt = attempts[-1]
+            raw_snippet = str(
+                final_attempt.get("raw_response")
+                or attempts[0].get("raw_response")
+                or primary_error or ""
+            )[:200]
             return {
                 "ok": False,
-                "error": final_error,
+                "error": final_attempt.get("error") or "invalid_summary_json",
                 "message": (
                     f"Local LLM ไม่สามารถตอบเป็น JSON ที่ถูกต้องได้ "
                     f"(primary {primary_model}: {primary_error}; "
-                    f"retry {retry_model}: {retry_error})"
+                    f"retry: {retry_error}) | raw: {raw_snippet}"
                 ),
                 "attempts": attempts,
-                "raw_response": attempts[1].get("raw_response", ""),
+                "raw_snippet": raw_snippet,
             }
     record = save_cached_summary(
         ticker, accession_number, summaries,
@@ -1186,6 +1324,7 @@ def summarize_filing_products(
     llm_info: dict | None = None,
     timeout: float = GENERATE_TIMEOUT,
     preferred_model: str | None = None,
+    progress_callback=None,
 ) -> dict:
     """Summarize narrative with local LLM and persist JSON cache (no raise).
 
@@ -1213,6 +1352,7 @@ def summarize_filing_products(
                 cache_path=cache_path,
                 llm_info=llm_info,
                 timeout=timeout,
+                progress_callback=progress_callback,
             )
         finally:
             _cleanup_headless_session(session)
@@ -1229,6 +1369,7 @@ def summarize_filing_products(
             cache_path=cache_path,
             llm_info=session,
             timeout=timeout,
+            progress_callback=progress_callback,
         )
     except Exception as exc:
         return {"ok": False, "error": "headless_failed",
@@ -1246,70 +1387,119 @@ def generate_product_description(
     timeout: float = GENERATE_TIMEOUT,
     force: bool = True,
     preferred_model: str | None = None,
+    progress_callback=None,
 ) -> dict:
-    """Fetch latest annual filing, summarize headless and cache descriptions."""
+    """Fetch latest annual filing, summarize headless and cache descriptions.
+
+    ``progress_callback(percent, step_label)`` emits 15 → 40 → 70 → (75) →
+    90 → 100; 90 is emitted in finally even on failure.
+    """
     ticker = str(ticker or "").strip().upper()
-    categories = get_revenue_segment_categories(ticker, conn=conn)
-    if not any(categories.values()):
-        return {
-            "ok": False, "error": "no_categories",
-            "message": "ไม่พบรายชื่อ Product / Service หรือ Business Segments ในฐานข้อมูล",
-        }
-    if not force and filing is None:
-        meta = filing_text.get_latest_annual_filing_metadata(ticker, conn=conn)
-        accession = str((meta or {}).get("accession_number") or "")
-        if accession:
-            cached = load_cached_summary(ticker, accession, path=cache_path)
-            if cached is not None:
-                return {"ok": True, "record": cached, "cached": True,
-                        "model": cached.get("model")}
-    if llm_info is not None:
-        try:
-            filing_data = filing if filing is not None else filing_text.fetch_latest_annual_filing(
-                ticker, conn=conn
-            )
-        except Exception as exc:
-            return {"ok": False, "error": "filing_fetch_failed",
-                    "message": f"ไม่สามารถดึงรายงานประจำปีได้: {exc}"}
-        return summarize_filing_products(
-            ticker,
-            filing_data.get("narrative_text") or filing_data.get("text") or "",
-            categories,
-            accession_number=str(filing_data.get("accession_number") or ""),
-            filing_date=filing_data.get("filing_date"),
-            form_type=filing_data.get("form_type") or "10-K",
-            cache_path=cache_path,
-            llm_info=llm_info,
-            timeout=timeout,
-        )
+    emitted_progress: set[int] = set()
+
+    def emit(percent: int, label: str) -> None:
+        if percent in emitted_progress:
+            return
+        emitted_progress.add(percent)
+        _emit_progress(progress_callback, percent, label)
+
+    result: dict
     session: dict[str, Any] = {}
     try:
-        session = _prepare_headless_session(preferred_model=preferred_model)
-        if not session.get("ready"):
-            return {"ok": False, "error": "offline", "message": OFFLINE_MESSAGE}
-        try:
-            filing_data = filing if filing is not None else filing_text.fetch_latest_annual_filing(
-                ticker, conn=conn
+        emit(15, PROGRESS_15)
+        categories = get_revenue_segment_categories(ticker, conn=conn)
+        if not any(categories.values()):
+            result = {
+                "ok": False, "error": "no_categories",
+                "message": "ไม่พบรายชื่อ Product / Service หรือ Business Segments ในฐานข้อมูล",
+            }
+        elif not force and filing is None and _cached_current_summary(
+            ticker, conn=conn, cache_path=cache_path
+        ) is not None:
+            cached = _cached_current_summary(
+                ticker, conn=conn, cache_path=cache_path
             )
-        except Exception as exc:
-            return {"ok": False, "error": "filing_fetch_failed",
-                    "message": f"ไม่สามารถดึงรายงานประจำปีได้: {exc}"}
-        return _summarize_with_llm_info(
-            ticker,
-            filing_data.get("narrative_text") or filing_data.get("text") or "",
-            categories,
-            accession_number=str(filing_data.get("accession_number") or ""),
-            filing_date=filing_data.get("filing_date"),
-            form_type=filing_data.get("form_type") or "10-K",
-            cache_path=cache_path,
-            llm_info=session,
-            timeout=timeout,
-        )
+            result = {"ok": True, "record": cached, "cached": True,
+                      "model": cached.get("model")}
+        else:
+            try:
+                filing_data = filing if filing is not None else filing_text.fetch_latest_annual_filing(
+                    ticker, conn=conn
+                )
+            except Exception as exc:
+                filing_data = None
+                result = {
+                    "ok": False, "error": "filing_fetch_failed",
+                    "message": f"ไม่สามารถดึงรายงานประจำปีได้: {exc}",
+                }
+            if filing_data is not None:
+                emit(40, PROGRESS_40)
+                if llm_info is not None:
+                    result = summarize_filing_products(
+                        ticker,
+                        filing_data.get("narrative_text")
+                        or filing_data.get("text") or "",
+                        categories,
+                        accession_number=str(filing_data.get("accession_number") or ""),
+                        filing_date=filing_data.get("filing_date"),
+                        form_type=filing_data.get("form_type") or "10-K",
+                        cache_path=cache_path,
+                        llm_info=llm_info,
+                        timeout=timeout,
+                        progress_callback=emit,
+                    )
+                else:
+                    try:
+                        session = _prepare_headless_session(
+                            preferred_model=preferred_model
+                        )
+                        if not session.get("ready"):
+                            result = {"ok": False, "error": "offline",
+                                      "message": OFFLINE_MESSAGE}
+                        else:
+                            result = _summarize_with_llm_info(
+                                ticker,
+                                filing_data.get("narrative_text")
+                                or filing_data.get("text") or "",
+                                categories,
+                                accession_number=str(
+                                    filing_data.get("accession_number") or ""
+                                ),
+                                filing_date=filing_data.get("filing_date"),
+                                form_type=filing_data.get("form_type") or "10-K",
+                                cache_path=cache_path,
+                                llm_info=session,
+                                timeout=timeout,
+                                progress_callback=emit,
+                            )
+                    except Exception as exc:
+                        result = {
+                            "ok": False, "error": "headless_failed",
+                            "message": f"สรุปรายละเอียดสินค้าไม่สำเร็จ: {exc}",
+                        }
     except Exception as exc:
-        return {"ok": False, "error": "headless_failed",
-                "message": f"สรุปรายละเอียดสินค้าไม่สำเร็จ: {exc}"}
+        result = {"ok": False, "error": "unexpected_error",
+                  "message": f"สรุปรายละเอียดสินค้าไม่สำเร็จ: {exc}"}
     finally:
-        _cleanup_headless_session(session)
+        # 90% always runs even on error, before GPU/RAM cleanup.
+        emit(90, PROGRESS_90)
+        if llm_info is None:
+            _cleanup_headless_session(session)
+    if result.get("ok"):
+        emit(100, PROGRESS_100)
+    return result
+
+
+def _cached_current_summary(
+    ticker: str,
+    conn: sqlite3.Connection | None = None,
+    cache_path: str | Path | None = None,
+) -> dict | None:
+    meta = filing_text.get_latest_annual_filing_metadata(ticker, conn=conn)
+    accession = str((meta or {}).get("accession_number") or "")
+    if not accession:
+        return None
+    return load_cached_summary(ticker, accession, path=cache_path)
 
 
 generate_and_cache_product_summary = generate_product_description
