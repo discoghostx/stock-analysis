@@ -5368,7 +5368,7 @@ def format_earnings_line(snapshot: dict | None) -> str:
 
 
 def render_market_snapshot(snapshot: dict | None) -> None:
-    st.markdown("**ข้อมูลตลาดล่าสุด (Yahoo Finance)**")
+    st.markdown("### ข้อมูลตลาดล่าสุด (Yahoo Finance)")
     snapshot = snapshot or {}
     sector = snapshot.get("sector") or "N/A"
     industry = snapshot.get("industry") or "N/A"
@@ -5450,7 +5450,6 @@ def render_market_snapshot(snapshot: dict | None) -> None:
         "Dividend Yield (Yahoo)",
         f"{dividend_yield:,.2f}%" if dividend_yield is not None else "N/A",
     )
-    st.caption("ข้อมูลตลาดและคาดการณ์จาก Yahoo Finance (เพื่ออ้างอิงเท่านั้น)")
 
 
 def render_earnings_dates(snapshot: dict | None) -> None:
@@ -6880,55 +6879,123 @@ def render_stock_analysis() -> None:
     )
 
     with tab_overview:
-        render_company_identity(ticker, badges["company_name"])
-        badge_columns = st.columns(
-            [1.1, 1.4, 1.0, 1.3, 4.0], gap="small"
+        st.markdown(
+            """
+            <style>
+            .st-key-overview_compact [data-testid="stVerticalBlock"] { gap: 0.35rem; }
+            .st-key-overview_compact [data-testid="stHorizontalBlock"] { gap: 0.65rem; }
+            .st-key-overview_compact [data-testid="stMarkdownContainer"] p {
+                margin-bottom: 0.2rem;
+            }
+            .st-key-overview_compact [data-testid="stMarkdownContainer"] h3 {
+                font-size: 1.12rem;
+                line-height: 1.25;
+                margin: 0.15rem 0 0.1rem 0;
+                padding: 0;
+                letter-spacing: -0.01em;
+            }
+            .st-key-overview_compact [data-testid="stCaptionContainer"] {
+                margin-top: -0.12rem;
+                margin-bottom: 0.05rem;
+            }
+            .st-key-overview_compact [data-testid="stMetric"] {
+                padding: 0.3rem 0.45rem;
+            }
+            .st-key-overview_compact [data-testid="stMetricLabel"] {
+                margin-bottom: 0.05rem;
+            }
+            .st-key-overview_compact .stPlotlyChart {
+                margin-top: 0.05rem;
+                margin-bottom: 0.05rem;
+            }
+            .st-key-overview_multiples_compact [data-testid="stVerticalBlock"] {
+                gap: 0.28rem;
+            }
+            .st-key-overview_multiples_compact [data-testid="stHorizontalBlock"] {
+                gap: 0.6rem;
+            }
+            .st-key-overview_multiples_compact [data-testid="stMarkdownContainer"] h3 {
+                font-size: 1.08rem;
+                line-height: 1.22;
+                margin: 0.1rem 0 0.05rem 0;
+                letter-spacing: -0.01em;
+            }
+            .st-key-overview_multiples_compact [data-testid="stAlert"] {
+                margin-top: -0.05rem;
+                margin-bottom: -0.05rem;
+                padding: 0.35rem 0.55rem;
+                min-height: 0;
+            }
+            .st-key-overview_multiples_compact [data-testid="stAlert"] p {
+                margin: 0;
+                font-size: 0.86rem;
+                line-height: 1.25;
+            }
+            .st-key-overview_multiples_compact [data-testid="stMetric"] {
+                padding: 0.25rem 0.4rem;
+            }
+            .st-key-overview_multiples_compact [data-testid="stMarkdownContainer"] p {
+                margin-bottom: 0.15rem;
+            }
+            .st-key-overview_multiples_compact [data-testid="stExpander"] {
+                margin-top: 0.1rem;
+            }
+            </style>
+            """,
+            unsafe_allow_html=True,
         )
-        badge_columns[0].metric("Security Type", badges["security_type"])
-        badge_columns[1].metric("Reporting Currency", badges["reporting_currency"])
-        badge_columns[2].metric("ADR Ratio", f"{badges['adr_ratio']:g}")
-        badge_columns[3].metric(
-            "Capital Model",
-            badges.get("capital_model_label")
-            or format_capital_model(badges["capital_model"], ticker=badges["ticker"]),
-        )
-
-        other_flags = [
-            flag for flag in badges["quality_flags"]
-            if flag not in ("6K_HTML_UNAUDITED", "FY_PROXY_TTM")
-        ]
-        if other_flags:
-            st.warning("Quality flags: " + " · ".join(other_flags))
-        else:
-            st.caption(
-                f"SEC sync: {badges['sec_sync_status']} · "
-                f"FYE: {badges['fiscal_year_end'] or 'N/A'}"
+        with st.container(key="overview_compact"):
+            render_company_identity(ticker, badges["company_name"])
+            badge_columns = st.columns(
+                [1.1, 1.4, 1.0, 1.3, 4.0], gap="small"
             )
-        if "FY_PROXY_TTM" in badges["quality_flags"]:
-            period, _form = _audited_label(ticker)
-            st.caption(
-                f"สถานะข้อมูล: ใช้ฐานงบปีล่าสุด ({period}) คำนวณ TTM/FCF ชั่วคราว "
-                "เนื่องจาก 6-K รายไตรมาสไม่มีข้อมูล EPS/กระแสเงินสด"
+            badge_columns[0].metric("Security Type", badges["security_type"])
+            badge_columns[1].metric("Reporting Currency", badges["reporting_currency"])
+            badge_columns[2].metric("ADR Ratio", f"{badges['adr_ratio']:g}")
+            badge_columns[3].metric(
+                "Capital Model",
+                badges.get("capital_model_label")
+                or format_capital_model(badges["capital_model"], ticker=badges["ticker"]),
             )
 
-        update_payload = st.session_state.get("sec_updates") or {}
-        ticker_updates = [
-            item for item in update_payload.get("updates", [])
-            if item.get("ticker") == ticker
-        ]
-        if ticker_updates:
-            details = " · ".join(
-                f"{item['form']} {item['filing_date']}" for item in ticker_updates
-            )
-            st.warning(
-                f"พบเอกสารใหม่บน SEC สำหรับ {ticker}: {details} — "
-                "กด Refresh SEC เพื่ออัปเดตงบการเงิน"
-            )
+            other_flags = [
+                flag for flag in badges["quality_flags"]
+                if flag not in ("6K_HTML_UNAUDITED", "FY_PROXY_TTM")
+            ]
+            if other_flags:
+                st.warning("Quality flags: " + " · ".join(other_flags))
+            else:
+                st.caption(
+                    f"SEC sync: {badges['sec_sync_status']} · "
+                    f"FYE: {badges['fiscal_year_end'] or 'N/A'}"
+                )
+            if "FY_PROXY_TTM" in badges["quality_flags"]:
+                period, _form = _audited_label(ticker)
+                st.caption(
+                    f"สถานะข้อมูล: ใช้ฐานงบปีล่าสุด ({period}) คำนวณ TTM/FCF ชั่วคราว "
+                    "เนื่องจาก 6-K รายไตรมาสไม่มีข้อมูล EPS/กระแสเงินสด"
+                )
 
-        snapshot = get_market_snapshot_for_display(ticker)
-        render_market_snapshot(snapshot)
-        render_multiples_overview(ticker)
-        render_price_chart(ticker)
+            update_payload = st.session_state.get("sec_updates") or {}
+            ticker_updates = [
+                item for item in update_payload.get("updates", [])
+                if item.get("ticker") == ticker
+            ]
+            if ticker_updates:
+                details = " · ".join(
+                    f"{item['form']} {item['filing_date']}" for item in ticker_updates
+                )
+                st.warning(
+                    f"พบเอกสารใหม่บน SEC สำหรับ {ticker}: {details} — "
+                    "กด Refresh SEC เพื่ออัปเดตงบการเงิน"
+                )
+
+            snapshot = get_market_snapshot_for_display(ticker)
+            render_market_snapshot(snapshot)
+            render_price_chart(ticker)
+            st.caption("ข้อมูลตลาดและคาดการณ์จาก Yahoo Finance (เพื่ออ้างอิงเท่านั้น)")
+            with st.container(key="overview_multiples_compact"):
+                render_multiples_overview(ticker)
 
     with tab_financials:
         # Sub-menu bar sits first: directly beneath the main top navigation

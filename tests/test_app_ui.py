@@ -2573,20 +2573,39 @@ def main() -> int:
             "bs": next((index for index, value in enumerate(markdown_values)
                         if "• งบดุล" in value), None),
         }
-        check("ลำดับ: ตลาด → Overview → กราฟราคา → งบดุล",
+        check("ลำดับ: ตลาด → กราฟราคา → Overview → งบดุล",
               None not in positions.values()
-              and positions["market"] < positions["overview"]
-              < positions["price"] < positions["bs"],
+              and positions["market"] < positions["price"]
+              < positions["overview"] < positions["bs"],
               str(positions))
         source_market = app_source.index("render_market_snapshot(snapshot)")
-        source_overview = app_source.index("render_multiples_overview(ticker)")
         source_price = app_source.index("render_price_chart(ticker)")
-        check("ลำดับการเรียก: Market → Overview → Price",
-              source_market < source_overview < source_price,
-              f"{source_market}/{source_overview}/{source_price}")
-        check("Yahoo market caption ก่อน Overview",
-              any("ข้อมูลตลาดและคาดการณ์จาก Yahoo Finance" in str(item.value)
-                  for item in at.caption), str([item.value for item in at.caption][:5]))
+        source_caption = app_source.index(
+            'st.caption("ข้อมูลตลาดและคาดการณ์จาก Yahoo Finance (เพื่ออ้างอิงเท่านั้น)")'
+        )
+        source_overview = app_source.index("render_multiples_overview(ticker)")
+        check("ลำดับการเรียก: Market → Price → Yahoo caption → Overview",
+              source_market < source_price < source_caption < source_overview,
+              f"{source_market}/{source_price}/{source_caption}/{source_overview}")
+        market_func_source = app_source[
+            app_source.index("def render_market_snapshot"):
+            app_source.index("def render_earnings_dates")
+        ]
+        check("Yahoo market caption ย้ายไปอยู่ใต้กราฟราคา (ไม่อยู่ใน snapshot)",
+              "ข้อมูลตลาดและคาดการณ์จาก Yahoo Finance" not in market_func_source
+              and any("ข้อมูลตลาดและคาดการณ์จาก Yahoo Finance" in str(item.value)
+                      for item in at.caption),
+              str([item.value for item in at.caption][:5]))
+        check("Overview: compact spacing containers + scoped CSS + normalized headers",
+              'with st.container(key="overview_compact")' in app_source
+              and 'with st.container(key="overview_multiples_compact")' in app_source
+              and '.st-key-overview_compact [data-testid="stVerticalBlock"] { gap:' in app_source
+              and '.st-key-overview_compact [data-testid="stHorizontalBlock"] { gap:' in app_source
+              and '.st-key-overview_compact [data-testid="stMarkdownContainer"] h3' in app_source
+              and '.st-key-overview_multiples_compact [data-testid="stAlert"]' in app_source
+              and 'font-size: 1.08rem' in app_source
+              and 'st.markdown("### ข้อมูลตลาดล่าสุด (Yahoo Finance)")' in app_source,
+              "overview compact CSS missing")
         app_source = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
         check("กราฟราคาไม่ซ้ำซ้อน: render_price_chart ถูกเรียกครั้งเดียว",
               app_source.count("render_price_chart(ticker)") == 1,
