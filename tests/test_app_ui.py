@@ -1215,8 +1215,8 @@ def main() -> int:
     check("Timeframe ALL = interval 1d / period max",
           app.PRICE_TIMEFRAMES.get("ALL") == {"interval": "1d", "period": "max"},
           str(app.PRICE_TIMEFRAMES.get("ALL")))
-    check("แหล่งข้อมูลราคา = 'แหล่งข้อมูลราคา: yahoofinance'",
-          app.PRICE_SOURCE_LABEL == "แหล่งข้อมูลราคา: yahoofinance",
+    check("Yahoo attribution = 'Powered by Yahoofinance'",
+          app.PRICE_SOURCE_LABEL == "Powered by Yahoofinance",
           app.PRICE_SOURCE_LABEL)
     sqlite_ohlcv = app.load_ohlcv_from_sqlite("AVGO", "1D")
     check("Price OHLCV: hydrate daily bars immediately from SQLite market_daily",
@@ -2353,9 +2353,12 @@ def main() -> int:
               str([item.label for item in at.selectbox[:11]]))
         metric_labels = [item.label for item in at.metric]
         markdown_after_valuation = [str(item.value) for item in at.markdown]
-        check("Stock Analysis: การ์ดตลาด Yahoo 4 ใบก่อนกราฟ",
-              {"ราคาล่าสุด (Yahoo)", "กรอบราคา 52 สัปดาห์",
-               "Market Cap / Beta", "เป้าหมายนักวิเคราะห์"} <= set(metric_labels),
+        check("Stock Analysis: การ์ดตลาด Yahoo 4 ใบก่อนกราฟ + ไม่มี (Yahoo) ใน metric labels",
+              {"ราคาล่าสุด", "กรอบราคา 52 สัปดาห์",
+               "Market Cap / Beta", "เป้าหมายนักวิเคราะห์",
+               "Forward EPS", "Earnings Growth", "Dividend Rate", "Dividend Yield"}
+              <= set(metric_labels)
+              and not any("(Yahoo)" in label for label in metric_labels),
               str(metric_labels))
         db_snapshot_avgo = app.load_market_snapshot_from_sqlite("AVGO")
         expected_price_text = (
@@ -2378,28 +2381,28 @@ def main() -> int:
             if db_snapshot_avgo.get("dividend_yield") is not None else "N/A"
         )
         check("Yahoo card auto-displays on ticker load from SQLite (no button, no N/A)",
-              metric_text(at, "ราคาล่าสุด (Yahoo)") == expected_price_text
+              metric_text(at, "ราคาล่าสุด") == expected_price_text
               and metric_text(at, "Market Cap / Beta")
               == app.format_market_cap(db_snapshot_avgo.get("market_cap"))
-              and metric_text(at, "Forward EPS (Yahoo)") == expected_eps_text
-              and metric_text(at, "Earnings Growth (Yahoo)") == expected_growth_text
-              and metric_text(at, "Dividend Rate (Yahoo)") == expected_rate_text
-              and metric_text(at, "Dividend Yield (Yahoo)") == expected_yield_text
-              and metric_text(at, "ราคาล่าสุด (Yahoo)") not in (None, "N/A")
+              and metric_text(at, "Forward EPS") == expected_eps_text
+              and metric_text(at, "Earnings Growth") == expected_growth_text
+              and metric_text(at, "Dividend Rate") == expected_rate_text
+              and metric_text(at, "Dividend Yield") == expected_yield_text
+              and metric_text(at, "ราคาล่าสุด") not in (None, "N/A")
               and metric_text(at, "Market Cap / Beta") not in (None, "N/A")
-              and metric_text(at, "Forward EPS (Yahoo)") not in (None, "N/A")
-              and metric_text(at, "Earnings Growth (Yahoo)") not in (None, "N/A")
-              and metric_text(at, "Dividend Rate (Yahoo)") not in (None, "N/A")
-              and metric_text(at, "Dividend Yield (Yahoo)") not in (None, "N/A")
+              and metric_text(at, "Forward EPS") not in (None, "N/A")
+              and metric_text(at, "Earnings Growth") not in (None, "N/A")
+              and metric_text(at, "Dividend Rate") not in (None, "N/A")
+              and metric_text(at, "Dividend Yield") not in (None, "N/A")
               and metric_text(at, "กรอบราคา 52 สัปดาห์") not in (None, "N/A")
               and metric_text(at, "เป้าหมายนักวิเคราะห์") not in (None, "N/A")
               and not any(item.label == "โหลดข้อมูลตลาด Yahoo" for item in at.button)
               and bool(at.session_state["yahoo_auto_synced_AVGO"]),
               str({label: metric_text(at, label) for label in (
-                  "ราคาล่าสุด (Yahoo)", "กรอบราคา 52 สัปดาห์",
+                  "ราคาล่าสุด", "กรอบราคา 52 สัปดาห์",
                   "Market Cap / Beta", "เป้าหมายนักวิเคราะห์",
-                  "Forward EPS (Yahoo)", "Earnings Growth (Yahoo)",
-                  "Dividend Rate (Yahoo)", "Dividend Yield (Yahoo)")}))
+                  "Forward EPS", "Earnings Growth",
+                  "Dividend Rate", "Dividend Yield")}))
         check("Valuation: การ์ด Multiples + Quality ครบ",
               {"EV/EBITDA", "P/B", "P/S", "P/FCF", "Enterprise Value",
                "ROIC (%)", "ROE (%)", "D/E Ratio", "FCF Yield (%)",
@@ -2407,9 +2410,9 @@ def main() -> int:
                "Cash Conversion Cycle (วัน)", "SBC % of Revenue"} <= set(metric_labels),
               str(metric_labels))
         check("Overview: Yahoo Dividend Yield display-only + 5Y caption",
-              {"Dividend Yield (Yahoo)", "Dividend Rate (Yahoo)",
-               "Ex-Dividend Date (Yahoo)"} <= set(metric_labels)
-              and any(item.label == "Dividend Yield (Yahoo)" and item.value == "0.82%"
+              {"Dividend Yield", "Dividend Rate",
+               "Ex-Dividend Date"} <= set(metric_labels)
+              and any(item.label == "Dividend Yield" and item.value == "0.82%"
                       for item in at.metric)
               and any("5Y Avg Yield: 1.21%" in str(item.value)
                       and "Yahoo · Display-only" in str(item.value)
@@ -2594,9 +2597,11 @@ def main() -> int:
               any("[SEC EDGAR]" in value for value in markdown_after_valuation)
               and not any("[Yahoo Finance" in value for value in markdown_after_valuation),
               str([value for value in markdown_after_valuation if "SEC EDGAR" in value or "Yahoo" in value]))
-        check("Valuation: ไม่มี Yahoo forward cards",
-              not ({"Forward P/E", "Forward EPS", "Forward PEG", "Growth Estimate"}
-                   & set(metric_labels)), str(metric_labels))
+        check("Valuation: ไม่มี Yahoo forward cards ซ้ำ (มี Forward EPS เพียงใบเดียวใน Overview)",
+              not ({"Forward P/E", "Forward PEG", "Growth Estimate"}
+                   & set(metric_labels))
+              and metric_labels.count("Forward EPS") == 1,
+              str(metric_labels))
         check("Overview: Formula & SEC Source expander",
               any("ที่มาและสูตรการคำนวณตัวชี้วัด" in getattr(item, "label", "")
                   for item in at.expander),
@@ -2630,21 +2635,23 @@ def main() -> int:
         source_market = app_source.index("render_market_snapshot(snapshot)")
         source_price = app_source.index("render_price_chart(ticker)")
         source_caption = app_source.index(
-            'st.caption("ข้อมูลตลาดและคาดการณ์จาก Yahoo Finance (เพื่ออ้างอิงเท่านั้น)")'
+            'st.caption("Powered by Yahoofinance")'
         )
         source_overview = app_source.index("render_multiples_overview(ticker)")
-        check("ลำดับการเรียก: Market → Price → Yahoo caption → Overview",
+        check("ลำดับการเรียก: Market → Price → Powered by Yahoofinance → Overview",
               source_market < source_price < source_caption < source_overview,
               f"{source_market}/{source_price}/{source_caption}/{source_overview}")
         market_func_source = app_source[
             app_source.index("def render_market_snapshot"):
             app_source.index("def render_earnings_dates")
         ]
-        check("Yahoo market caption ย้ายไปอยู่ใต้กราฟราคา (ไม่อยู่ใน snapshot)",
+        check("Yahoo attribution text: Powered by Yahoofinance below chart + old texts removed",
               "ข้อมูลตลาดและคาดการณ์จาก Yahoo Finance" not in market_func_source
-              and any("ข้อมูลตลาดและคาดการณ์จาก Yahoo Finance" in str(item.value)
+              and "แหล่งข้อมูลราคา: yahoofinance" not in app_source
+              and "ข้อมูลตลาดและคาดการณ์จาก Yahoo Finance (เพื่ออ้างอิงเท่านั้น)" not in app_source
+              and any(str(item.value) == "Powered by Yahoofinance"
                       for item in at.caption),
-              str([item.value for item in at.caption][:5]))
+              str([item.value for item in at.caption][:8]))
         check("Overview: compact spacing containers + scoped CSS + normalized headers",
               'with st.container(key="overview_compact")' in app_source
               and 'with st.container(key="overview_multiples_compact")' in app_source
@@ -2671,6 +2678,32 @@ def main() -> int:
               and "st.columns(3" not in multiples_source
               and "extra_columns = st.columns(2" not in multiples_source,
               "5-column grid missing")
+        sec_hdr_pos = multiples_source.index('st.markdown("**[SEC EDGAR]**")')
+        extra_pos = multiples_source.index("extra_columns = st.columns(5")
+        model_pos = multiples_source.index("model_cards = model_metric_cards")
+        yahoo_box_pos = multiples_source.index(
+            'with st.container(key="overview_yahoo_section")'
+        )
+        yahoo_hdr_pos = multiples_source.index(
+            'st.markdown("**[Yahoo · Display-only]**")'
+        )
+        check("Overview ratios: single SEC EDGAR header includes 4th row CCC/SBC; Yahoo section separated below",
+              multiples_source.count('st.markdown("**[SEC EDGAR]**")') == 1
+              and multiples_source.count('st.markdown("**[Yahoo · Display-only]**")') == 1
+              and sec_hdr_pos < extra_pos < model_pos < yahoo_box_pos < yahoo_hdr_pos
+              and "Cash Conversion Cycle (วัน)" in multiples_source[extra_pos:model_pos]
+              and "SBC % of Revenue" in multiples_source[extra_pos:model_pos]
+              and "Dividend Yield" in multiples_source[yahoo_hdr_pos:]
+              and "Dividend Rate" in multiples_source[yahoo_hdr_pos:]
+              and "Ex-Dividend Date" in multiples_source[yahoo_hdr_pos:],
+              "SEC/Yahoo section grouping order")
+        check("Overview ratios: no (Yahoo) metric labels in source",
+              '(Yahoo)' not in multiples_source
+              and '(Yahoo)' not in app_source[
+                  app_source.index("def render_market_snapshot"):
+                  app_source.index("def render_earnings_dates")
+              ],
+              "(Yahoo) label remains")
         multiples_css_source = app_source[
             app_source.index(".st-key-overview_multiples_compact [data-testid=\"stVerticalBlock\"]"):
             app_source.index(".st-key-overview_multiples_compact [data-testid=\"stExpander\"]")
@@ -2681,7 +2714,11 @@ def main() -> int:
               and "margin-top: -" not in multiples_css_source
               and "margin-bottom: -" not in multiples_css_source
               and "min-height: 4.2rem" in multiples_css_source
-              and "border-radius: 8px" in multiples_css_source,
+              and "border-radius: 8px" in multiples_css_source
+              and "padding-left: 4px" in multiples_css_source
+              and "overflow: visible" in multiples_css_source
+              and ".st-key-overview_yahoo_section" in multiples_css_source
+              and "border-top: 1px solid" in multiples_css_source,
               "multiples CSS clipping risk")
         app_source = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
         check("กราฟราคาไม่ซ้ำซ้อน: render_price_chart ถูกเรียกครั้งเดียว",

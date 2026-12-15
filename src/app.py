@@ -3122,53 +3122,8 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
             sec_row_columns, sec_cards[row_start:row_start + 5], definitions
         )
 
-    yahoo_dividend = load_yahoo_dividend_snapshot(ticker) or {}
-    st.markdown("**[Yahoo · Display-only]**")
-    five_year_yield = yahoo_dividend.get("yahoo_five_year_avg_yield_pct")
-    five_year_caption = (
-        f"5Y Avg Yield: {format_metric(five_year_yield, 'percent')} · "
-        "Yahoo · Display-only"
-        if five_year_yield is not None
-        else "5Y Avg Yield: N/A · Yahoo · Display-only"
-    )
-    yahoo_dividend_cards = [
-        (
-            "Dividend Yield (Yahoo)",
-            format_metric(yahoo_dividend.get("yahoo_dividend_yield_pct"), "percent"),
-            None,
-            five_year_caption,
-        ),
-        (
-            "Dividend Rate (Yahoo)",
-            format_metric(yahoo_dividend.get("yahoo_dividend_rate"), "price"),
-            None,
-            None,
-        ),
-        (
-            "Ex-Dividend Date (Yahoo)",
-            str(yahoo_dividend.get("yahoo_ex_dividend_date") or "N/A"),
-            None,
-            None,
-        ),
-    ]
-    yahoo_dividend_columns = st.columns(5, gap="small")
-    _fill_metric_columns(yahoo_dividend_columns, yahoo_dividend_cards)
-
-    model = valuation.get("capital_model")
-    if valuation.get("is_bdc") or is_bdc_company(ticker):
-        st.markdown(f"**{BDC_CAPITAL_MODEL_LABEL}**")
-    model_cards = model_metric_cards(valuation)
-    if model_cards:
-        for row_start in range(0, len(model_cards), 5):
-            model_row_columns = st.columns(5, gap="small")
-            _fill_metric_columns(
-                model_row_columns, model_cards[row_start:row_start + 5], definitions
-            )
-    if model == "unclassified":
-        st.warning("Unclassified: ระงับการให้คะแนนอัตโนมัติ — แสดงเฉพาะตัวเลขดิบจาก SEC")
-    elif valuation.get("dcf_value") is None:
-        st.info(f"DCF ถูกปิดสำหรับโมเดล {format_capital_model(model)} ตามเกณฑ์ Capital Model")
-
+    # 4th SEC EDGAR row directly below FCF Yield / FCF Margin /
+    # Dividend Yield / Enterprise Value.
     extra_columns = st.columns(5, gap="small")
     ccc = valuation.get("ccc_days")
     ccc_help = definitions.get("Cash Conversion Cycle (วัน)", {}).get("formula", "") + " | " + (
@@ -3195,6 +3150,54 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
         ),
     ]
     _fill_metric_columns(extra_columns, extra_cards)
+
+    model = valuation.get("capital_model")
+    if valuation.get("is_bdc") or is_bdc_company(ticker):
+        st.markdown(f"**{BDC_CAPITAL_MODEL_LABEL}**")
+    model_cards = model_metric_cards(valuation)
+    if model_cards:
+        for row_start in range(0, len(model_cards), 5):
+            model_row_columns = st.columns(5, gap="small")
+            _fill_metric_columns(
+                model_row_columns, model_cards[row_start:row_start + 5], definitions
+            )
+    if model == "unclassified":
+        st.warning("Unclassified: ระงับการให้คะแนนอัตโนมัติ — แสดงเฉพาะตัวเลขดิบจาก SEC")
+    elif valuation.get("dcf_value") is None:
+        st.info(f"DCF ถูกปิดสำหรับโมเดล {format_capital_model(model)} ตามเกณฑ์ Capital Model")
+
+    with st.container(key="overview_yahoo_section"):
+        st.markdown("**[Yahoo · Display-only]**")
+        yahoo_dividend = load_yahoo_dividend_snapshot(ticker) or {}
+        five_year_yield = yahoo_dividend.get("yahoo_five_year_avg_yield_pct")
+        five_year_caption = (
+            f"5Y Avg Yield: {format_metric(five_year_yield, 'percent')} · "
+            "Yahoo · Display-only"
+            if five_year_yield is not None
+            else "5Y Avg Yield: N/A · Yahoo · Display-only"
+        )
+        yahoo_dividend_cards = [
+            (
+                "Dividend Yield",
+                format_metric(yahoo_dividend.get("yahoo_dividend_yield_pct"), "percent"),
+                None,
+                five_year_caption,
+            ),
+            (
+                "Dividend Rate",
+                format_metric(yahoo_dividend.get("yahoo_dividend_rate"), "price"),
+                None,
+                None,
+            ),
+            (
+                "Ex-Dividend Date",
+                str(yahoo_dividend.get("yahoo_ex_dividend_date") or "N/A"),
+                None,
+                None,
+            ),
+        ]
+        yahoo_dividend_columns = st.columns(5, gap="small")
+        _fill_metric_columns(yahoo_dividend_columns, yahoo_dividend_cards)
 
 
     with st.expander("ที่มาและสูตรการคำนวณตัวชี้วัด (Formula & SEC Source)"):
@@ -4573,7 +4576,7 @@ def render_revenue_margin(ticker: str) -> None:
     render_segment_kpis(ticker, segments, analysis)
 
 
-PRICE_SOURCE_LABEL = "แหล่งข้อมูลราคา: yahoofinance"
+PRICE_SOURCE_LABEL = "Powered by Yahoofinance"
 
 PRICE_TIMEFRAMES = {
     "1H": {"interval": "1h", "period": "6mo"},
@@ -4889,7 +4892,6 @@ def render_price_chart(ticker: str) -> None:
         st.info("ยังไม่สามารถสร้างกราฟราคาได้จากข้อมูลที่มี")
         return
     st.plotly_chart(figure, use_container_width=True)
-    st.caption(PRICE_SOURCE_LABEL)
 
 
 def _safe_float(value) -> float | None:
@@ -5406,7 +5408,7 @@ def render_market_snapshot(snapshot: dict | None) -> None:
     price = snapshot.get("price")
     change = snapshot.get("change_pct")
     columns[0].metric(
-        "ราคาล่าสุด (Yahoo)",
+        "ราคาล่าสุด",
         f"${price:,.2f}" if price is not None else "N/A",
         delta=f"{change:+.2f}%" if change is not None else None,
     )
@@ -5450,14 +5452,14 @@ def render_market_snapshot(snapshot: dict | None) -> None:
         else snapshot.get("forward_eps_usd")
     )
     detail_columns[0].metric(
-        "Forward EPS (Yahoo)",
+        "Forward EPS",
         f"${forward_eps:,.2f}" if forward_eps is not None else "N/A",
     )
     growth = snapshot.get("growth_estimate")
     if growth is None:
         growth = snapshot.get("earnings_growth")
     detail_columns[1].metric(
-        "Earnings Growth (Yahoo)",
+        "Earnings Growth",
         _format_yahoo_growth_pct(growth),
     )
     dividend_rate = _safe_float(
@@ -5466,7 +5468,7 @@ def render_market_snapshot(snapshot: dict | None) -> None:
         else snapshot.get("yahoo_dividend_rate")
     )
     detail_columns[2].metric(
-        "Dividend Rate (Yahoo)",
+        "Dividend Rate",
         f"${dividend_rate:,.2f}" if dividend_rate is not None else "N/A",
     )
     dividend_yield = _safe_float(
@@ -5475,7 +5477,7 @@ def render_market_snapshot(snapshot: dict | None) -> None:
         else snapshot.get("yahoo_dividend_yield_pct")
     )
     detail_columns[3].metric(
-        "Dividend Yield (Yahoo)",
+        "Dividend Yield",
         f"{dividend_yield:,.2f}%" if dividend_yield is not None else "N/A",
     )
 
@@ -7032,12 +7034,18 @@ def render_stock_analysis() -> None:
             .st-key-overview_multiples_compact [data-testid="stHorizontalBlock"] {
                 gap: 0.65rem;
                 align-items: stretch;
+                padding: 0.12rem 0 0.18rem 0;
+                overflow: visible;
+            }
+            .st-key-overview_multiples_compact [data-testid="stMarkdownContainer"] {
+                padding-left: 4px;
+                overflow: visible;
             }
             .st-key-overview_multiples_compact [data-testid="stMarkdownContainer"] h3 {
                 font-size: 1.15rem;
                 line-height: 1.4;
                 margin: 0.4rem 0 0.35rem 0;
-                padding: 0.05rem 0 0.1rem 0;
+                padding: 0.05rem 0 0.1rem 4px;
                 letter-spacing: -0.01em;
                 overflow: visible;
             }
@@ -7059,9 +7067,23 @@ def render_stock_analysis() -> None:
                 border: 1px solid rgba(128,128,128,0.22);
                 border-radius: 8px;
                 background: rgba(128,128,128,0.04);
+                overflow: visible;
             }
             .st-key-overview_multiples_compact [data-testid="stMarkdownContainer"] p {
-                margin-bottom: 0.18rem;
+                margin: 0.2rem 0 0.24rem 0;
+                padding-left: 2px;
+                line-height: 1.35;
+                overflow: visible;
+            }
+            .st-key-overview_multiples_compact [data-testid="stMarkdownContainer"] p strong {
+                padding-left: 0;
+            }
+            .st-key-overview_yahoo_section {
+                margin-top: 0.85rem;
+                padding-top: 0.6rem;
+                padding-left: 2px;
+                border-top: 1px solid rgba(128,128,128,0.25);
+                overflow: visible;
             }
             .st-key-overview_multiples_compact [data-testid="stExpander"] {
                 margin-top: 0.15rem;
@@ -7104,7 +7126,7 @@ def render_stock_analysis() -> None:
             snapshot = get_market_snapshot_for_display(ticker)
             render_market_snapshot(snapshot)
             render_price_chart(ticker)
-            st.caption("ข้อมูลตลาดและคาดการณ์จาก Yahoo Finance (เพื่ออ้างอิงเท่านั้น)")
+            st.caption("Powered by Yahoofinance")
             with st.container(key="overview_multiples_compact"):
                 render_multiples_overview(ticker)
 
