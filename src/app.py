@@ -116,7 +116,6 @@ from src.pdf_exporter import (  # noqa: E402
     SECTION_LABELS as PDF_SECTION_LABELS,
     SELECTABLE_SECTIONS as PDF_SELECTABLE_SECTIONS,
     build_stock_report_html,
-    get_stock_cover_data,
     render_pdf_bytes,
     resolve_page_order as resolve_pdf_page_order,
 )
@@ -9807,74 +9806,6 @@ def move_pdf_section_order(order, page_id: str, direction: int,
 
 def render_export_pdf_tab(ticker: str) -> None:
     st.subheader("📄 Export PDF")
-    st.caption(
-        "สร้างรายงาน PDF แบบมือถือ/iPad-ready จากข้อมูล SQLite ล้วน "
-        "(ไม่ดึงเครือข่าย; ต้องกดปุ่มสร้างไฟล์ PDF เท่านั้น)"
-    )
-    try:
-        cover = get_stock_cover_data(ticker)
-    except Exception as exc:
-        st.error(f"โหลดข้อมูลหน้า Cover ไม่สำเร็จ: {type(exc).__name__}: {exc}")
-        return
-
-    st.markdown("### Page 1 — Stock Cover & Data Update Timestamps")
-    st.markdown(
-        f"**{cover.get('ticker')} — {cover.get('company_name')}**\n\n"
-        f"Sector / Industry: {cover.get('sector_industry') or 'N/A'} "
-        f"{('· SIC ' + str(cover.get('sic_code'))) if cover.get('sic_code') else ''}"
-    )
-    page_cols = st.columns(3, gap="small")
-    page_cols[0].metric(
-        "Capital Model",
-        str(cover.get("capital_model_label") or cover.get("capital_model") or "N/A"),
-    )
-    page_cols[1].metric(
-        "Current Market Price",
-        format_metric(cover.get("price"), "price"),
-    )
-    page_cols[2].metric(
-        "Price Zone",
-        str(cover.get("zone_label") or "N/A"),
-    )
-    st.markdown("#### Data Update Timestamps")
-    for label, value in (cover.get("timestamps") or {}).items():
-        st.markdown(f"- **{label}:** {value}")
-
-    with st.expander("Executive Valuation & Quality Summary (Page 1 Preview)", expanded=True):
-        valuation = cover.get("valuation")
-        summary_cols = st.columns(2, gap="small")
-        if valuation is not None:
-            summary_cols[0].metric(
-                "Quality Score",
-                format_metric(valuation.quality_score_pct, "percent"),
-                help=str(valuation.quality_verdict or "N/A"),
-            )
-            summary_cols[1].metric(
-                "Valuation Score",
-                format_metric(valuation.valuation_score_pct, "percent"),
-                help=str(valuation.valuation_verdict or "N/A"),
-            )
-            fair_cols = st.columns(2, gap="small")
-            fair_cols[0].metric(
-                "DCF Fair Value",
-                format_metric(cover.get("dcf_fair_value"), "price"),
-            )
-            fair_cols[1].metric(
-                "Relative / DDM Fair Value",
-                format_metric(cover.get("sector_fair_value"), "price"),
-            )
-            fair_cols2 = st.columns(2, gap="small")
-            fair_cols2[0].metric(
-                "Benjamin Graham Fair Value",
-                format_metric(cover.get("graham_base"), "price"),
-            )
-            fair_cols2[1].metric(
-                "Target Buy / Buy Zone Threshold",
-                format_metric((cover.get("zones") or {}).get("buy_zone_max"), "price"),
-            )
-        else:
-            st.info("ไม่มีข้อมูล Valuation สำหรับ summary")
-
     orientation_label = st.radio(
         "รูปแบบหน้ากระดาษ",
         options=[

@@ -4357,13 +4357,14 @@ def main() -> int:
             app_source.index("def render_export_pdf_tab"):
             app_source.index("def render_stock_analysis")
         ]
-        check("PDF tab: Page 1 preview + timestamps + controls + zero auto-render",
-              "Page 1 — Stock Cover & Data Update Timestamps" in pdf_markdown
-              and "Data Update Timestamps" in pdf_markdown
-              and "SEC Filings / Financials updated" in pdf_markdown
-              and "Market & Technical Indicators updated" in pdf_markdown
-              and "Dividend History updated" in pdf_markdown
-              and "PDF Exported timestamp" in pdf_markdown
+        check("PDF tab: streamlined controls at top, no on-screen Page 1 preview blocks",
+              "Page 1 — Stock Cover & Data Update Timestamps" not in pdf_markdown
+              and "Data Update Timestamps" not in pdf_markdown
+              and "Executive Valuation & Quality Summary (Page 1 Preview)" not in pdf_markdown
+              and "SEC Filings / Financials updated" not in pdf_markdown
+              and "get_stock_cover_data" not in pdf_render_source
+              and "Page 1 — Stock Cover & Data Update Timestamps" not in pdf_render_source
+              and "Executive Valuation & Quality Summary (Page 1 Preview)" not in pdf_render_source
               and "Local AI Output:" in pdf_markdown
               and "DeepSeek API Output:" in pdf_markdown
               and {"เลือกทั้งหมด", "ล้างการเลือก", "สร้างไฟล์ PDF"}
@@ -4379,13 +4380,16 @@ def main() -> int:
                                    "Valuation Engine", "ข่าว",
                                    "AI Analysis (Local AI)",
                                    "AI Analysis (DeepSeek API)"))
-              and "if generate_clicked:" in pdf_render_source
-              and pdf_render_source.index("if generate_clicked:")
+              and pdf_render_source.index("def render_export_pdf_tab")
+              < pdf_render_source.index("orientation_label = st.radio")
+              < pdf_render_source.index('st.markdown("#### Selectable Sections")')
+              < pdf_render_source.index("#### ลำดับการแสดงผลใน PDF (Output Order)")
+              < pdf_render_source.index('st.markdown("#### Section & Output Readiness")')
+              < pdf_render_source.index("if generate_clicked:")
               < pdf_render_source.index("build_stock_report_html(")
               < pdf_render_source.index("render_pdf_bytes(")
               and "st.download_button(" in pdf_render_source
               and "_Analysis_" in pdf_render_source
-              and "get_stock_cover_data(ticker)" in pdf_render_source
               and "render_pdf_bytes(" not in pdf_render_source.split(
                   "if generate_clicked:")[0],
               str((pdf_checkbox_labels[:10],
