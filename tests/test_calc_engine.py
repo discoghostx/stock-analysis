@@ -1240,10 +1240,10 @@ def main() -> int:
               "Period End", "Revenue", "Gross Profit & Margin %",
               "Operating Income & Margin %", "Net Income & Margin %",
               "Diluted EPS", "Operating Cash Flow (CFO)", "Capex",
-              "Real FCF", "Total Debt", "Cash & Equivalents",
+              "FCF", "Real FCF (FCF - SBC)", "Total Debt", "Cash & Equivalents",
               "Total Stockholders' Equity", "ROIC / ROE",
           ))
-          and "| FY2025 | 2025-11-02 | 63.89B | 43.29B (67.77%) | 25.48B (39.89%) | 23.13B (36.20%) | 4.77 | 27.54B | 623.00M | 26.91B | 65.14B | 16.18B | 81.29B | 19.91% / 28.45% |" in avgo_context
+          and "| FY2025 | 2025-11-02 | 63.89B | 43.29B (67.77%) | 25.48B (39.89%) | 23.13B (36.20%) | 4.77 | 27.54B | 623.00M | 26.91B | 19.35B | 65.14B | 16.18B | 81.29B | 19.91% / 28.45% |" in avgo_context
           and "| FY2024 | 2024-11-03 | 51.57B | 32.51B (63.03%) |" in avgo_context,
           avgo_context[avgo_context.find("### Multi-Year"):
                         avgo_context.find("### Multi-Year") + 1400])

@@ -83,6 +83,38 @@ STOCK_MASTER_AI_PROMPT = """คุณคือ "Stock Master AI" นักวิ
 
 
 
+AI_ANALYSIS_PHASE_SPECS = (
+    {
+        "phase": 1,
+        "sections": (1, 2, 3),
+        "label": "Sections 1) – 3)",
+        "focus": "Overview, Business & Segment Mix, Operational Deep Dive",
+    },
+    {
+        "phase": 2,
+        "sections": (4,),
+        "label": "Section 4) — Multi-year financial table",
+        "focus": "Multi-year financial performance table + analysis (full table)",
+    },
+    {
+        "phase": 3,
+        "sections": (5, 6, 7),
+        "label": "Sections 5) – 7)",
+        "focus": "Dividend History, Technical Analysis, Latest News & Form 8-K",
+    },
+    {
+        "phase": 4,
+        "sections": (8, 9, 10),
+        "label": "Sections 8) – 10)",
+        "focus": "Key Risks, Portfolio Fit & Entry Strategy, Executive Bullet Points",
+    },
+)
+AI_ANALYSIS_SECTION_HEADING_RE = re.compile(
+    r"(?m)^\s*(?:#{1,6}\s*)?(?:\*\*)?(10|[1-9])\s*[.)](?:\*\*)?\s+"
+)
+AI_ANALYSIS_INCOMPLETE_PREFIX = "⚠️ คำตอบไม่สมบูรณ์ (INCOMPLETE)"
+
+
 class AIEngineError(RuntimeError):
     """Raised when an AI provider cannot complete an analysis."""
 
@@ -467,13 +499,18 @@ def _stream_chat_completion(
     fallback,
     continuation_payload_builder=None,
     max_continuations: int = MAX_CONTINUATIONS,
+    completion_checker=None,
+    emit_truncation_warning: bool = True,
 ):
     """Stream an OpenAI-compatible response with fallback and auto-continuation.
 
     If a pass finishes with finish_reason="length" before numbered sections
     1-10 are all present, up to max_continuations continuation passes are run
-    seamlessly inside the same stream.
+    seamlessly inside the same stream. Per-phase generation can provide a
+    custom completion_checker and disable the monolithic warning so the phase
+    orchestrator can validate/retry explicitly.
     """
+    checker = completion_checker or _has_all_ten_sections
     accumulated = ""
     continuations_used = 0
     active_payload = dict(payload)
@@ -553,20 +590,22 @@ def _stream_chat_completion(
             finish_reason == "length"
             and continuation_payload_builder is not None
             and continuations_used < max_continuations
-            and not _has_all_ten_sections(accumulated)
+            and not checker(accumulated)
         ):
             continuations_used += 1
             active_payload = continuation_payload_builder(accumulated)
             first_pass = False
             continue
 
-        if finish_reason == "length" and not _has_all_ten_sections(accumulated):
-            yield "\n\n" + TRUNCATION_WARNING
+        if finish_reason == "length" and not checker(accumulated):
+            if emit_truncation_warning:
+                yield "\n\n" + TRUNCATION_WARNING
         return
 
     # A continuation pass failed or returned nothing; keep already-streamed text.
-    if finish_reason == "length" and not _has_all_ten_sections(accumulated):
-        yield "\n\n" + TRUNCATION_WARNING
+    if finish_reason == "length" and not checker(accumulated):
+        if emit_truncation_warning:
+            yield "\n\n" + TRUNCATION_WARNING
 
 
 def run_local_ai_analysis(
@@ -723,4 +762,427 @@ def stream_deepseek_analysis(
         ),
         continuation_payload_builder=_deepseek_continuation_payload,
         max_continuations=MAX_CONTINUATIONS,
+    )
+
+
+def section_numbers_in_text(text: str) -> list[int]:
+    """Return sorted numbered section numbers (1–10) found in markdown."""
+    return sorted({
+        int(match.group(1))
+        for match in AI_ANALYSIS_SECTION_HEADING_RE.finditer(str(text or ""))
+    })
+
+
+def _has_required_sections(text: str, sections) -> bool:
+    found = set(section_numbers_in_text(text))
+    required = {int(item) for item in (sections or ())}
+    return required <= found
+
+
+def validate_markdown_tables(text: str) -> list[dict[str, Any]]:
+    """Return issues for markdown tables that are unclosed or end mid-row."""
+    lines = str(text or "").splitlines()
+    blocks: list[list[tuple[int, str]]] = []
+    current: list[tuple[int, str]] = []
+    for line_no, raw in enumerate(lines, start=1):
+        if raw.strip().startswith("|"):
+            current.append((line_no, raw.strip()))
+        elif current:
+            blocks.append(current)
+            current = []
+    if current:
+        blocks.append(current)
+
+    issues: list[dict[str, Any]] = []
+    for block in blocks:
+        header_cells = (
+            block[0][1][1:-1].split("|")
+            if block[0][1].startswith("|") and block[0][1].endswith("|")
+            else None
+        )
+        for line_no, row in block:
+            if not row.startswith("|") or not row.endswith("|"):
+                issues.append({
+                    "line": line_no,
+                    "reason": "row_not_closed",
+                    "text": row[:220],
+                })
+                continue
+            cells = row[1:-1].split("|")
+            if header_cells is not None and len(cells) != len(header_cells):
+                issues.append({
+                    "line": line_no,
+                    "reason": "column_count_mismatch",
+                    "expected_columns": len(header_cells),
+                    "actual_columns": len(cells),
+                    "text": row[:220],
+                })
+    return issues
+
+
+def validate_ai_analysis_report(markdown: str) -> dict[str, Any]:
+    """Validate all 10 numbered sections and that markdown tables end cleanly."""
+    text = str(markdown or "")
+    found = section_numbers_in_text(text)
+    missing = [num for num in range(1, 11) if num not in set(found)]
+    table_issues = validate_markdown_tables(text)
+    is_complete = not missing and not table_issues
+    return {
+        "sections_found": found,
+        "missing_sections": missing,
+        "has_all_sections": not missing,
+        "table_issues": table_issues,
+        "tables_valid": not table_issues,
+        "is_complete": is_complete,
+    }
+
+
+def _phase_spec(phase) -> dict[str, Any]:
+    if isinstance(phase, dict):
+        phase_number = int(phase.get("phase") or 0)
+    else:
+        phase_number = int(phase)
+    for spec in AI_ANALYSIS_PHASE_SPECS:
+        if spec["phase"] == phase_number:
+            return spec
+    raise ValueError(f"unknown AI analysis phase: {phase!r}")
+
+
+def build_ai_analysis_phase_prompt(
+    base_prompt: str | None,
+    phase,
+    retry_sections=None,
+    retry_reason: str | None = None,
+) -> str:
+    """Build a phase-scoped prompt from the single master prompt source."""
+    spec = _phase_spec(phase)
+    base = (base_prompt or STOCK_MASTER_AI_PROMPT).strip()
+    sections = tuple(spec["sections"])
+    section_labels = ", ".join(f"{num})" for num in sections)
+    if spec["phase"] == 2:
+        focus = (
+            "เขียนเฉพาะข้อ 4) เท่านั้น (Multi-year Financial Performance, Cash Flow, "
+            "Debt, Margins, ROIC/ROE) — ให้สร้างตาราง Markdown ของ Section 4 "
+            "โดยคัดลอก/เรียบเรียงข้อมูลจาก Context ให้ครบทุกปีที่มีใน Context "
+            "(เรียงปีล่าสุดก่อน) ต้องมีหัวตาราง แถวคั่น |---| และทุกแถวปิดท้ายด้วย | "
+            "ห้ามตัดกลางตาราง ห้ามตัดกลางตัวเลข และห้ามเขียนข้อ 5) หรือข้ออื่น "
+            "จากนั้นเพิ่มบทวิเคราะห์สั้น ๆ ใต้ตาราง"
+        )
+    else:
+        focus = (
+            f"เขียนเฉพาะข้อ {sections[0]}) ถึงข้อ {sections[-1]}) เท่านั้น "
+            f"(รวมหัวข้อย่อยของข้อเหล่านี้) โดยเริ่มต้นที่หัวข้อ {sections[0]}) "
+            f"และจบที่หัวข้อ {sections[-1]}) — ห้ามเขียนข้ออื่นนอกช่วง {section_labels} "
+            "และใช้รูปแบบหัวข้อ \"1) ...\" / \"2) ...\" ตามหมายเลขเดิม"
+        )
+    retry_block = ""
+    if retry_sections is not None or retry_reason:
+        target = tuple(int(num) for num in (retry_sections or sections))
+        target_labels = ", ".join(f"{num})" for num in target)
+        reason_text = (retry_reason or "ผลลัพธ์ก่อนหน้าไม่ครบถ้วน").strip()
+        retry_block = (
+            f"\n\nคำสั่ง RETRY (Phase {spec['phase']}/4): {reason_text} — "
+            f"กรุณาเขียนเฉพาะข้อ {target_labels} ใหม่ทั้งหมดให้ครบถ้วน "
+            "ตามรูปแบบที่กำหนด และปิดทุกแถวของตาราง Markdown ด้วย |"
+        )
+    return (
+        f"{base}\n\n---\n"
+        f"[PHASE {spec['phase']}/4 — {spec['label']}]\n"
+        f"{focus}"
+        f"{retry_block}"
+    )
+
+
+def _collect_stream_text(result) -> str:
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result
+    return "".join(str(part) for part in result)
+
+
+def _extract_section_blocks(text: str) -> dict[int, str]:
+    """Split markdown into numbered section blocks keyed by section number."""
+    source = str(text or "")
+    matches = list(AI_ANALYSIS_SECTION_HEADING_RE.finditer(source))
+    blocks: dict[int, str] = {}
+    for index, match in enumerate(matches):
+        number = int(match.group(1))
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(source)
+        blocks[number] = source[match.start():end].strip()
+    return blocks
+
+
+def _phase_issue_count(text: str, spec: dict[str, Any]) -> int:
+    missing = len([num for num in spec["sections"]
+                   if num not in set(section_numbers_in_text(text))])
+    return missing + len(validate_markdown_tables(text))
+
+
+def _assemble_phase_outputs(phase_results: dict[int, dict[str, Any]]) -> str:
+    parts = [
+        str(phase_results[spec["phase"]].get("text") or "").strip()
+        for spec in AI_ANALYSIS_PHASE_SPECS
+        if str(phase_results.get(spec["phase"], {}).get("text") or "").strip()
+    ]
+    return "\n\n".join(parts).strip()
+
+
+def generate_ai_analysis_phases(
+    context: str,
+    stream_callable,
+    *,
+    base_prompt: str | None = None,
+    max_retries: int = 1,
+) -> dict[str, Any]:
+    """Generate the 10-section report in 4 sequential phases with validation.
+
+    ``stream_callable(phase_prompt, meta)`` must return either the complete
+    markdown string for the phase or an iterable of streamed chunks. It is
+    called sequentially for phases 1–4; targeted retries re-call only the
+    affected phase. The returned markdown gets an explicit incomplete warning
+    appended when sections are still missing or a table is malformed/mid-row.
+    """
+    if not callable(stream_callable):
+        raise TypeError("stream_callable must be callable")
+    base = base_prompt or STOCK_MASTER_AI_PROMPT
+    phase_results: dict[int, dict[str, Any]] = {}
+    phase_calls: list[dict[str, Any]] = []
+
+    for spec in AI_ANALYSIS_PHASE_SPECS:
+        phase_prompt = build_ai_analysis_phase_prompt(base, spec)
+        meta = {
+            "phase": spec["phase"],
+            "sections": tuple(spec["sections"]),
+            "label": spec["label"],
+            "is_retry": False,
+            "attempt": 1,
+            "retry_sections": [],
+            "retry_reason": None,
+        }
+        phase_calls.append({"phase": spec["phase"], "is_retry": False,
+                            "prompt": phase_prompt})
+        raw = stream_callable(phase_prompt, meta)
+        text = _collect_stream_text(raw).strip()
+        phase_results[spec["phase"]] = {
+            "phase": spec["phase"],
+            "sections": list(spec["sections"]),
+            "label": spec["label"],
+            "text": text,
+            "attempts": 1,
+            "prompt": phase_prompt,
+        }
+
+    retries: list[dict[str, Any]] = []
+    attempts_allowed = max(0, int(max_retries or 0))
+    validation = validate_ai_analysis_report(
+        _assemble_phase_outputs(phase_results)
+    )
+    for attempt in range(1, attempts_allowed + 1):
+        if validation["is_complete"]:
+            break
+        missing = set(validation["missing_sections"])
+        targets: list[tuple[dict[str, Any], list[int], bool]] = []
+        for spec in AI_ANALYSIS_PHASE_SPECS:
+            phase_number = spec["phase"]
+            phase_missing = [num for num in spec["sections"] if num in missing]
+            phase_table_issue = bool(validate_markdown_tables(
+                phase_results[phase_number].get("text") or ""
+            ))
+            if phase_missing or phase_table_issue:
+                targets.append((spec, phase_missing, phase_table_issue))
+        if not targets and not validation["tables_valid"]:
+            # Global table issue without a localized block: retry Section 4.
+            targets.append((_phase_spec(2), [], True))
+
+        for spec, phase_missing, phase_table_issue in targets:
+            phase_number = spec["phase"]
+            reasons: list[str] = []
+            if phase_missing:
+                reasons.append(
+                    "ขาดหัวข้อ " + ", ".join(f"{num})" for num in phase_missing)
+                )
+            if phase_table_issue:
+                reasons.append(
+                    "ตาราง Markdown ไม่สมบูรณ์หรือถูกตัดกลางแถว (ทุกแถวต้องปิดด้วย |)"
+                )
+            reason = "; ".join(reasons) or "ผลลัพธ์ก่อนหน้าไม่ครบถ้วน"
+            retry_prompt = build_ai_analysis_phase_prompt(
+                base, spec, retry_sections=spec["sections"],
+                retry_reason=reason,
+            )
+            retry_meta = {
+                "phase": phase_number,
+                "sections": tuple(spec["sections"]),
+                "label": spec["label"],
+                "is_retry": True,
+                "attempt": attempt + 1,
+                "retry_sections": list(spec["sections"]),
+                "retry_reason": reason,
+            }
+            phase_calls.append({"phase": phase_number, "is_retry": True,
+                                "prompt": retry_prompt})
+            raw = stream_callable(retry_prompt, retry_meta)
+            retry_text = _collect_stream_text(raw).strip()
+            old_text = str(phase_results[phase_number].get("text") or "")
+            new_text = old_text
+            if retry_text:
+                old_issues = _phase_issue_count(old_text, spec)
+                retry_missing = [
+                    num for num in spec["sections"]
+                    if num not in set(section_numbers_in_text(retry_text))
+                ]
+                if not retry_missing and not validate_markdown_tables(retry_text):
+                    new_text = retry_text
+                else:
+                    # Merge blocks from targeted retry without losing old sections.
+                    merged_blocks = _extract_section_blocks(old_text)
+                    retry_blocks = _extract_section_blocks(retry_text)
+                    merged_blocks.update(retry_blocks)
+                    if all(num in merged_blocks for num in spec["sections"]):
+                        prefix = ""
+                        old_matches = list(AI_ANALYSIS_SECTION_HEADING_RE.finditer(old_text))
+                        if old_matches and old_matches[0].start() > 0:
+                            prefix = old_text[:old_matches[0].start()].strip()
+                        ordered = "\n\n".join(
+                            merged_blocks[num].strip() for num in spec["sections"]
+                        )
+                        new_text = (prefix + "\n\n" + ordered).strip() if prefix else ordered
+                    elif _phase_issue_count(retry_text, spec) <= old_issues:
+                        new_text = retry_text
+            if new_text != old_text:
+                phase_results[phase_number]["text"] = new_text
+                phase_results[phase_number]["attempts"] += 1
+                phase_results[phase_number]["prompt"] = retry_prompt
+            retries.append({
+                "phase": phase_number,
+                "attempt": attempt + 1,
+                "reason": reason,
+                "changed": new_text != old_text,
+            })
+        validation = validate_ai_analysis_report(
+            _assemble_phase_outputs(phase_results)
+        )
+
+    markdown = _assemble_phase_outputs(phase_results)
+    warnings: list[str] = []
+    if not validation["is_complete"]:
+        details: list[str] = []
+        if validation["missing_sections"]:
+            details.append(
+                "ขาดหัวข้อ " + ", ".join(
+                    f"{num})" for num in validation["missing_sections"]
+                )
+            )
+        if validation["table_issues"]:
+            first = validation["table_issues"][0]
+            details.append(
+                f"ตาราง Markdown ไม่สมบูรณ์ ({len(validation['table_issues'])} "
+                f"แถว/จุด เช่นบรรทัด {first.get('line')}: {first.get('reason')})"
+            )
+        warning = AI_ANALYSIS_INCOMPLETE_PREFIX + " — " + " | ".join(details)
+        warnings.append(warning)
+        markdown = (markdown + "\n\n" + warning).strip()
+
+    return {
+        "markdown": markdown,
+        "phases": [phase_results[spec["phase"]] for spec in AI_ANALYSIS_PHASE_SPECS],
+        "validation": validation,
+        "is_complete": bool(validation["is_complete"]),
+        "complete": bool(validation["is_complete"]),
+        "warnings": warnings,
+        "retries": retries,
+        "phase_calls": phase_calls,
+        "phase_count": len(AI_ANALYSIS_PHASE_SPECS),
+    }
+
+
+def stream_local_ai_analysis_phase(
+    context: str,
+    base_url: str = LOCAL_DEFAULT_BASE_URL,
+    model_name: str = LOCAL_DEFAULT_MODEL,
+    prompt: str | None = None,
+    expected_sections: tuple[int, ...] | None = None,
+):
+    """Stream one phase (no cross-phase auto-continue; retries are orchestrated)."""
+    available = list_local_ai_models(base_url)
+    actual_model = resolve_local_model(model_name, available)
+    payload = _completion_payload(
+        actual_model, context, prompt=prompt, stream=True,
+        max_tokens=LOCAL_MAX_TOKENS,
+    )
+    checker = (
+        (lambda text: _has_required_sections(text, expected_sections))
+        if expected_sections else _has_all_ten_sections
+    )
+    yield from _stream_chat_completion(
+        _chat_url(base_url),
+        payload,
+        None,
+        lambda: run_local_ai_analysis(
+            context, base_url=base_url, model_name=model_name, prompt=prompt,
+        ),
+        continuation_payload_builder=None,
+        max_continuations=0,
+        completion_checker=checker,
+        emit_truncation_warning=False,
+    )
+
+
+def stream_deepseek_analysis_phase(
+    context: str,
+    api_key: str | None = None,
+    model_name: str = DEEPSEEK_DEFAULT_MODEL,
+    prompt: str | None = None,
+    expected_sections: tuple[int, ...] | None = None,
+):
+    """Stream one DeepSeek phase (orchestrator handles validation/retries)."""
+    key = (api_key or os.getenv("DEEPSEEK_API_KEY") or "").strip()
+    if not key:
+        raise AIEngineError("ไม่พบ DEEPSEEK_API_KEY")
+    if model_name not in DEEPSEEK_MODELS:
+        raise AIEngineError(f"ไม่รองรับ DeepSeek model: {model_name}")
+    max_tokens = DEEPSEEK_MAX_TOKENS.get(model_name, 8192)
+    payload = _completion_payload(
+        model_name, context, prompt=prompt, stream=True,
+        max_tokens=max_tokens,
+    )
+    checker = (
+        (lambda text: _has_required_sections(text, expected_sections))
+        if expected_sections else _has_all_ten_sections
+    )
+    yield from _stream_chat_completion(
+        DEEPSEEK_ENDPOINT,
+        payload,
+        {"Authorization": f"Bearer {key}",
+         "Content-Type": "application/json"},
+        lambda: run_deepseek_analysis(
+            context, api_key=key, model_name=model_name, prompt=prompt,
+        ),
+        continuation_payload_builder=None,
+        max_continuations=0,
+        completion_checker=checker,
+        emit_truncation_warning=False,
+    )
+
+
+def generate_local_ai_analysis_phases(
+    context: str,
+    *,
+    base_url: str = LOCAL_DEFAULT_BASE_URL,
+    model_name: str = LOCAL_DEFAULT_MODEL,
+    prompt: str | None = None,
+    on_phase=None,
+    max_retries: int = 1,
+) -> dict[str, Any]:
+    """Convenience 4-phase Local AI runner (default model remains qwen4-35b-a3b)."""
+    def _stream(phase_prompt: str, meta: dict[str, Any]):
+        if callable(on_phase):
+            on_phase(phase_prompt, meta)
+        return "".join(stream_local_ai_analysis_phase(
+            context, base_url=base_url, model_name=model_name,
+            prompt=phase_prompt, expected_sections=tuple(meta["sections"]),
+        ))
+    return generate_ai_analysis_phases(
+        context, _stream, base_prompt=prompt, max_retries=max_retries,
     )

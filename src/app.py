@@ -124,6 +124,7 @@ from src import filing_text, product_summary, ingestor  # noqa: E402
 
 from src.ai_engine import (  # noqa: E402
     AIEngineError,
+    AI_ANALYSIS_PHASE_SPECS,
     DEEPSEEK_DEFAULT_MODEL,
     DEEPSEEK_MODELS,
     LOCAL_DEFAULT_BASE_URL,
@@ -131,11 +132,14 @@ from src.ai_engine import (  # noqa: E402
     LOCAL_MODEL_OPTIONS,
     STOCK_MASTER_AI_PROMPT,
     ensure_local_lm_ready,
+    generate_ai_analysis_phases,
     list_local_ai_models,
     run_deepseek_analysis,
     run_local_ai_analysis,
     stream_deepseek_analysis,
+    stream_deepseek_analysis_phase,
     stream_local_ai_analysis,
+    stream_local_ai_analysis_phase,
     unload_local_models,
 )
 from src.news_fetcher import (  # noqa: E402
@@ -149,32 +153,6 @@ from src.news_fetcher import (  # noqa: E402
 )
 
 FINANCIAL_MODELS = {"bank", "insurance", "reit"}
-
-STOCK_MASTER_AI_PROMPT = """คุณคือ "Stock Master AI" นักวิเคราะห์หุ้นระดับสถาบันที่ยึดข้อเท็จจริงเท่านั้น
-
-กติกาเข้มงวด:
-- ใช้ข้อมูลจาก Context (SEC EDGAR + Yahoo Finance Dividend/Technical Display-Only) เท่านั้น ห้ามเดา ห้ามแต่งตัวเลข ห้ามดึงข้อมูลจากความจำหรือข่าวภายนอก
-- หากรายการใดไม่มีข้อมูลใน Context ให้เขียนว่า "ไม่มีข้อมูลในระบบ" ทันที
-- ระบุแหล่งที่มาและหน่วยของตัวเลขทุกครั้ง (SEC EDGAR / Yahoo Finance Display-Only / USD / สกุลเงินรายงาน)
-- ห้ามใช้ Yahoo dividend หรือ technical indicators ไปแทนที่ SEC payout ratio, SEC dividend_yield_pct, DDM หรือ valuation formulas
-- Technical Analysis ให้ใช้จากหัวข้อ "Technical Indicators (Yahoo Finance — Display-Only)" ใน Context (Candlestick, Volume, EMA 200, RSI 14, MACD); หากไม่มีข้อมูลในระบบให้ระบุ "ไม่มีข้อมูลในระบบ"
-- Pay Date ของเงินปันผลไม่มีข้อมูลในระบบ (yfinance ไม่มี pay date ย้อนหลัง) ให้ระบุ "ไม่มีข้อมูลในระบบ" และห้ามสร้างวันจ่ายขึ้นเอง
-- สรุปอย่างเป็นกลาง ไม่ฟันธงซื้อหรือขาย และระบุเงื่อนไข/ข้อจำกัดของข้อมูล
-- รูปแบบการตอบ: concise — ข้อ 1) ถึง 3) ใช้ 3–5 bullet points ต่อหัวข้อย่อย (2.1–2.6, 3.1–3.5) เป็น compact bullets/tables ห้ามเขียนย่อหน้ายาว; ส่วนข้อ 4) ถึง 10) คงรายละเอียดเต็ม และต้องเขียนให้ครบทั้ง 10 ข้อ
-- ภาษา: ใช้ภาษาไทยและศัพท์การเงินภาษาอังกฤษมาตรฐานเท่านั้น ห้ามแทรกตัวอักษรจีน ญี่ปุ่น หรือเกาหลีโดยเด็ดขาด
-
-ให้วิเคราะห์ครบ 10 ข้อตามลำดับ:
-1) Overview & Valuation Multiples + Fair Value models (DCF, Relative/DDM, Benjamin Graham) & current price zone
-2) Business & Segment Mix (2.1 Products/Segments/Customers in USD, 2.2 Suppliers, 2.3 Industry Rank, 2.4 Competitors, 2.5 SWOT, 2.6 Innovation/Moat)
-3) Operational Deep Dive (3.1 10-K/10-Q/20-F summary, 3.2 RPO, 3.3 NDR, 3.4 Operating Leverage, 3.5 Revenue/Headcount or sector KPIs — explicitly output "ไม่มีข้อมูลในระบบ" if absent in Context)
-4) Multi-year Financial Performance, Cash Flow, Debt, Margins, ROIC/ROE table + analysis (across available years in Context)
-5) 10-Year Dividend History table (by Ex-Date, Pay Date = N/A, DPS, Price on Ex-Date, Yield %) + SEC Payout sustainability & Dividend Trap check
-6) Technical Analysis (Candlestick, Volume, EMA 200, RSI 14, MACD from the Technical Indicators section in Context)
-7) Latest News & Form 8-K Sentiment
-8) Key Risks & Red Flags
-9) Portfolio Fit & Entry Strategy across the 4 buckets (1. Core >10%/yr growth, 2. Defensive counter-cyclical staples, 3. Dividend >7% quality yield without value trap, 4. Future Stock innovative double-growth with minimal allocation)
-10) Executive Bullet Points (strict fact-only check on numbers, currencies, and dates).
-"""
 
 
 MACRO_CARDS = (
@@ -10886,21 +10864,40 @@ def _count_ai_sections(text: str) -> int:
     return len(found)
 
 
-def _stream_with_progress(stream, progress_bar, start_pct: int = 60,
-                          end_pct: int = 95, start_ts: float | None = None):
+def _stream_with_progress(stream, progress_bar, start_pct: float = 60,
+                          end_pct: float = 95, start_ts: float | None = None,
+                          expected_sections=None, phase_label: str = ""):
     """Yield chunks while updating progress from numbered sections + length."""
     full_text = ""
+    required = tuple(expected_sections or ())
     for chunk in stream:
         piece = str(chunk)
         full_text += piece
-        sections = _count_ai_sections(full_text)
-        section_ratio = min(sections / 10.0, 1.0)
-        length_ratio = min(len(full_text) / 4000.0, 1.0)
-        ratio = min(1.0, 0.55 * section_ratio + 0.45 * length_ratio)
+        if required:
+            found_sections = {
+                int(match.group(1))
+                for match in re.finditer(
+                    r"(?m)^\s*(?:#{1,6}\s*)?(?:\*\*)?(10|[1-9])\s*[.)](?:\*\*)?\s+",
+                    full_text,
+                )
+                if int(match.group(1)) in set(required)
+            }
+            section_ratio = min(len(found_sections) / max(1, len(required)), 1.0)
+            length_ratio = min(len(full_text) / 2500.0, 1.0)
+            ratio = min(1.0, 0.65 * section_ratio + 0.35 * length_ratio)
+            label = (
+                f"กำลังวิเคราะห์และเขียนคำตอบ 10 ข้อ — {phase_label or 'Phase'} "
+                f"({len(found_sections)}/{len(required)} sections)"
+            )
+        else:
+            sections = _count_ai_sections(full_text)
+            section_ratio = min(sections / 10.0, 1.0)
+            length_ratio = min(len(full_text) / 4000.0, 1.0)
+            ratio = min(1.0, 0.55 * section_ratio + 0.45 * length_ratio)
+            label = f"กำลังวิเคราะห์และเขียนคำตอบ 10 ข้อ ({sections}/10 sections)"
         pct = start_pct + (end_pct - start_pct) * ratio
         _set_ai_progress(
-            progress_bar, pct,
-            f"กำลังวิเคราะห์และเขียนคำตอบ 10 ข้อ ({sections}/10 sections)",
+            progress_bar, pct, label,
             start_ts=start_ts,
         )
         yield chunk
@@ -10918,6 +10915,10 @@ def _render_ai_result_card(result: dict) -> None:
             st.caption(
                 f"⏱️ ใช้เวลาประมวลผล: "
                 f"{_format_elapsed(result.get('elapsed_seconds'))}"
+            )
+        if result.get("is_complete") is False:
+            st.warning(
+                "ผลวิเคราะห์นี้ไม่สมบูรณ์ — ระบบแนบคำเตือนไว้ท้ายข้อความแล้ว"
             )
         st.markdown(str(result.get("markdown") or ""))
         for exchange in result.get("followups", []) or []:
@@ -11108,6 +11109,117 @@ def render_ai_analysis_tab(ticker: str) -> None:
             _persist_ai_result(ticker, result, context)
             st.caption(f"⏱️ ใช้เวลาประมวลผล: {_format_elapsed(total_sec)}")
             # Completed progress: 100% — วิเคราะห์เสร็จสมบูรณ์
+            _set_ai_progress(
+                progress_bar, 100,
+                start_ts=start_ts, total_seconds=total_sec,
+            )
+            return result
+
+    def _run_multiphase_result(
+        provider_key: str,
+        label: str,
+        model_name: str,
+        phase_stream_factory,
+        progress_bar,
+        start_pct: int,
+        end_pct: int,
+        context: str,
+        start_ts: float,
+    ) -> dict | None:
+        """Stream 4 sequential phases via engine orchestrator + validation."""
+        with st.container(border=True):
+            st.markdown(f"**{label}**")
+            st.caption(
+                f"Model: {model_name} · Multi-phase streaming "
+                f"({len(AI_ANALYSIS_PHASE_SPECS)} phases)…"
+            )
+            _set_ai_progress(
+                progress_bar, start_pct,
+                "กำลังวิเคราะห์และเขียนคำตอบ 10 ข้อ (Phase 1/4)",
+                start_ts=start_ts,
+            )
+
+            def _phase_stream(phase_prompt: str, meta: dict) -> str:
+                phase_no = int(meta.get("phase") or 1)
+                sections = tuple(meta.get("sections") or ())
+                phase_count = max(1, len(AI_ANALYSIS_PHASE_SPECS))
+                phase_start = start_pct + (end_pct - start_pct) * (phase_no - 1) / phase_count
+                phase_end = start_pct + (end_pct - start_pct) * phase_no / phase_count
+                if meta.get("is_retry"):
+                    st.markdown(
+                        f"**🔁 Retry Phase {phase_no}/{phase_count} — "
+                        f"{meta.get('retry_reason') or ''}**"
+                    )
+                else:
+                    st.caption(
+                        f"Phase {phase_no}/{phase_count} — "
+                        f"{meta.get('label') or sections}"
+                    )
+                _set_ai_progress(
+                    progress_bar, phase_start,
+                    f"กำลังวิเคราะห์และเขียนคำตอบ 10 ข้อ — Phase {phase_no}/{phase_count}",
+                    start_ts=start_ts,
+                )
+                stream = phase_stream_factory(phase_prompt, meta)
+                streamed = st.write_stream(
+                    _stream_with_progress(
+                        stream, progress_bar,
+                        start_pct=phase_start, end_pct=phase_end,
+                        start_ts=start_ts,
+                        expected_sections=sections,
+                        phase_label=f"Phase {phase_no}/{phase_count}",
+                    )
+                )
+                markdown = (
+                    streamed if isinstance(streamed, str)
+                    else "".join(str(part) for part in (streamed or []))
+                )
+                if markdown.strip():
+                    st.markdown("")
+                return markdown
+
+            try:
+                report = generate_ai_analysis_phases(
+                    context, _phase_stream, base_prompt=prompt_text,
+                    max_retries=1,
+                )
+            except AIEngineError as exc:
+                st.error(f"{label}: {exc}")
+                return None
+            except Exception as exc:
+                st.error(f"{label}: {type(exc).__name__}: {exc}")
+                return None
+            markdown = str(report.get("markdown") or "")
+            if not markdown.strip():
+                st.warning(f"{label}: ไม่ได้รับข้อความจากโมเดล")
+                return None
+            if not report.get("is_complete"):
+                st.warning(
+                    "AI Analysis ไม่สมบูรณ์ — ระบบแนบคำเตือนไว้ท้ายรายงานแล้ว"
+                )
+            else:
+                st.caption(
+                    "✅ ตรวจสอบครบ 10 ข้อ และตาราง Markdown สมบูรณ์"
+                )
+            total_sec = time.perf_counter() - start_ts
+            result = {
+                "provider": provider_key,
+                "label": label,
+                "model_name": model_name,
+                "prompt": prompt_text,
+                "prompt_label": prompt_label,
+                "markdown": markdown,
+                "followups": [],
+                "elapsed_seconds": total_sec,
+                "is_complete": bool(report.get("is_complete")),
+                "warnings": list(report.get("warnings") or []),
+                "phase_count": int(report.get("phase_count") or 4),
+            }
+            workspace[provider_key] = result
+            st.session_state[workspace_key] = workspace
+            _store_ai_duration(ticker, provider_key, "main", total_sec)
+            _persist_ai_result(ticker, result, context)
+            st.caption(f"⏱️ ใช้เวลาประมวลผล: {_format_elapsed(total_sec)}")
             _set_ai_progress(
                 progress_bar, 100,
                 start_ts=start_ts, total_seconds=total_sec,
@@ -11324,13 +11436,14 @@ def render_ai_analysis_tab(ticker: str) -> None:
                             "โหลดโมเดลเข้าหน่วยความจำ",
                             start_ts=start_ts,
                         )
-                        _run_streaming_result(
+                        _run_multiphase_result(
                             "local_ai", "Local AI", local_model,
-                            lambda: stream_local_ai_analysis(
+                            lambda phase_prompt, meta: stream_local_ai_analysis_phase(
                                 local_context, base_url=base_url,
-                                model_name=local_model, prompt=prompt_text,
+                                model_name=local_model, prompt=phase_prompt,
+                                expected_sections=tuple(meta.get("sections") or ()),
                             ),
-                            local_progress, 60, 95, local_context,
+                            local_progress, 45, 95, local_context,
                             start_ts=start_ts,
                         )
             finally:
@@ -11413,13 +11526,14 @@ def render_ai_analysis_tab(ticker: str) -> None:
                     deepseek_progress, 35, "เชื่อมต่อ DeepSeek API",
                     start_ts=start_ts,
                 )
-                _run_streaming_result(
+                _run_multiphase_result(
                     "deepseek_api", "DeepSeek API", deepseek_model,
-                    lambda: stream_deepseek_analysis(
+                    lambda phase_prompt, meta: stream_deepseek_analysis_phase(
                         deepseek_context, api_key=deepseek_key,
-                        model_name=deepseek_model, prompt=prompt_text,
+                        model_name=deepseek_model, prompt=phase_prompt,
+                        expected_sections=tuple(meta.get("sections") or ()),
                     ),
-                    deepseek_progress, 50, 95, deepseek_context,
+                    deepseek_progress, 40, 95, deepseek_context,
                     start_ts=start_ts,
                 )
         elif workspace.get("deepseek_api"):

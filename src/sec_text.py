@@ -10,6 +10,7 @@ from edgar import Company, configure_http, set_identity
 
 DEFAULT_SEC_IDENTITY = "StockAnalysisPlatform rig.ghostx@gmail.com"
 MAX_NARRATIVE_CHARS = 10_000
+_SENTENCE_BOUNDARY_RE = re.compile(r"(?:[.!?]+[\"')\]]?|\n)\s+")
 _IDENTITY_SET = False
 
 
@@ -65,6 +66,46 @@ def _section(text: str, start_patterns: tuple[str, ...],
     return max(candidates, key=len)
 
 
+def truncate_narrative_text(text: str, max_chars: int,
+                            ellipsis: str = "...") -> str:
+    """Truncate at a sentence (or word) boundary and append ellipsis.
+
+    Never slices mid-word when a boundary is available; result length is
+    always <= max_chars (including the ellipsis).
+    """
+    if text is None:
+        return ""
+    source = str(text)
+    limit_max = max(0, int(max_chars))
+    if limit_max == 0:
+        return ""
+    if len(source) <= limit_max:
+        return source
+    suffix = ellipsis if len(ellipsis) <= limit_max else ellipsis[:limit_max]
+    limit = limit_max - len(suffix)
+    if limit <= 0:
+        return suffix
+    window = source[:limit + 1]
+    min_cut = max(1, int(limit * 0.5))
+    cut = -1
+    for match in _SENTENCE_BOUNDARY_RE.finditer(window):
+        if match.end() <= limit:
+            cut = match.end()
+    if cut < min_cut:
+        # Fall back to the last whitespace within the budget.
+        space_at = window.rfind(" ")
+        if space_at >= min_cut:
+            cut = space_at + 1
+    if cut < min_cut:
+        cut = limit
+    cleaned = source[:cut].rstrip(" \t\n,;:-")
+    if not cleaned:
+        cleaned = source[:limit].rstrip()
+    if len(cleaned) + len(suffix) > limit_max:
+        cleaned = cleaned[:limit_max - len(suffix)].rstrip()
+    return cleaned + suffix
+
+
 def _clean_section(section: str | None, label: str) -> str:
     if section is None:
         return f"ไม่พบหัวข้อ {label} ในเอกสาร SEC ล่าสุด"
@@ -72,7 +113,7 @@ def _clean_section(section: str | None, label: str) -> str:
     cleaned = re.sub(r"^\s*(?:of\s+financial\s+condition\s+and\s+results\s+of\s+operations|and\s+prospects?\s*-?)\s*", "", cleaned, flags=re.I)
     if not cleaned:
         return f"ไม่พบเนื้อหา {label} ในเอกสาร SEC ล่าสุด"
-    return cleaned[:MAX_NARRATIVE_CHARS]
+    return truncate_narrative_text(cleaned, MAX_NARRATIVE_CHARS, ellipsis="...")
 
 
 def extract_narrative_from_text(text: str, form_type: str) -> dict[str, str]:

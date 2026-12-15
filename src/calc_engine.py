@@ -2425,9 +2425,93 @@ def _net_debt(conn, ticker: str) -> tuple[float | None, str | None]:
     return (short_debt or 0.0) + (long_debt or 0.0) - cash, None
 
 
+def _non_adr_share_denominator_override(
+    conn, ticker: str, company: sqlite3.Row, market: sqlite3.Row | None,
+    market_shares: float,
+) -> float | None:
+    """Return total-share denominator for non-ADR US multi-class equities.
+
+    Only applies to US 10-K/10-Q filers (not 20-F/40-F/6-K ADR filers such as
+    TSM/ASML/NOK, and never to Bank/BDC logic such as JPM/ARCC). When Yahoo's
+    market_daily.shares_outstanding reflects one share class and diverges by
+    more than 15% from both total diluted shares and market_cap / price, use
+    total diluted shares (fallback market_cap / price) for per-share valuation.
+    """
+    try:
+        security_type = str(company["security_type"] or "").strip().upper()
+        if security_type != "US":
+            return None
+        model = normalize_capital_model(str(company["capital_model"] or ""))
+        if model in {"bank", "insurance", "reit"}:
+            return None
+        sic_code = company["sic_code"] if "sic_code" in company.keys() else None
+        sic_description = (
+            company["sic_description"]
+            if "sic_description" in company.keys() else None
+        )
+        try:
+            if is_bdc_company(ticker=ticker, sic_code=sic_code,
+                              sic_description=sic_description):
+                return None
+        except Exception:
+            pass
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sec_filings'"
+        ).fetchone()
+        if table_exists:
+            forms = {
+                str(row[0] or "").strip().upper()
+                for row in conn.execute(
+                    "SELECT DISTINCT form_type FROM sec_filings"
+                    " WHERE upper(ticker)=?", (ticker.upper(),)
+                ).fetchall()
+            }
+            if any(form.startswith(("20-F", "40-F", "6-K")) for form in forms):
+                return None
+            if not any(form.startswith(("10-K", "10-Q")) for form in forms):
+                return None
+        ratio = _f(company["adr_ratio"]) or 1.0
+        diluted = _latest_fy(conn, ticker, "IS", "shares_diluted_wa")
+        diluted_total = (
+            diluted / ratio if diluted is not None and diluted > 0 else None
+        )
+        price = _f(market["close_price_usd"]) if market is not None else None
+        market_cap = _f(market["market_cap_usd"]) if market is not None else None
+        market_cap_per_share = (
+            market_cap / price
+            if market_cap is not None and price is not None
+            and market_cap > 0 and price > 0 else None
+        )
+        references = [
+            value for value in (diluted_total, market_cap_per_share)
+            if value is not None and value > 0
+        ]
+        if not references or market_shares <= 0:
+            return None
+        # Must diverge >15% from every available reference; if either total
+        # diluted shares or market_cap/price agrees, this is not a single-class
+        # share-count mismatch (e.g. INTC buyback timing, META at -13%).
+        for reference in references:
+            if abs(market_shares / reference - 1.0) <= 0.15:
+                return None
+        target = diluted_total or market_cap_per_share
+        if target is None or target <= 0:
+            return None
+        if abs(market_shares - target) / max(market_shares, target) <= 0.15:
+            return None
+        return target
+    except sqlite3.Error:
+        return None
+
+
 def _shares_for_valuation(conn, ticker: str, company: sqlite3.Row, market: sqlite3.Row | None) -> float | None:
     market_shares = _f(market["shares_outstanding"]) if market is not None else None
     if market_shares is not None and market_shares > 0:
+        aligned = _non_adr_share_denominator_override(
+            conn, ticker, company, market, market_shares
+        )
+        if aligned is not None:
+            return aligned
         return market_shares                       # yfinance = จำนวนหุ้นที่ซื้อขาย (ADS สำหรับ ADR)
     canonical_shares = _latest_bs(conn, ticker, "shares_outstanding")
     ratio = _f(company["adr_ratio"]) or 1.0
@@ -3646,16 +3730,63 @@ def _read_yahoo_dividend_context(conn, ticker: str):
 
 
 SEC_NARRATIVE_MAX_CHARS = 12000
+SEC_NARRATIVE_TRUNCATION_NOTE = (
+    "\n...[ตัดข้อความ SEC เพื่อจำกัด Context ไม่เกิน 12,000 ตัวอักษร]"
+)
 
 
-def _context_multi_year_section(conn, ticker: str) -> list[str]:
+def _balanced_sec_narrative_block(
+    mda_text: str, risk_text: str,
+    max_chars: int = SEC_NARRATIVE_MAX_CHARS,
+) -> str:
+    """Build MD&A + Risk Factors block within budget at sentence boundaries.
+
+    Each section gets a balanced budget (half of available space); unused
+    budget from a short section is reallocated to the other section. Both are
+    truncated with ``...`` at sentence/word boundaries, never mid-word.
+    """
+    from src.sec_text import truncate_narrative_text
+
+    mda_source = str(mda_text or "")
+    risk_source = str(risk_text or "")
+    limit = max(100, int(max_chars))
+    full_block = f"### MD&A\n{mda_source}\n### Risk Factors\n{risk_source}"
+    if len(full_block) <= limit:
+        return full_block
+
+    overhead = len("### MD&A\n") + len("\n### Risk Factors\n")
+    reserve = len(SEC_NARRATIVE_TRUNCATION_NOTE)
+    available = max(40, limit - overhead - reserve)
+    mda_budget = available // 2
+    risk_budget = available - mda_budget
+    # Reallocate unused budget from a short section to the longer one.
+    if len(mda_source) < mda_budget:
+        mda_budget = len(mda_source)
+        risk_budget = available - mda_budget
+    elif len(risk_source) < risk_budget:
+        risk_budget = len(risk_source)
+        mda_budget = available - risk_budget
+    mda_out = truncate_narrative_text(mda_source, max(0, mda_budget))
+    risk_out = truncate_narrative_text(risk_source, max(0, risk_budget))
+    block = f"### MD&A\n{mda_out}\n### Risk Factors\n{risk_out}"
+    if len(block) + reserve <= limit:
+        block += SEC_NARRATIVE_TRUNCATION_NOTE
+    elif len(block) > limit:
+        # Extremely defensive final guard (should not happen with budgets).
+        block = truncate_narrative_text(block, limit)
+    return block
+
+
+def _context_multi_year_section(
+    conn, ticker: str, ttm_period_end: str | None = None
+) -> list[str]:
     """Compact multi-year financial table from canonical SQLite rows (USD)."""
     ticker = ticker.upper()
     items = (
         "revenue", "gross_profit", "operating_income", "net_income",
-        "eps_diluted", "ocf", "capex", "fcf", "short_term_debt",
-        "long_term_debt", "cash_and_equivalents", "total_equity",
-        "income_tax_expense", "pretax_income",
+        "eps_diluted", "ocf", "capex", "fcf", "stock_based_comp",
+        "short_term_debt", "long_term_debt", "cash_and_equivalents",
+        "total_equity", "income_tax_expense", "pretax_income",
     )
     placeholders = ",".join("?" for _ in items)
     rows = conn.execute(
@@ -3693,15 +3824,24 @@ def _context_multi_year_section(conn, ticker: str) -> list[str]:
         ]
 
     headers = [
-        "Fiscal Year", "Period End", "Revenue",
+        "Fiscal Year (FY)", "Period End", "Revenue",
         "Gross Profit & Margin %", "Operating Income & Margin %",
         "Net Income & Margin %", "Diluted EPS",
-        "Operating Cash Flow (CFO)", "Capex", "Real FCF",
+        "Operating Cash Flow (CFO)", "Capex", "FCF",
+        "Real FCF (FCF - SBC)",
         "Total Debt", "Cash & Equivalents",
         "Total Stockholders' Equity", "ROIC / ROE",
     ]
     lines = [
         "### Multi-Year Financial Performance (SQLite, USD)",
+    ]
+    if ttm_period_end:
+        lines.append(
+            f"- Period labels: annual rows are FY (Period End); "
+            f"TTM metrics in Section 2 are as of {ttm_period_end} "
+            "(latest 4 quarters)."
+        )
+    lines += [
         "| " + " | ".join(headers) + " |",
         "|" + "|".join("---" for _ in headers) + "|",
     ]
@@ -3724,9 +3864,13 @@ def _context_multi_year_section(conn, ticker: str) -> list[str]:
         eps = d.get("eps_diluted")
         ocf = d.get("ocf")
         capex = d.get("capex")
-        real_fcf = d.get("fcf")
-        if real_fcf is None and ocf is not None and capex is not None:
-            real_fcf = ocf - capex
+        fcf = d.get("fcf")
+        if fcf is None and ocf is not None and capex is not None:
+            fcf = ocf - capex
+        sbc = d.get("stock_based_comp")
+        real_fcf = (
+            fcf - sbc if fcf is not None and sbc is not None else None
+        )
         debt_parts = [
             d.get("short_term_debt"), d.get("long_term_debt")
         ]
@@ -3771,6 +3915,7 @@ def _context_multi_year_section(conn, ticker: str) -> list[str]:
             f"{float(eps):,.2f}" if eps is not None else "N/A",
             _context_money(ocf),
             _context_money(capex),
+            _context_money(fcf),
             _context_money(real_fcf),
             _context_money(total_debt),
             _context_money(cash),
@@ -3856,7 +4001,9 @@ def build_ai_analysis_context(conn, ticker: str, include_narrative: bool = True,
         "## 2) คุณภาพและความถูกแพงตามโมเดล",
         f"- Quality Score: {_context_pct(valuation.quality_score_pct)} ({valuation.quality_verdict or 'N/A'})",
         f"- Valuation Score: {_context_pct(valuation.valuation_score_pct)} ({valuation.valuation_verdict or 'N/A'})",
-        f"- Trailing P/E: {valuation.trailing_pe if valuation.trailing_pe is not None else 'N/A'}",
+        f"- TTM period end (latest 4 quarters): {valuation.ttm_period_end or 'N/A'}",
+        f"- Trailing P/E (TTM EPS as of {valuation.ttm_period_end or 'N/A'}): "
+        f"{valuation.trailing_pe if valuation.trailing_pe is not None else 'N/A'}",
         f"- EV/EBITDA: {valuation.ev_to_ebitda if valuation.ev_to_ebitda is not None else 'N/A'}",
         f"- Company-level EBITDA (USD): {_context_money(valuation.ebitda)}",
         f"- Depreciation & Amortization (D&A, USD): {_context_money(valuation.depreciation_amortization)}",
@@ -3865,7 +4012,9 @@ def build_ai_analysis_context(conn, ticker: str, include_narrative: bool = True,
         f"- ROE: {_context_pct(valuation.roe_pct)}",
         f"- ROIIC 3Y: {_context_pct(valuation.roiic_3y_pct)}",
         f"- ROIIC 5Y: {_context_pct(valuation.roiic_5y_pct)}",
-        f"- Real FCF TTM: {_context_money(valuation.real_fcf_ttm)}",
+        f"- FCF TTM ({valuation.ttm_period_end or 'N/A'}): {_context_money(valuation.fcf_ttm)}",
+        f"- Real FCF (FCF - SBC) TTM ({valuation.ttm_period_end or 'N/A'}): {_context_money(valuation.real_fcf_ttm)}",
+        f"- SBC TTM ({valuation.ttm_period_end or 'N/A'}): {_context_money(valuation.sbc_ttm)}",
         f"- SBC % Revenue: {_context_pct(valuation.sbc_pct_revenue)}",
         f"- Cash Conversion Cycle: "
         f"{valuation.ccc_days:,.2f} days" if valuation.ccc_days is not None
@@ -3987,7 +4136,9 @@ def build_ai_analysis_context(conn, ticker: str, include_narrative: bool = True,
             f"Min MoS {_context_pct(min_mos)}; "
             f"Buy Zone {buy_zone.get('buy_zone_label')}"
         )
-    lines += [""] + _context_multi_year_section(conn, ticker)
+    lines += [""] + _context_multi_year_section(
+        conn, ticker, ttm_period_end=valuation.ttm_period_end
+    )
     lines += ["", "## 3) โครงสร้างรายได้และมาร์จิ้น"]
     segment = compute_segment_analysis(conn, ticker)
     for dimension, mix in segment.get("revenue_mix", {}).items():
@@ -4177,17 +4328,9 @@ def build_ai_analysis_context(conn, ticker: str, include_narrative: bool = True,
                          f"| period_end: {narrative.get('period_end') or 'N/A'}")
             mda_text = str(narrative.get("mda") or "ไม่พบ")
             risk_text = str(narrative.get("risk_factors") or "ไม่พบ")
-            narrative_block = (
-                f"### MD&A\n{mda_text}\n### Risk Factors\n{risk_text}"
+            narrative_block = _balanced_sec_narrative_block(
+                mda_text, risk_text, max_chars=SEC_NARRATIVE_MAX_CHARS
             )
-            if len(narrative_block) > SEC_NARRATIVE_MAX_CHARS:
-                note = "\n...[ตัดข้อความ SEC เพื่อจำกัด Context ไม่เกิน 12,000 ตัวอักษร]"
-                narrative_block = (
-                    narrative_block[
-                        : max(0, SEC_NARRATIVE_MAX_CHARS - len(note))
-                    ].rstrip()
-                    + note
-                )
             lines.append(narrative_block)
         except Exception as exc:
             lines.append(f"- ไม่สามารถดึงข้อความ SEC ได้: {type(exc).__name__}: {exc}")

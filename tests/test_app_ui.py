@@ -4347,8 +4347,10 @@ def main() -> int:
         check("AI tab: no auto LLM/lms calls on page load",
               "if run_local:" in ai_render_source
               and "if run_deepseek:" in ai_render_source
-              and "stream_local_ai_analysis(" in ai_render_source.split("if run_local:")[1]
-              and "stream_deepseek_analysis(" in ai_render_source.split("if run_deepseek:")[1]
+              and "stream_local_ai_analysis_phase(" in ai_render_source.split("if run_local:")[1]
+              and "stream_deepseek_analysis_phase(" in ai_render_source.split("if run_deepseek:")[1]
+              and "_run_multiphase_result(" in ai_render_source.split("if run_local:")[1]
+              and "generate_ai_analysis_phases(" in ai_render_source
               and "if local_followup_clicked:" in ai_render_source
               and "if deepseek_followup_clicked:" in ai_render_source
               and "ensure_local_lm_ready(" not in ai_render_source
