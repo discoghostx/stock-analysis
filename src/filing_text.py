@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -189,9 +190,25 @@ def _remove_html_noise(soup: BeautifulSoup) -> None:
     for tag_name in ("script", "style", "noscript", "template", "svg", "canvas"):
         for tag in list(soup.find_all(tag_name)):
             tag.decompose()
-    # Strip all HTML tables (financial tables are noisy and not narrative).
+    # Strip HTML tables (financial tables are noisy and not narrative), but
+    # preserve short table-based section headings (common in 10-K layouts such
+    # as PFE's "ITEM 1. BUSINESS" injected via layout tables).
+    heading_table_re = re.compile(
+        r"^(?:item\s+\d+[a-z]?[\s\.\:\-]|part\s+[ivx]+\b)", re.IGNORECASE
+    )
     for table in list(soup.find_all("table")):
-        table.decompose()
+        table_text = re.sub(r"\s+", " ", table.get_text(" ", strip=True)).strip()
+        if (
+            table_text
+            and len(table_text) <= 300
+            and heading_table_re.match(table_text)
+            and not re.search(r"\b\d{1,3}\s*$", table_text)
+        ):
+            replacement = soup.new_tag("p")
+            replacement.string = table_text
+            table.replace_with(replacement)
+        else:
+            table.decompose()
     # Remove inline XBRL / namespaced tags (ix:*, xbrli:*, etc.).
     for tag in list(soup.find_all(True)):
         name = str(getattr(tag, "name", "") or "").lower()
@@ -299,7 +316,11 @@ def extract_business_section(cleaned_text: str, form_type: str = "10-K") -> str:
         return ""
     form = str(form_type or "10-K").upper()
     if form.startswith("20-F"):
-        start_patterns = (
+        heading_patterns = (
+            r"(?im)^\s*item\s*4\s*[\.\:\-]?\s*information\s+on\s+the\s+company\b",
+            r"(?im)^\s*item\s*4\s*[\.\:\-]?\s*the\s+company\b",
+        )
+        inline_patterns = (
             r"(?is)\bitem\s*4\s*[\.\:\-]?\s*information\s+on\s+the\s+company\b",
             r"(?is)\bitem\s*4\s*[\.\:\-]?\s*the\s+company\b",
         )
@@ -308,7 +329,11 @@ def extract_business_section(cleaned_text: str, form_type: str = "10-K") -> str:
             r"|\bpart\s+ii\b"
         )
     else:
-        start_patterns = (
+        heading_patterns = (
+            r"(?im)^\s*item\s*1\s*[\.\:\-]?\s*business\b",
+            r"(?im)^\s*item\s*1\s*[\.\:\-]?\s*description\s+of\s+business\b",
+        )
+        inline_patterns = (
             r"(?is)\bitem\s*1\s*[\.\:\-]?\s*business\b",
             r"(?is)\bitem\s*1\s*[\.\:\-]?\s*description\s+of\s+business\b",
         )
@@ -316,10 +341,25 @@ def extract_business_section(cleaned_text: str, form_type: str = "10-K") -> str:
             r"(?is)\bitem\s*(?:1\s*[aA]|1\s*[bB]|2|3)\b"
             r"|\bpart\s+ii\b"
         )
-    for pattern in start_patterns:
-        match = re.search(pattern, text)
-        if not match:
-            continue
+    # Prefer true headings at line start; inline cross-references such as
+    # "see the Item 1. Business—Patents section" are only a last-resort fallback.
+    candidates = []
+    for pattern in heading_patterns:
+        candidates.extend(re.finditer(pattern, text))
+    if not candidates:
+        for pattern in inline_patterns:
+            candidates.extend(re.finditer(pattern, text))
+    # Skip heading matches immediately followed by an em/en dash continuation
+    # (usually cross-reference/caption fragments), unless no clean option.
+    clean_candidates = []
+    for match in candidates:
+        tail = text[match.end():match.end() + 2]
+        if not tail.startswith(("—", "–", " - ", "––")):
+            clean_candidates.append(match)
+    ordered = sorted(
+        clean_candidates or candidates, key=lambda match: match.start()
+    )
+    for match in ordered:
         after = text[match.end():]
         end_match = re.search(end_pattern, after)
         section = after[:end_match.start()] if end_match else after
@@ -667,6 +707,36 @@ def get_reporting_currency(
     return "USD"
 
 
+def _call_with_sec_retry(func, *, attempts: int = 3, base_delay: float = 0.8):
+    """Retry transient SEC/edgartools errors (throttling/timeouts) with backoff."""
+    last_error = None
+    for attempt in range(max(1, int(attempts))):
+        try:
+            return func()
+        except FilingTextError:
+            raise
+        except Exception as exc:
+            last_error = exc
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            message = str(exc).lower()
+            retriable = status in (403, 429, 500, 502, 503, 504) or any(
+                token in message
+                for token in (
+                    "rate limit", "too many requests", "429", "throttl",
+                    "timeout", "timed out", "connection", "temporarily",
+                    "503", "502", "504", "reset by peer",
+                )
+            )
+            if not retriable or attempt >= attempts - 1:
+                raise
+            try:
+                time.sleep(base_delay * (attempt + 1))
+            except Exception:
+                pass
+    if last_error is not None:
+        raise last_error
+
+
 def fetch_latest_annual_filing(
     ticker: str,
     form_type: str | None = None,
@@ -686,22 +756,27 @@ def fetch_latest_annual_filing(
         company_factory = Company
         if company_factory is _ORIGINAL_COMPANY:
             company_factory = getattr(edgar, "Company", company_factory)
-    company = company_factory(ticker)
-    filings = None
-    try:
-        filings = company.get_filings(form=form_type)
-    except TypeError:
-        filings = company.get_filings(form_type)
-    try:
-        filing_list = list(filings) if filings is not None else []
-    except TypeError:
-        filing_list = []
+    def _get_company():
+        return company_factory(ticker)
+
+    def _list_filings(form_name: str):
+        filings_obj = None
+        try:
+            filings_obj = company.get_filings(form=form_name)
+        except TypeError:
+            filings_obj = company.get_filings(form_name)
+        try:
+            return list(filings_obj) if filings_obj is not None else []
+        except TypeError:
+            return []
+
+    company = _call_with_sec_retry(_get_company)
+    filing_list = _call_with_sec_retry(lambda: _list_filings(form_type))
     if not filing_list:
         # Friendly fallback if the preferred annual form has no filing.
         alt_form = "20-F" if form_type == "10-K" else "10-K"
         try:
-            filings = company.get_filings(form=alt_form)
-            filing_list = list(filings) if filings is not None else []
+            filing_list = _call_with_sec_retry(lambda: _list_filings(alt_form))
             if filing_list:
                 form_type = alt_form
         except Exception:
@@ -710,12 +785,26 @@ def fetch_latest_annual_filing(
         raise FilingTextError(
             f"ไม่พบรายงานประจำปี (10-K / 20-F) สำหรับ {ticker}"
         )
+
+    def _is_amendment_item(item: Any) -> bool:
+        form_value = str(
+            _filing_field(item, "form", "form_type") or ""
+        ).strip().upper()
+        amend_flag = _filing_field(item, "is_amendment", "is_amendment_flag")
+        return "/A" in form_value or bool(amend_flag)
+
+    # Prefer original annual reports over 10-K/A / 20-F/A amendments (an
+    # amendment often contains only cover-page/Part II items and no Item 1).
+    non_amended = [item for item in filing_list if not _is_amendment_item(item)]
+    if non_amended:
+        filing_list = non_amended
+
     def _sort_key(item: Any):
         filed = _iso_date(_filing_field(item, "filing_date", "filed_date")) or ""
         accession = str(_filing_field(item, "accession_no", "accession_number") or "")
         return (filed, accession)
     filing = sorted(filing_list, key=_sort_key)[-1]
-    html = _filing_html(filing)
+    html = _call_with_sec_retry(lambda: _filing_html(filing))
     if not html.strip():
         raise FilingTextError(
             f"ไม่สามารถดาวน์โหลด HTML ของรายงาน {form_type} สำหรับ {ticker} ได้"

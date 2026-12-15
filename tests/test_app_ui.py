@@ -6925,6 +6925,109 @@ def main() -> int:
           ).read_text(encoding="utf-8"),
           str((_single_flow_src[:300], _margin_src[:200])))
 
+    # 10-K extraction/parsing edge cases: table headings, cross-refs, amendments,
+    # SEC retry, financial/BDC category fallback, truncated JSON salvage.
+    pfe_like_html = """
+    <html><body>
+      <p>See the Item 1. Business—Patents and Other Intellectual Property Rights section for details.</p>
+      <div><table><tr><td>ITEM 1. BUSINESS</td></tr></table></div>
+      <div><p>Pfizer-like company discovers and manufactures medicines and vaccines.</p>
+      <p>Our product portfolio includes Eliquis and Prevnar.</p></div>
+      <div><table><tr><td>ITEM 1A. RISK FACTORS</td></tr></table></div>
+      <div><p>RISK_SHOULD_BE_EXCLUDED</p></div>
+    </body></html>
+    """
+    pfe_like_clean = filing_text.extract_clean_narrative(pfe_like_html, "10-K")
+    check("10-K extraction: layout-table heading preserved; cross-reference not mistaken for Item 1",
+          len(pfe_like_clean) > 80
+          and "Pfizer-like company discovers" in pfe_like_clean
+          and "Eliquis and Prevnar" in pfe_like_clean
+          and "RISK_SHOULD_BE_EXCLUDED" not in pfe_like_clean,
+          repr(pfe_like_clean[:500]))
+    class AmendmentFiling:
+        def __init__(self, acc, filed, form, html):
+            self.accession_no = acc
+            self.filing_date = filed
+            self.form = form
+            self.period_of_report = date(2025, 12, 31)
+            self.html_value = html
+        def html(self):
+            return self.html_value
+    class AmendmentCompany:
+        def __init__(self, ticker):
+            self.ticker = ticker
+            self.calls = 0
+        def get_filings(self, form=None):
+            self.calls = getattr(self, "calls", 0) + 1
+            if self.ticker == "ARCCLIKE":
+                if self.calls == 1:
+                    raise TimeoutError("SEC rate limit timeout")
+                return [
+                    AmendmentFiling("000AMEND", date(2026, 3, 23), "10-K/A",
+                                    "<html><body><p>Cover page only amendment</p></body></html>"),
+                    AmendmentFiling("000ORIG", date(2026, 2, 4), "10-K", pfe_like_html),
+                ]
+            return [AmendmentFiling("000X", date(2026, 2, 4), "10-K", pfe_like_html)]
+    with mock.patch.object(filing_text.time, "sleep", return_value=None):
+        amended_fetch = filing_text.fetch_latest_annual_filing(
+            "ARCCLIKE", company_factory=AmendmentCompany
+        )
+    check("SEC fetch: retry throttled call + prefer original 10-K over newer 10-K/A",
+          amended_fetch.get("accession_number") == "000ORIG"
+          and amended_fetch.get("form_type") == "10-K"
+          and "Pfizer-like company" in (amended_fetch.get("narrative_text") or ""),
+          str((amended_fetch.get("accession_number"),
+               amended_fetch.get("form_type"),
+               (amended_fetch.get("narrative_text") or "")[:120])))
+    with mock.patch.object(
+        product_summary, "get_revenue_segment_categories",
+        return_value={"PRODUCT_SERVICE": [], "SEGMENT": []},
+    ):
+        jpm_fallback = product_summary.resolve_summary_categories(
+            "JPM",
+            filing_data={"narrative_text": (
+                "For management reporting purposes, the Firm has three reportable "
+                "business segments – Consumer & Community Banking (“CCB”), "
+                "Commercial & Investment Bank (“CIB”) and Asset & Wealth "
+                "Management (“AWM”) – with the remaining activities in Corporate."
+            )},
+        )
+        arcc_fallback = product_summary.resolve_summary_categories(
+            "ARCC",
+            filing_data={"narrative_text": (
+                "Ares Capital Corporation was initially funded on June 23, 2004 "
+                "and completed our initial public offering (“IPO”) on October 8, 2004. "
+                "We are a specialty finance company and a business development company "
+                "(“BDC”) investing in middle-market loans."
+            )},
+        )
+    check("Category fallback: financial segments from Item 1 + BDC generic product category",
+          jpm_fallback.get("SEGMENT") == [
+              "Consumer & Community Banking", "Commercial & Investment Bank",
+              "Asset & Wealth Management", "Corporate",
+          ]
+          and jpm_fallback.get("PRODUCT_SERVICE") == []
+          and arcc_fallback.get("PRODUCT_SERVICE") == ["Investment Products and Services"]
+          and arcc_fallback.get("SEGMENT") == []
+          and not any("IPO" in str(v) for v in arcc_fallback.values()),
+          str((jpm_fallback, arcc_fallback)))
+    truncated_json = (
+        '{"Eliquis": ["ยา anticoagulant", "ป้องกันลิ่มเลือด"], '
+        '"Prevnar": ["วัคซีน pneumococcal", "สำหรับทุกช่วงวัย"], '
+        '"Ibrance": ["ยารักษามะเร็งเต้านม", "ใช้ร่วมกับ endocrine'
+    )
+    salvage_cats = {
+        "PRODUCT_SERVICE": ["Eliquis", "Prevnar", "Ibrance"],
+        "SEGMENT": [],
+    }
+    salvaged = product_summary.parse_summary_json(truncated_json, salvage_cats)
+    check("Local AI parsing: truncated strict JSON salvages completed category entries",
+          set((salvaged.get("PRODUCT_SERVICE") or {}).keys())
+          == {"Eliquis", "Prevnar"}
+          and salvaged["PRODUCT_SERVICE"]["Eliquis"][0] == "ยา anticoagulant"
+          and "Ibrance" not in salvaged["PRODUCT_SERVICE"],
+          str(salvaged))
+
     print("\n=== RESULT ===")
     if failures:
         print(f"FAILED — {len(failures)}/{checks} checks ล้มเหลว")

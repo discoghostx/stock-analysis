@@ -311,6 +311,102 @@ def get_revenue_segment_categories(
     return result
 
 
+def _extract_segment_names_from_business_text(text: str) -> list[str]:
+    """Heuristic segment names from Item 1 narrative for financial/BDC 10-Ks."""
+    value = str(text or "")
+    if not value:
+        return []
+    scope = ""
+    match = re.search(
+        r"(?is)(?:reportable\s+business\s+segments?|business\s+segments?|"
+        r"operating\s+segments?|reportable\s+segments?)(.{0,1200})",
+        value,
+    )
+    if match:
+        scope = match.group(1)
+    else:
+        # Only look for acronym-style segments when narrative actually mentions
+        # business/operating segments (avoid "initial public offering (“IPO”)").
+        return []
+    names: list[str] = []
+    ignored_acronyms = {
+        "IPO", "BDC", "SEC", "LLC", "LP", "LTD", "INC", "NA", "N.A.",
+        "RPO", "GAAP", "ASU", "FASB", "ETF", "SPV", "GP", "LP", "REIT",
+        "CEO", "CFO", "COO", "CODM",
+    }
+    # Match patterns like: Consumer & Community Banking (“CCB”)
+    acronym_pattern = re.compile(
+        r"([A-Z][A-Za-z0-9&/.,'’\-]*(?:\s+[A-Za-z0-9&/.,'’\-]+){0,8})"
+        r"\s*\(\s*[\"“”']([A-Z][A-Z0-9]{1,8})[\"“”']\s*\)",
+        re.UNICODE,
+    )
+    for item in acronym_pattern.finditer(scope):
+        acronym = str(item.group(2) or "").strip().upper()
+        if acronym in ignored_acronyms:
+            continue
+        raw_name = str(item.group(1) or "").strip()
+        for separator in (",", ";", "–", "—", ":", " - "):
+            if separator in raw_name:
+                raw_name = raw_name.split(separator)[-1].strip()
+        raw_name = re.sub(r"\s+", " ", raw_name).strip(" ,;:-–—")
+        if (
+            raw_name
+            and not re.match(r"^\d", raw_name)
+            and raw_name.lower() not in {name.lower() for name in names}
+            and len(raw_name.split()) <= 8
+        ):
+            names.append(raw_name)
+    if re.search(r"(?i)\bCorporate\b", scope):
+        if "corporate" not in {name.lower() for name in names}:
+            names.append("Corporate")
+    if names:
+        return names[:8]
+    # Plain list pattern: "... segments: Consumer, Commercial and Wealth."
+    list_match = re.search(
+        r"(?is)(?:segments?|lines\s+of\s+business)\s*[:\-–—]\s*"
+        r"([A-Z][^.]{2,300})\.",
+        scope,
+    )
+    if list_match:
+        raw_list = list_match.group(1)
+        parts = re.split(r"\s*(?:,|;|\band\b)\s*", raw_list)
+        for part in parts:
+            name = part.strip(" .;:–—-")
+            if name and len(name.split()) <= 8 and not _is_non_operating_category_name(name):
+                if name.lower() not in {existing.lower() for existing in names}:
+                    names.append(name)
+    return names[:8]
+
+
+def resolve_summary_categories(
+    ticker: str,
+    conn: sqlite3.Connection | None = None,
+    filing_data: dict | None = None,
+) -> dict[str, list[str]]:
+    """Return DB categories, with 10-K Item 1 fallback for banks/BDCs."""
+    categories = get_revenue_segment_categories(ticker, conn=conn)
+    if any(categories.values()):
+        return categories
+    narrative = ""
+    if isinstance(filing_data, dict):
+        narrative = str(
+            filing_data.get("narrative_text")
+            or filing_data.get("text")
+            or ""
+        )
+    segments = _extract_segment_names_from_business_text(narrative)
+    fallback: dict[str, list[str]] = {"PRODUCT_SERVICE": [], "SEGMENT": []}
+    if segments:
+        fallback["SEGMENT"] = segments
+    else:
+        lower = narrative.lower()
+        if "business development company" in lower or " bdc" in lower:
+            fallback["PRODUCT_SERVICE"] = ["Investment Products and Services"]
+        else:
+            fallback["PRODUCT_SERVICE"] = ["Products and Services"]
+    return fallback
+
+
 # ---------------------------------------------------------------------------
 # Local LLM detection / model selection
 # ---------------------------------------------------------------------------
@@ -973,6 +1069,107 @@ def _parse_tagged_sections(
     return result
 
 
+def _parse_partial_summary_json(
+    raw_text: str, categories: dict[str, list[str]],
+) -> dict[str, dict[str, list[str]]]:
+    """Salvage complete category entries from truncated/near-valid JSON."""
+    text_value = strip_think_tags(raw_text or "")
+    text_value = re.sub(r"```(?:json|markdown|md)?", "", text_value,
+                        flags=re.IGNORECASE)
+    decoder = json.JSONDecoder()
+    flat: dict[str, Any] = {}
+
+    def _scan_value_end(start: int) -> int | None:
+        if start >= len(text_value):
+            return None
+        opener = text_value[start]
+        if opener == '"':
+            index = start + 1
+            escaped = False
+            while index < len(text_value):
+                ch = text_value[index]
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    return index + 1
+                index += 1
+            return None
+        if opener in "[{":
+            closer = "]" if opener == "[" else "}"
+            depth = 0
+            in_string = False
+            escaped = False
+            index = start
+            while index < len(text_value):
+                ch = text_value[index]
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        in_string = False
+                    index += 1
+                    continue
+                if ch == '"':
+                    in_string = True
+                elif ch == opener:
+                    depth += 1
+                elif ch == closer:
+                    depth -= 1
+                    if depth == 0:
+                        return index + 1
+                index += 1
+            return None
+        return None
+
+    for match in re.finditer(r'"((?:\\.|[^"\\])+)"\s*:', text_value):
+        try:
+            key = json.loads('"' + match.group(1) + '"')
+        except Exception:
+            key = match.group(1)
+        index = match.end()
+        while index < len(text_value) and text_value[index].isspace():
+            index += 1
+        end = _scan_value_end(index)
+        if end is None:
+            continue
+        raw_val = text_value[index:end]
+        if not raw_val.startswith(("[", '"')):
+            continue
+        try:
+            value = json.loads(raw_val)
+        except Exception:
+            continue
+        normalized = _norm_summary_key(key)
+        if normalized and normalized not in flat:
+            flat[normalized] = value
+    if not flat:
+        return {}
+    result: dict[str, dict[str, list[str]]] = {}
+    for dimension, names in (categories or {}).items():
+        dim_result: dict[str, list[str]] = {}
+        for name in names or []:
+            exact = str(name)
+            value = flat.get(_norm_summary_key(exact))
+            bullets: list[str] = []
+            if isinstance(value, str):
+                bullet = value.strip().lstrip("-•* ").strip()
+                if bullet:
+                    bullets = [bullet]
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, str) and item.strip():
+                        bullets.append(item.strip().lstrip("-•* ").strip())
+            if bullets:
+                dim_result[exact] = bullets[:5]
+        if dim_result:
+            result[dimension] = dim_result
+    return result
+
+
 def parse_summary_json(
     raw_text: str, categories: dict[str, list[str]]
 ) -> dict[str, dict[str, list[str]]]:
@@ -1042,7 +1239,11 @@ def parse_summary_json(
         if result:
             return result
     # Dual-format fallback: Markdown '### Category' + '- bullet' sections.
-    return _parse_tagged_sections(raw_text, categories)
+    tagged = _parse_tagged_sections(raw_text, categories)
+    if tagged:
+        return tagged
+    # Last-resort salvage for truncated/malformed JSON from Local AI.
+    return _parse_partial_summary_json(raw_text, categories)
 
 
 _parse_summary_json = parse_summary_json
@@ -1798,19 +1999,14 @@ def generate_product_description(
     try:
         emit(15, PROGRESS_15)
         categories = get_revenue_segment_categories(ticker, conn=conn)
-        if not any(categories.values()):
-            result = {
-                "ok": False, "error": "no_categories",
-                "message": "ไม่พบรายชื่อ Product / Service หรือ Business Segments ในฐานข้อมูล",
-            }
-        elif not force and filing is None and _cached_current_summary(
-            ticker, conn=conn, cache_path=cache_path
-        ) is not None:
-            cached = _cached_current_summary(
-                ticker, conn=conn, cache_path=cache_path
-            )
-            result = {"ok": True, "record": cached, "cached": True,
-                      "model": cached.get("model")}
+        cached_before = (
+            _cached_current_summary(ticker, conn=conn, cache_path=cache_path)
+            if not force and filing is None and any(categories.values())
+            else None
+        )
+        if cached_before is not None:
+            result = {"ok": True, "record": cached_before, "cached": True,
+                      "model": cached_before.get("model")}
         else:
             try:
                 filing_data = filing if filing is not None else filing_text.fetch_latest_annual_filing(
@@ -1823,57 +2019,67 @@ def generate_product_description(
                     "message": f"ไม่สามารถดึงรายงานประจำปีได้: {exc}",
                 }
             if filing_data is not None:
-                emit(40, PROGRESS_40)
-                filing_points = _points_from_filing_data(
-                    filing_data, ticker, conn=conn
-                )
-                if llm_info is not None:
-                    result = summarize_filing_products(
-                        ticker,
-                        filing_data.get("narrative_text")
-                        or filing_data.get("text") or "",
-                        categories,
-                        accession_number=str(filing_data.get("accession_number") or ""),
-                        filing_date=filing_data.get("filing_date"),
-                        form_type=filing_data.get("form_type") or "10-K",
-                        cache_path=cache_path,
-                        llm_info=llm_info,
-                        timeout=timeout,
-                        progress_callback=emit,
-                        backlog_rpo_text=str(filing_data.get("backlog_rpo_text") or ""),
-                        backlog_rpo_points=filing_points,
+                if not any(categories.values()):
+                    categories = resolve_summary_categories(
+                        ticker, conn=conn, filing_data=filing_data
                     )
+                if not any(categories.values()):
+                    result = {
+                        "ok": False, "error": "no_categories",
+                        "message": "ไม่พบรายชื่อ Product / Service หรือ Business Segments ในฐานข้อมูล",
+                    }
                 else:
-                    try:
-                        session = _prepare_headless_session(
-                            preferred_model=preferred_model
+                    emit(40, PROGRESS_40)
+                    filing_points = _points_from_filing_data(
+                        filing_data, ticker, conn=conn
+                    )
+                    if llm_info is not None:
+                        result = summarize_filing_products(
+                            ticker,
+                            filing_data.get("narrative_text")
+                            or filing_data.get("text") or "",
+                            categories,
+                            accession_number=str(filing_data.get("accession_number") or ""),
+                            filing_date=filing_data.get("filing_date"),
+                            form_type=filing_data.get("form_type") or "10-K",
+                            cache_path=cache_path,
+                            llm_info=llm_info,
+                            timeout=timeout,
+                            progress_callback=emit,
+                            backlog_rpo_text=str(filing_data.get("backlog_rpo_text") or ""),
+                            backlog_rpo_points=filing_points,
                         )
-                        if not session.get("ready"):
-                            result = {"ok": False, "error": "offline",
-                                      "message": OFFLINE_MESSAGE}
-                        else:
-                            result = _summarize_with_llm_info(
-                                ticker,
-                                filing_data.get("narrative_text")
-                                or filing_data.get("text") or "",
-                                categories,
-                                accession_number=str(
-                                    filing_data.get("accession_number") or ""
-                                ),
-                                filing_date=filing_data.get("filing_date"),
-                                form_type=filing_data.get("form_type") or "10-K",
-                                cache_path=cache_path,
-                                llm_info=session,
-                                timeout=timeout,
-                                progress_callback=emit,
-                                backlog_rpo_text=str(filing_data.get("backlog_rpo_text") or ""),
-                                backlog_rpo_points=filing_points,
-                                )
-                    except Exception as exc:
-                        result = {
-                            "ok": False, "error": "headless_failed",
-                            "message": f"สรุปรายละเอียดสินค้าไม่สำเร็จ: {exc}",
-                        }
+                    else:
+                        try:
+                            session = _prepare_headless_session(
+                                preferred_model=preferred_model
+                            )
+                            if not session.get("ready"):
+                                result = {"ok": False, "error": "offline",
+                                          "message": OFFLINE_MESSAGE}
+                            else:
+                                result = _summarize_with_llm_info(
+                                    ticker,
+                                    filing_data.get("narrative_text")
+                                    or filing_data.get("text") or "",
+                                    categories,
+                                    accession_number=str(
+                                        filing_data.get("accession_number") or ""
+                                    ),
+                                    filing_date=filing_data.get("filing_date"),
+                                    form_type=filing_data.get("form_type") or "10-K",
+                                    cache_path=cache_path,
+                                    llm_info=session,
+                                    timeout=timeout,
+                                    progress_callback=emit,
+                                    backlog_rpo_text=str(filing_data.get("backlog_rpo_text") or ""),
+                                    backlog_rpo_points=filing_points,
+                                    )
+                        except Exception as exc:
+                            result = {
+                                "ok": False, "error": "headless_failed",
+                                "message": f"สรุปรายละเอียดสินค้าไม่สำเร็จ: {exc}",
+                            }
     except Exception as exc:
         result = {"ok": False, "error": "unexpected_error",
                   "message": f"สรุปรายละเอียดสินค้าไม่สำเร็จ: {exc}"}
@@ -2002,18 +2208,23 @@ def summarize_tickers_batch(
                         except Exception:
                             pass
                     try:
+                        filing_data = filing_text.fetch_latest_annual_filing(
+                            ticker, conn=local_conn
+                        )
                         categories = get_revenue_segment_categories(
                             ticker, conn=local_conn
                         )
+                        if not any(categories.values()):
+                            categories = resolve_summary_categories(
+                                ticker, conn=local_conn,
+                                filing_data=filing_data,
+                            )
                         if not any(categories.values()):
                             result["results"][ticker] = {
                                 "ok": False, "error": "no_categories",
                             }
                             result["errors"].append(f"{ticker}: no categories")
                             continue
-                        filing_data = filing_text.fetch_latest_annual_filing(
-                            ticker, conn=local_conn
-                        )
                         accession = str(
                             filing_data.get("accession_number")
                             or meta.get("accession_number") or ""
