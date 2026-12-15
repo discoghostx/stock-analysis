@@ -15,10 +15,17 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+import edgar
 from bs4 import BeautifulSoup
 
 MAX_NARRATIVE_CHARS = 16_000
 ANNUAL_FORM_TYPES = ("10-K", "20-F")
+DEFAULT_SEC_IDENTITY = "StockAnalysisLocal research@stockanalysis.local"
+_ORIGINAL_SET_IDENTITY = edgar.set_identity
+_ORIGINAL_COMPANY = edgar.Company
+# Backward/patched-friendly module aliases (resolved dynamically below).
+set_identity = edgar.set_identity
+Company = edgar.Company
 DEFAULT_DB_PATH = (
     Path(__file__).resolve().parents[1] / "data" / "stock_analysis.db"
 )
@@ -82,6 +89,37 @@ def _get_connection(conn: sqlite3.Connection | None = None) -> sqlite3.Connectio
     created = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     created.row_factory = sqlite3.Row
     return created
+
+
+def resolve_sec_identity() -> str:
+    """Resolve SEC EDGAR identity from env / ingestor config with valid fallback."""
+    for variable in ("EDGAR_IDENTITY", "SEC_USER_AGENT"):
+        value = os.environ.get(variable, "").strip()
+        if value:
+            return value
+    try:
+        from src import ingestor as _ingestor
+        resolve_helper = getattr(_ingestor, "resolve_sec_identity", None)
+        if callable(resolve_helper):
+            value = str(resolve_helper() or "").strip()
+            if value:
+                return value
+        ingestor_default = str(getattr(_ingestor, "DEFAULT_SEC_IDENTITY", "") or "").strip()
+        if ingestor_default:
+            return ingestor_default
+    except Exception:
+        pass
+    return DEFAULT_SEC_IDENTITY
+
+
+def ensure_sec_identity() -> str:
+    """Call edgar.set_identity with the resolved identity immediately."""
+    identity = resolve_sec_identity()
+    setter = set_identity
+    if setter is _ORIGINAL_SET_IDENTITY:
+        setter = getattr(edgar, "set_identity", setter)
+    setter(identity)
+    return identity
 
 
 def annual_form_type_for_ticker(
@@ -376,8 +414,12 @@ def fetch_latest_annual_filing(
     if not form_type:
         form_type = annual_form_type_for_ticker(ticker, conn)
     form_type = str(form_type).upper()
+    # SEC EDGAR requires a User-Agent identity before Company(ticker) / filings.
+    ensure_sec_identity()
     if company_factory is None:
-        from edgar import Company as company_factory  # type: ignore
+        company_factory = Company
+        if company_factory is _ORIGINAL_COMPANY:
+            company_factory = getattr(edgar, "Company", company_factory)
     company = company_factory(ticker)
     filings = None
     try:

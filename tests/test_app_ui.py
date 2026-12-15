@@ -1926,6 +1926,79 @@ def main() -> int:
           "product_summary.generate_product_description(" in ingestor_source
           and "product_summary.ingest_summaries_deferred()" in ingestor_source)
 
+    # SEC EDGAR identity must be set before Company(ticker) when env unset.
+    identity_events = []
+    class IdentityCompany:
+        def __init__(self, ticker):
+            identity_events.append(("Company", ticker))
+            self.ticker = ticker
+        def get_filings(self, form=None):
+            return [FakeFiling(
+                "000IDENTITY", date(2025, 12, 18), sample_10k_html,
+                date(2025, 11, 2), "10-K",
+            )]
+    saved_env_identity = {
+        key: os.environ.pop(key, None)
+        for key in ("EDGAR_IDENTITY", "SEC_USER_AGENT")
+    }
+    try:
+        with (
+            mock.patch.object(
+                filing_text.edgar, "set_identity",
+                side_effect=lambda identity: identity_events.append(
+                    ("set_identity", identity)
+                ),
+            ),
+            mock.patch.object(
+                filing_text.edgar, "Company",
+                side_effect=lambda ticker: IdentityCompany(ticker),
+            ),
+        ):
+            identity_result = filing_text.fetch_annual_filing_narrative(
+                "AVGO", form_type="10-K"
+            )
+    finally:
+        for key, value in saved_env_identity.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    check("SEC EDGAR identity: set_identity called before Company(ticker), fallback when EDGAR_IDENTITY unset",
+          len(identity_events) >= 2
+          and identity_events[0][0] == "set_identity"
+          and "@" in str(identity_events[0][1])
+          and identity_events[0][1] == filing_text.DEFAULT_SEC_IDENTITY
+          and identity_events[1] == ("Company", "AVGO")
+          and identity_result["accession_number"] == "000IDENTITY",
+          str(identity_events))
+    identity_events.clear()
+    try:
+        os.environ["EDGAR_IDENTITY"] = "Custom Analyst custom@example.com"
+        os.environ.pop("SEC_USER_AGENT", None)
+        with (
+            mock.patch.object(
+                filing_text.edgar, "set_identity",
+                side_effect=lambda identity: identity_events.append(
+                    ("set_identity", identity)
+                ),
+            ),
+            mock.patch.object(
+                filing_text.edgar, "Company",
+                side_effect=lambda ticker: IdentityCompany(ticker),
+            ),
+        ):
+            filing_text.fetch_annual_filing_narrative("AVGO", form_type="10-K")
+    finally:
+        for key, value in saved_env_identity.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    check("SEC EDGAR identity: EDGAR_IDENTITY env override honored",
+          identity_events
+          and identity_events[0] == ("set_identity", "Custom Analyst custom@example.com"),
+          str(identity_events))
+
     # ----------------------------------------------- saved assumptions CRUD
     with tempfile.TemporaryDirectory() as tmp:
         assump_db = Path(tmp) / "assumptions_ui.db"

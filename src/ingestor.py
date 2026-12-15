@@ -58,7 +58,7 @@ from src.database import (
 from src import product_summary
 
 ENGINE_VERSION = "step4-0.4.0"
-DEFAULT_SEC_IDENTITY = "StockAnalysisPlatform rig.ghostx@gmail.com"
+DEFAULT_SEC_IDENTITY = "StockAnalysisLocal research@stockanalysis.local"
 
 ANNUAL_FORMS = {"US": "10-K", "ADR": "20-F"}
 QUARTER_FORMS = {"US": "10-Q", "ADR": "6-K"}
@@ -167,9 +167,18 @@ def _with_retry(label: str, func, *args, **kwargs):
 _IDENTITY_SET = False
 
 
+def resolve_sec_identity() -> str:
+    """Read SEC identity from EDGAR_IDENTITY / SEC_USER_AGENT or fallback."""
+    for variable in ("EDGAR_IDENTITY", "SEC_USER_AGENT"):
+        value = os.environ.get(variable, "").strip()
+        if value:
+            return value
+    return DEFAULT_SEC_IDENTITY
+
+
 def _ensure_identity() -> str:
     global _IDENTITY_SET
-    identity = os.environ.get("SEC_USER_AGENT", DEFAULT_SEC_IDENTITY).strip()
+    identity = resolve_sec_identity()
     if not _IDENTITY_SET:
         os.environ.setdefault("EDGAR_HTTP_TIMEOUT", str(HTTP_TIMEOUT_SECONDS))
         configure_http(timeout=HTTP_TIMEOUT_SECONDS)
