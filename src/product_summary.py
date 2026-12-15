@@ -109,10 +109,64 @@ def _connect(conn: sqlite3.Connection | None = None) -> tuple[sqlite3.Connection
     return created, True
 
 
+_NON_OPERATING_CATEGORY_TOKENS = (
+    "intercompany",
+    "unallocated",
+    "corporate",
+    "eliminat",
+    "intersegment",
+    "reconcil",
+    "consolidat",
+    "reportable",
+    "total",
+    "adjustment",
+    "discontinued",
+    "duplicate",
+)
+
+
+def _is_non_operating_category_name(name: str) -> bool:
+    lowered = re.sub(r"\s+", " ", str(name or "").strip()).lower()
+    if not lowered:
+        return True
+    return any(token in lowered for token in _NON_OPERATING_CATEGORY_TOKENS)
+
+
+def _filter_active_categories(names_with_revenue: list[tuple[str, float]]) -> list[str]:
+    """Drop non-operating rows and combined totals of active segments."""
+    active_names: list[str] = []
+    active_lower: dict[str, str] = {}
+    for name, _revenue in names_with_revenue:
+        name = str(name or "").strip()
+        if not name or _is_non_operating_category_name(name):
+            continue
+        lowered = re.sub(r"\s+", " ", name).lower()
+        if name not in active_names:
+            active_names.append(name)
+        active_lower[name] = lowered
+    combined_exclusions: set[str] = set()
+    for name in active_names:
+        lowered = active_lower[name]
+        if " and " not in f" {lowered} ":
+            continue
+        components = [
+            other for other in active_names
+            if other != name and active_lower[other] and active_lower[other] in lowered
+        ]
+        if len(components) >= 2:
+            combined_exclusions.add(name)
+    return [name for name in active_names if name not in combined_exclusions]
+
+
 def get_revenue_segment_categories(
     ticker: str, conn: sqlite3.Connection | None = None
 ) -> dict[str, list[str]]:
-    """Distinct Product/Service & Business Segment names from revenue_segments."""
+    """Active latest-FY Product/Service & Business Segment categories only.
+
+    Excludes non-operating/elimination/intercompany/unallocated rows, combined
+    total rows (e.g. "A and B"), and stale historical sub-segments that have
+    zero/no revenue in the latest fiscal year.
+    """
     ticker = str(ticker or "").strip().upper()
     result: dict[str, list[str]] = {"PRODUCT_SERVICE": [], "SEGMENT": []}
     local_conn = None
@@ -125,43 +179,42 @@ def get_revenue_segment_categories(
             " AND dimension_type IN ('PRODUCT_SERVICE','SEGMENT')",
             (ticker,),
         ).fetchall()
+        dict_rows = [dict(row) for row in rows]
         for dimension in ("PRODUCT_SERVICE", "SEGMENT"):
-            dim_rows = [dict(row) for row in rows
-                        if str(row["dimension_type"]).upper() == dimension]
-            fy_rows = [row for row in dim_rows
-                       if str(row.get("period_type") or "").upper() == "FY"]
+            dim_rows = [
+                row for row in dict_rows
+                if str(row.get("dimension_type") or "").upper() == dimension
+                and str(row.get("period_type") or "").upper() == "FY"
+            ]
+            if not dim_rows:
+                continue
             latest_period = max(
-                (str(row.get("period_end") or "") for row in fy_rows),
-                default="",
+                str(row.get("period_end") or "") for row in dim_rows
             )
-            latest_values: dict[str, float | None] = {}
-            all_names: list[str] = []
-            for row in dim_rows:
+            latest_rows = [
+                row for row in dim_rows
+                if str(row.get("period_end") or "") == latest_period
+            ]
+            positive_by_name: dict[str, float] = {}
+            for row in latest_rows:
                 name = str(row.get("segment_name") or "").strip()
-                if not name:
+                if not name or _is_non_operating_category_name(name):
                     continue
-                lowered = name.lower()
-                if any(token in lowered for token in
-                       ("total", "consolidat", "eliminat")):
+                try:
+                    revenue = float(row.get("revenue")) if row.get("revenue") is not None else None
+                except (TypeError, ValueError):
+                    revenue = None
+                if revenue is None or revenue <= 0:
                     continue
-                if name not in all_names:
-                    all_names.append(name)
-                if latest_period and str(row.get("period_end") or "") == latest_period:
-                    existing = latest_values.get(name)
-                    value = row.get("revenue")
-                    if value is not None and (existing is None or float(value) > existing):
-                        latest_values[name] = float(value)
-                    else:
-                        latest_values.setdefault(name, None)
-            ordered = sorted(
-                all_names,
-                key=lambda name: (
-                    latest_values.get(name) is None,
-                    -(latest_values.get(name) or 0.0),
-                    name.lower(),
-                ),
-            )
-            result[dimension] = ordered
+                existing = positive_by_name.get(name)
+                if existing is None or revenue > existing:
+                    positive_by_name[name] = revenue
+            candidates = list(positive_by_name.items())
+            active_names = _filter_active_categories(candidates)
+            active_names.sort(key=lambda name: (
+                -positive_by_name.get(name, 0.0), name.lower()
+            ))
+            result[dimension] = active_names
     except Exception:
         pass
     finally:
@@ -910,7 +963,11 @@ def build_product_summary_prompt(
         "ให้ใช้คำพูดธรรมดาหรือเครื่องหมายอื่นแทน\n"
         "5) หากไม่สามารถตอบเป็น JSON ได้ ให้ตอบเป็นหัวข้อ Markdown รูปแบบ "
         "'### <ชื่อกลุ่ม>' แล้วตามด้วยบรรทัด '- <bullet>' ภาษาไทย 3–5 ข้อ "
-        "โดยใช้ชื่อกลุ่มตรงตามรายการด้านล่าง\n\n"
+        "โดยใช้ชื่อกลุ่มตรงตามรายการด้านล่าง\n"
+        "6) สำหรับกลุ่มซอฟต์แวร์/บริการสมัครสมาชิก เช่น 'Subscriptions and Services' "
+        "หรือ 'Infrastructure Software' ให้บรรยายเฉพาะซอฟต์แวร์ แพลตฟอร์ม virtualization "
+        "ความปลอดภัยไซเบอร์ และบริการ maintenance/support (เช่น VMware, Symantec, "
+        "mainframe/enterprise software) เท่านั้น ห้ามปนคำอธิบายฮาร์ดแวร์เซมิคอนดักเตอร์หรือชิป\n\n"
         f"รายการกลุ่มที่ต้องสรุป:\n{category_json}\n\n"
         f"ข้อความรายงาน (ตัดความยาวแล้ว):\n{narrative_text}\n"
     )

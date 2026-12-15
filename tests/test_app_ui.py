@@ -1439,6 +1439,68 @@ def main() -> int:
           categories["PRODUCT_SERVICE"] == ["Hyperion", "Tomahawk"]
           and categories["SEGMENT"] == ["Semiconductor Solutions", "Infrastructure Software"],
           str(categories))
+    cat_filter_conn = sqlite3.connect(":memory:")
+    cat_filter_conn.row_factory = sqlite3.Row
+    cat_filter_conn.executescript("""
+        CREATE TABLE revenue_segments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ticker TEXT, fiscal_year INTEGER,
+            period_end TEXT, period_type TEXT, dimension_type TEXT,
+            segment_name TEXT, revenue REAL, source_tag TEXT
+        );
+        INSERT INTO revenue_segments
+            (ticker, fiscal_year, period_end, period_type, dimension_type, segment_name, revenue)
+        VALUES
+            ('TEST', 2024, '2024-12-31', 'FY', 'PRODUCT_SERVICE', 'Legacy Product', 999),
+            ('TEST', 2025, '2025-12-31', 'FY', 'PRODUCT_SERVICE', 'Core Product', 1000),
+            ('TEST', 2025, '2025-12-31', 'FY', 'PRODUCT_SERVICE', 'Subscriptions and Services', 500),
+            ('TEST', 2025, '2025-12-31', 'FY', 'PRODUCT_SERVICE', 'Intercompany Revenue', 100),
+            ('TEST', 2025, '2025-12-31', 'FY', 'PRODUCT_SERVICE', 'Core Product and Subscriptions and Services', 1500),
+            ('TEST', 2025, '2025-12-31', 'FY', 'PRODUCT_SERVICE', 'Discontinued Old Product', 0),
+            ('TEST', 2024, '2024-12-31', 'FY', 'SEGMENT', 'Old Segment', 200),
+            ('TEST', 2025, '2025-12-31', 'FY', 'SEGMENT', 'Alpha', 800),
+            ('TEST', 2025, '2025-12-31', 'FY', 'SEGMENT', 'Beta', 400),
+            ('TEST', 2025, '2025-12-31', 'FY', 'SEGMENT', 'Alpha and Beta', 1200),
+            ('TEST', 2025, '2025-12-31', 'FY', 'SEGMENT', 'Unallocated Expenses', -50),
+            ('TEST', 2025, '2025-12-31', 'FY', 'SEGMENT', 'Eliminations', -20);
+    """)
+    filtered_categories = product_summary.get_revenue_segment_categories(
+        "TEST", conn=cat_filter_conn
+    )
+    cat_filter_conn.close()
+    check("Product summary filter: only active latest-FY operating categories (no noise/stale/combined)",
+          filtered_categories["PRODUCT_SERVICE"] == ["Core Product", "Subscriptions and Services"]
+          and filtered_categories["SEGMENT"] == ["Alpha", "Beta"]
+          and "Intercompany Revenue" not in str(filtered_categories)
+          and "Unallocated Expenses" not in str(filtered_categories)
+          and "Eliminations" not in str(filtered_categories)
+          and "Legacy Product" not in str(filtered_categories)
+          and "Old Segment" not in str(filtered_categories)
+          and "Core Product and Subscriptions and Services" not in str(filtered_categories)
+          and "Alpha and Beta" not in str(filtered_categories),
+          str(filtered_categories))
+    real_cat_conn = app.get_connection()
+    try:
+        real_categories = product_summary.get_revenue_segment_categories(
+            "AVGO", conn=real_cat_conn
+        )
+    finally:
+        real_cat_conn.close()
+    check("Product summary filter AVGO: Product/Subscriptions + Semiconductor/Infrastructure active",
+          real_categories["PRODUCT_SERVICE"] == ["Product", "Subscriptions and Services"]
+          and real_categories["SEGMENT"] == ["Semiconductor Solutions", "Infrastructure Software"],
+          str(real_categories))
+    software_prompt = product_summary.build_product_summary_prompt(
+        "AVGO", "Broadcom narrative", categories, form_type="10-K"
+    )
+    check("Product summary prompt: software/subscription categories strictly software/services",
+          "Subscriptions and Services" in software_prompt
+          and "Infrastructure Software" in software_prompt
+          and "VMware" in software_prompt
+          and "Symantec" in software_prompt
+          and "mainframe" in software_prompt
+          and "virtualization" in software_prompt
+          and "ห้ามปน" in software_prompt,
+          software_prompt[-900:])
     think_payload = (
         "<think>internal reasoning should be stripped</think>\n```json\n"
         + pd.Series({
@@ -2068,9 +2130,10 @@ def main() -> int:
     right_start = showcase_source.index("with right:")
     right_block = showcase_source[right_start:]
     check("Product descriptions rendered inside right_col directly beneath Revenue Mix table",
-          showcase_source.count("render_product_descriptions(ticker)") == 1
+          showcase_source.count("render_product_descriptions(") == 1
           and right_block.index("st.dataframe(pd.DataFrame(table_rows), hide_index=True)")
-              < right_block.index("render_product_descriptions(ticker)")
+              < right_block.index("render_product_descriptions(")
+          and "allowed_categories=allowed_mix_categories" in right_block
           and "with left:" in showcase_source,
           showcase_source[:800])
     ui_progress_calls, placeholder_empty_calls = [], []
@@ -2110,6 +2173,123 @@ def main() -> int:
           and "def _run_product_description_progress" in app_source_layout
           and "progress_placeholder.empty()" in app_source_layout,
           str((ui_progress_calls, placeholder_empty_calls)))
+
+    desc_test_record = {
+        "ticker": "AVGO", "accession_number": "TEST-DESC",
+        "filing_date": "2025-12-18", "form_type": "10-K", "model": "qwen/qwen3.5-9b",
+        "categories": {
+            "PRODUCT_SERVICE": ["Product", "Subscriptions and Services", "Intercompany Revenue"],
+            "SEGMENT": ["Semiconductor Solutions", "Infrastructure Software",
+                        "Unallocated Expenses",
+                        "Semiconductor Solutions and Infrastructure Software",
+                        "Enterprise Storage"],
+        },
+        "summaries": {
+            "PRODUCT_SERVICE": {
+                "Product": ["PRODUCT_BULLET_1", "PRODUCT_BULLET_2"],
+                "Subscriptions and Services": ["SOFTWARE_BULLET_1", "SOFTWARE_BULLET_2"],
+                "Intercompany Revenue": ["NOISE_INTERCOMPANY_BULLET"],
+            },
+            "SEGMENT": {
+                "Semiconductor Solutions": ["SEMI_BULLET_1"],
+                "Infrastructure Software": ["INFRA_BULLET_1", "INFRA_BULLET_2"],
+                "Unallocated Expenses": ["NOISE_UNALLOCATED_BULLET"],
+                "Semiconductor Solutions and Infrastructure Software": ["NOISE_COMBINED_BULLET"],
+                "Enterprise Storage": ["NOISE_STALE_BULLET"],
+            },
+        },
+    }
+    desc1_md, desc1_caption, desc1_buttons = [], [], []
+    with (
+        mock.patch.object(app, "load_latest_annual_filing_metadata",
+                          return_value={"accession_number": "TEST-DESC",
+                                        "form_type": "10-K",
+                                        "filed_date": "2025-12-18"}),
+        mock.patch.object(product_summary, "load_cached_summary",
+                          return_value=desc_test_record),
+        mock.patch.object(
+            app.st, "markdown",
+            side_effect=lambda *a, **k: desc1_md.append(" ".join(str(x) for x in a))),
+        mock.patch.object(
+            app.st, "caption",
+            side_effect=lambda *a, **k: desc1_caption.append(" ".join(str(x) for x in a))),
+        mock.patch.object(
+            app.st, "button",
+            side_effect=lambda *a, **k: (desc1_buttons.append(a) or False)),
+        mock.patch.object(app.st, "info"),
+    ):
+        app.render_product_descriptions(
+            "AVGO",
+            allowed_categories={
+                "PRODUCT_SERVICE": ["Product", "Subscriptions and Services"]
+            },
+        )
+    desc1_text = " ".join(desc1_md)
+    check("Section 1 descriptions: active Revenue Mix bullets only, non-operating/legacy noise hidden",
+          "PRODUCT_BULLET_1" in desc1_text
+          and "SOFTWARE_BULLET_1" in desc1_text
+          and "NOISE_INTERCOMPANY_BULLET" not in desc1_text
+          and "NOISE_UNALLOCATED_BULLET" not in desc1_text
+          and "NOISE_COMBINED_BULLET" not in desc1_text
+          and "NOISE_STALE_BULLET" not in desc1_text
+          and "Intercompany Revenue" not in desc1_text
+          and "Unallocated Expenses" not in desc1_text
+          and "Enterprise Storage" not in desc1_text
+          and app.PRODUCT_DESCRIPTION_HEADING in desc1_text
+          and any("สรุป/อัปเดตคำอธิบาย (Local AI)" in str(call[0]) for call in desc1_buttons),
+          desc1_text[:700])
+    sec2_md = []
+    with (
+        mock.patch.object(app, "load_product_description_record",
+                          return_value=desc_test_record),
+        mock.patch.object(
+            app, "get_active_description_categories",
+            return_value={"PRODUCT_SERVICE": ["Product", "Subscriptions and Services"]}),
+        mock.patch.object(app.st, "container", side_effect=lambda *a, **k: mock.MagicMock()),
+        mock.patch.object(
+            app.st, "markdown",
+            side_effect=lambda *a, **k: sec2_md.append(" ".join(str(x) for x in a))),
+        mock.patch.object(app.st, "caption"),
+    ):
+        app.render_dimension_description_block(
+            "AVGO", "PRODUCT_SERVICE", app.PRODUCT_SERVICE_DESCRIPTION_HEADING
+        )
+    sec2_text = " ".join(sec2_md)
+    check("Section 2 Product/Service descriptions block beneath Section 2 with active bullets",
+          app.PRODUCT_SERVICE_DESCRIPTION_HEADING in sec2_text
+          and "PRODUCT_BULLET_1" in sec2_text
+          and "SOFTWARE_BULLET_1" in sec2_text
+          and "Intercompany Revenue" not in sec2_text
+          and "NOISE_INTERCOMPANY_BULLET" not in sec2_text
+          and "Semiconductor Solutions" not in sec2_text,
+          sec2_text[:600])
+    sec3_md = []
+    with (
+        mock.patch.object(app, "load_product_description_record",
+                          return_value=desc_test_record),
+        mock.patch.object(
+            app, "get_active_description_categories",
+            return_value={"SEGMENT": ["Semiconductor Solutions", "Infrastructure Software"]}),
+        mock.patch.object(app.st, "container", side_effect=lambda *a, **k: mock.MagicMock()),
+        mock.patch.object(
+            app.st, "markdown",
+            side_effect=lambda *a, **k: sec3_md.append(" ".join(str(x) for x in a))),
+        mock.patch.object(app.st, "caption"),
+    ):
+        app.render_dimension_description_block(
+            "AVGO", "SEGMENT", app.SEGMENT_DESCRIPTION_HEADING
+        )
+    sec3_text = " ".join(sec3_md)
+    check("Section 3 Business Segments descriptions block beneath margin section, noise hidden",
+          app.SEGMENT_DESCRIPTION_HEADING in sec3_text
+          and "SEMI_BULLET_1" in sec3_text
+          and "INFRA_BULLET_1" in sec3_text
+          and "Unallocated Expenses" not in sec3_text
+          and "NOISE_UNALLOCATED_BULLET" not in sec3_text
+          and "NOISE_COMBINED_BULLET" not in sec3_text
+          and "Enterprise Storage" not in sec3_text
+          and "NOISE_STALE_BULLET" not in sec3_text,
+          sec3_text[:600])
 
     headless_calls, headless_gc = [], []
     def fake_headless_run(cmd, **kwargs):

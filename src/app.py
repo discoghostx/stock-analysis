@@ -4104,54 +4104,136 @@ def _generate_product_description(ticker: str, progress_callback=None) -> dict:
         conn.close()
 
 
-def _render_product_description_groups(record: dict) -> None:
-    categories = record.get("categories") or {}
+PRODUCT_SERVICE_DESCRIPTION_HEADING = (
+    "รายละเอียดสินค้าและบริการ (Product / Service — จาก 10-K / 20-F)"
+)
+SEGMENT_DESCRIPTION_HEADING = (
+    "รายละเอียดแต่ละสายธุรกิจ (Business Segments — จาก 10-K / 20-F)"
+)
+
+
+def _desc_norm_key(value) -> str:
+    return re.sub(r"\s+", " ", str(value or "").strip()).casefold()
+
+
+def _product_description_groups(
+    record: dict, allowed_categories: dict | None = None
+) -> list[tuple[str, list[tuple[str, list[str]]]]]:
+    categories = allowed_categories if allowed_categories is not None else (
+        record.get("categories") or {}
+    )
     summaries = record.get("summaries") or {}
     if not isinstance(summaries, dict):
-        return
-    # Support flat {name: [bullets]} summaries as well as dimension-nested.
-    nested = any(
-        isinstance(value, dict) for value in summaries.values()
-    )
-    displayed = 0
+        return []
+    nested = any(isinstance(value, dict) for value in summaries.values())
+    flat_norm: dict[str, object] = {}
+    if not nested:
+        for key, value in summaries.items():
+            flat_norm[_desc_norm_key(key)] = value
+    groups: list[tuple[str, list[tuple[str, list[str]]]]] = []
     for dimension, dimension_label in (
         ("PRODUCT_SERVICE", "Product / Service"),
         ("SEGMENT", "Business Segments"),
     ):
-        names = list(categories.get(dimension) or [])
+        allowed_names = [
+            str(name) for name in (categories.get(dimension) or [])
+            if str(name or "").strip()
+        ]
+        if not allowed_names:
+            continue
         if nested:
-            dimension_summary = summaries.get(dimension) or {}
-            if not isinstance(dimension_summary, dict):
-                dimension_summary = {}
-        else:
-            dimension_summary = {
-                name: summaries.get(name) for name in names
-                if summaries.get(name) is not None
+            raw_dimension = summaries.get(dimension) or {}
+            if not isinstance(raw_dimension, dict):
+                raw_dimension = {}
+            dimension_norm = {
+                _desc_norm_key(key): value for key, value in raw_dimension.items()
             }
-        for name in dimension_summary:
-            if name not in names:
-                names.append(name)
+        else:
+            raw_dimension = {}
+            dimension_norm = {}
         rows: list[tuple[str, list[str]]] = []
-        for name in names:
-            bullets = dimension_summary.get(name)
-            if isinstance(bullets, str):
-                bullets = [bullets]
-            if isinstance(bullets, list):
+        for name in allowed_names:
+            if getattr(product_summary, "_is_non_operating_category_name", lambda n: False)(name):
+                continue
+            value = None
+            if nested:
+                if name in raw_dimension:
+                    value = raw_dimension.get(name)
+                else:
+                    value = dimension_norm.get(_desc_norm_key(name))
+            else:
+                if name in summaries:
+                    value = summaries.get(name)
+                else:
+                    value = flat_norm.get(_desc_norm_key(name))
+            if isinstance(value, str):
+                value = [value]
+            if isinstance(value, list):
                 clean_bullets = [
-                    str(item).strip() for item in bullets
+                    str(item).strip() for item in value
                     if str(item).strip()
                 ]
                 if clean_bullets:
                     rows.append((name, clean_bullets))
-        if not rows:
-            continue
+        if rows:
+            groups.append((dimension_label, rows))
+    return groups
+
+
+def _render_product_description_groups(
+    record: dict, allowed_categories: dict | None = None
+) -> None:
+    groups = _product_description_groups(record, allowed_categories)
+    if not groups:
+        st.caption("ยังไม่มีข้อความสรุปที่ใช้งานได้ในแคช")
+        return
+    for dimension_label, rows in groups:
         st.markdown(f"**{dimension_label}**")
         for name, bullets in rows:
             st.markdown(f"**{name}**")
             st.markdown("\n".join(f"- {bullet}" for bullet in bullets))
-            displayed += 1
-    if displayed == 0:
-        st.caption("ยังไม่มีข้อความสรุปที่ใช้งานได้ในแคช")
+
+
+def load_product_description_record(ticker: str) -> dict | None:
+    meta = load_latest_annual_filing_metadata(ticker) or {}
+    accession = str(meta.get("accession_number") or "").strip()
+    record = (
+        product_summary.load_cached_summary(ticker, accession)
+        if accession else None
+    )
+    if record is None and not accession:
+        record = product_summary.get_latest_cached_summary(ticker)
+    return record
+
+
+def get_active_description_categories(
+    ticker: str, dimension: str | None = None
+) -> dict[str, list[str]]:
+    conn = get_connection()
+    try:
+        categories = product_summary.get_revenue_segment_categories(
+            ticker, conn=conn
+        )
+    finally:
+        conn.close()
+    if dimension:
+        return {dimension: list(categories.get(dimension) or [])}
+    return categories
+
+
+def render_dimension_description_block(
+    ticker: str, dimension: str, heading: str
+) -> None:
+    record = load_product_description_record(ticker)
+    if record is None:
+        return
+    allowed = get_active_description_categories(ticker, dimension)
+    groups = _product_description_groups(record, allowed)
+    if not groups:
+        return
+    st.markdown(f"#### {heading}")
+    with st.container(border=True):
+        _render_product_description_groups(record, allowed)
 
 
 def _run_product_description_progress(ticker: str) -> dict:
@@ -4176,7 +4258,9 @@ def _run_product_description_progress(ticker: str) -> dict:
             pass
 
 
-def render_product_descriptions(ticker: str) -> None:
+def render_product_descriptions(
+    ticker: str, allowed_categories: dict | None = None
+) -> None:
     st.markdown(f"#### {PRODUCT_DESCRIPTION_HEADING}")
     meta = load_latest_annual_filing_metadata(ticker) or {}
     accession = str(meta.get("accession_number") or "").strip()
@@ -4206,7 +4290,7 @@ def render_product_descriptions(ticker: str) -> None:
                 f"{cached_record.get('filing_date') or meta.get('filed_date') or 'N/A'} · "
                 f"{cached_record.get('model') or 'Local AI'}"
             )
-            _render_product_description_groups(cached_record)
+            _render_product_description_groups(cached_record, allowed_categories)
         return
     generate_clicked = st.button(
         "สรุป/อัปเดตคำอธิบาย (Local AI)",
@@ -4223,7 +4307,7 @@ def render_product_descriptions(ticker: str) -> None:
                 f"{cached_record.get('filing_date') or meta.get('filed_date') or 'N/A'} · "
                 f"{cached_record.get('model') or 'Local AI'}"
             )
-            _render_product_description_groups(cached_record)
+            _render_product_description_groups(cached_record, allowed_categories)
             return
         st.info(result.get("message") or product_summary.OFFLINE_MESSAGE)
     llm_info = product_summary.detect_local_llm()
@@ -4274,7 +4358,15 @@ def render_product_showcase(ticker: str) -> None:
             })
         st.markdown(f"**สรุปสัดส่วนรายได้ปี {str(mix['period_end'])[:4]}**")
         st.dataframe(pd.DataFrame(table_rows), hide_index=True)
-        render_product_descriptions(ticker)
+        allowed_mix_categories = {
+            dimension: [
+                str(row.get("segment_name")) for row in rows
+                if str(row.get("segment_name") or "").strip()
+            ]
+        }
+        render_product_descriptions(
+            ticker, allowed_categories=allowed_mix_categories
+        )
         adjustments = mix.get("adjustments_eliminations", [])
         if adjustments:
             notes = "; ".join(
@@ -5469,12 +5561,18 @@ def render_revenue_margin(ticker: str) -> None:
         "### 2. โครงสร้างรายได้แยกตามสินค้าและบริการ (Product / Service)",
         "SEC ไม่ได้เปิดเผยมิติ PRODUCT_SERVICE ใน XBRL — ไม่มีกราฟให้แสดง",
     )
+    render_dimension_description_block(
+        ticker, "PRODUCT_SERVICE", PRODUCT_SERVICE_DESCRIPTION_HEADING
+    )
     render_dimension_structure(
         ticker, "SEGMENT",
         "### 3. โครงสร้างรายได้แยกตามสายธุรกิจ (Business Segments)",
         "SEC ไม่ได้เปิดเผยมิติ SEGMENT ใน XBRL — ไม่มีกราฟให้แสดง",
     )
     render_segment_operating_margin(ticker)
+    render_dimension_description_block(
+        ticker, "SEGMENT", SEGMENT_DESCRIPTION_HEADING
+    )
     if any(row.get("dimension_type") == "TIMING"
            and row.get("period_type") == "FY" for row in analysis.get("rows", [])):
         render_dimension_structure(
