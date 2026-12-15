@@ -548,6 +548,22 @@ def main() -> int:
           and ui_source.index("render_net_income_bridge(ticker, view=\"quarterly\"")
           < ui_source.index("render_supplemental_non_gaap(ticker, view=\"quarterly\""),
           str(supplemental_avgo["table"].shape))
+    period_header_html = app._period_section_header_html("งบรายไตรมาส (Quarterly)")
+    check("Prominent period section header helper: 1.4rem bold white + left accent card",
+          "งบรายไตรมาส (Quarterly)" in period_header_html
+          and "font-size:1.4rem" in period_header_html
+          and "font-weight:800" in period_header_html
+          and "color:#FFFFFF" in period_header_html
+          and "border-left:5px solid #38BDF8" in period_header_html
+          and "rgba(15,23,42,0.96)" in period_header_html,
+          period_header_html)
+    check("_range_control: prominent header, right-aligned dropdown, quarterly divider",
+          "def _period_section_header_html(" in ui_source
+          and 'columns = st.columns([3, 1], vertical_alignment="center")' in ui_source
+          and 'columns[0].markdown(\n        _period_section_header_html(label), unsafe_allow_html=True\n    )' in ui_source
+          and 'if is_quarterly:\n        st.markdown("---")' in ui_source
+          and 'columns[0].markdown(f"**{label}**")' not in ui_source,
+          "_range_control styling missing")
     check("Supplemental & Non-GAAP: prototype never feeds valuation math",
           "non_gaap_prototype" not in calc_source
           and "non_gaap_prototype" not in (ROOT / "src" / "pdf_exporter.py").read_text(encoding="utf-8")
@@ -2981,6 +2997,29 @@ def main() -> int:
               < pair_layout_src.index('render_cash_flow_supplemental(ticker, view="quarterly"')
               and "render_share_trend(ticker)" not in pair_layout_src,
               "statement pair layout order")
+        annual_header_values = [
+            str(value) for value in markdown_values
+            if "งบรายปี (Annual)" in str(value)
+        ]
+        quarterly_header_values = [
+            str(value) for value in markdown_values
+            if "งบรายไตรมาส (Quarterly)" in str(value)
+        ]
+        check("Prominent primary headers งบรายปี/งบรายไตรมาส across IS/BS/CF/Dividends",
+              len(annual_header_values) >= 4
+              and len(quarterly_header_values) >= 3
+              and all("font-size:1.4rem" in value
+                      and "font-weight:800" in value
+                      and "color:#FFFFFF" in value
+                      and "border-left:5px solid #38BDF8" in value
+                      for value in annual_header_values + quarterly_header_values)
+              and "---" in [str(value).strip() for value in markdown_values],
+              f"annual={len(annual_header_values)} quarterly={len(quarterly_header_values)}")
+        check("Quarterly block source has divider + top spacing before header",
+              pair_layout_src.index("quarter_label = _range_control(")
+              < pair_layout_src.index('"งบรายไตรมาส (Quarterly)"')
+              and 'if is_quarterly:\n        st.markdown("---")' in app_source,
+              "quarterly divider missing")
         check("กราฟ CF: Dividends + Buybacks vs FCF",
               any("Dividends + Buybacks vs FCF" in value for value in markdown_values),
               str([value for value in markdown_values if "Dividends" in value]))

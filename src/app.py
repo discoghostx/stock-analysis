@@ -2106,10 +2106,32 @@ def _sync_range(source_key: str, prefix: str, state_key: str) -> None:
             st.session_state[key] = value
 
 
+def _period_section_header_html(label: str) -> str:
+    """Prominent primary section header (1.4rem bold white on dark card)."""
+    margin_top = "1rem" if "Quarterly" in label else "0.35rem"
+    return (
+        f'<div style="margin-top:{margin_top};margin-bottom:0.55rem;">'
+        '<div style="display:flex;align-items:center;justify-content:space-between;' 
+        'gap:0.75rem;padding:0.55rem 0.9rem;'
+        'border-left:5px solid #38BDF8;border-radius:0 10px 10px 0;'
+        'background:linear-gradient(90deg, rgba(15,23,42,0.96) 0%, '
+        'rgba(30,41,59,0.72) 100%);box-shadow:0 2px 10px rgba(0,0,0,0.18);">'
+        '<span style="font-size:1.4rem;font-weight:800;line-height:1.25;'
+        'color:#FFFFFF;letter-spacing:-0.01em;white-space:nowrap;">'
+        f'{html.escape(label)}</span>'
+        '</div></div>'
+    )
+
+
 def _range_control(label: str, options, default: str, key: str,
                    prefix: str, state_key: str) -> str:
-    columns = st.columns([3, 1])
-    columns[0].markdown(f"**{label}**")
+    is_quarterly = "Quarterly" in label
+    if is_quarterly:
+        st.markdown("---")
+    columns = st.columns([3, 1], vertical_alignment="center")
+    columns[0].markdown(
+        _period_section_header_html(label), unsafe_allow_html=True
+    )
     st.session_state.setdefault(state_key, default)
     st.session_state.setdefault(key, st.session_state[state_key])
     return columns[1].selectbox(
@@ -2508,6 +2530,10 @@ def render_dividends_buybacks_vs_fcf(ticker: str, chart_type: str) -> None:
     """Dividends + Buybacks vs FCF sub-menu (moved from CF section)."""
     annual_label = st.session_state.get("annual_range_label", "10 ปี")
     years = ANNUAL_YEARS.get(annual_label, 10)
+    st.markdown(
+        _period_section_header_html("งบรายปี (Annual)"),
+        unsafe_allow_html=True,
+    )
     st.caption(
         f"ช่วงเวลารายปี: {annual_label} (ซิงก์กับตัวเลือกช่วงเวลารายปีของงบการเงิน)"
     )
