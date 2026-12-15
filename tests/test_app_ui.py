@@ -3646,7 +3646,7 @@ def main() -> int:
               any("กรุณาเลือกหุ้นจากรายการด้านบน" in item.value for item in at.info),
               str([item.value for item in at.info]))
         refresh_button = next((item for item in at.button if item.label == "Refresh SEC"), None)
-        check("Stock Analysis เริ่มต้น: Refresh SEC อยู่ใต้ Stock Ranking heading + ไม่มี confirm checkbox",
+        check("Stock Analysis เริ่มต้น: Refresh SEC อยู่ใต้ empty-state banner + ไม่มี confirm checkbox",
               refresh_button is not None
               and not bool(getattr(refresh_button, "disabled", False))
               and not any("ยืนยัน Refresh ทุก ticker ใน companies" in str(getattr(item, "label", ""))
@@ -3655,33 +3655,44 @@ def main() -> int:
               and "top_columns[0].button(" not in app_source,
               str((getattr(refresh_button, "disabled", None),
                    [getattr(item, "label", "") for item in at.checkbox])))
-        _rank_markdown_text = " ".join(str(item.value) for item in at.markdown)
-        check("Stock Analysis เริ่มต้น: Stock Ranking HTML อยู่ใต้ข้อความ empty-state",
-              "Stock Ranking" in " ".join(
+        _empty_markdown_text = " ".join(str(item.value) for item in at.markdown)
+        check("Stock Analysis เริ่มต้น: ไม่มี Stock Ranking section ใน Stock Analysis",
+              "Stock Rank" not in " ".join(
                   str(getattr(item, "value", "")) for item in at.subheader)
-              and "stock-ranking-table" in _rank_markdown_text
-              and "?ticker=" in _rank_markdown_text
-              and 'target="_self"' in _rank_markdown_text
+              and "stock-ranking-table" not in _empty_markdown_text
+              and "?ticker=" not in _empty_markdown_text
+              and len(at.selectbox) == 1
               and any("กรุณาเลือกหุ้นจากรายการด้านบน" in str(item.value)
                       for item in at.info),
               str(([getattr(item, "value", "") for item in at.subheader],
-                   [item.value[:80] for item in at.info])))
+                   [item.value[:80] for item in at.info],
+                   [item.label for item in at.selectbox])))
         _empty_src_idx = app_source.index(
             "กรุณาเลือกหุ้นจากรายการด้านบน หรือพิมพ์ Ticker ใหม่แล้วกด"
         )
-        check("Stock Analysis source: ranking call immediately below empty-state st.info",
-              app_source.index("render_stock_ranking_section()", _empty_src_idx)
-              - _empty_src_idx < 400
-              and "render_stock_ranking_section()" in app_source[_empty_src_idx:_empty_src_idx + 450],
-              app_source[_empty_src_idx:_empty_src_idx + 450])
-        _rank_src = app_source[
-            app_source.index("def render_stock_ranking_section("):
-            app_source.index("render_stock_ranking_top10 = render_stock_ranking_section")
+        _empty_block = app_source[_empty_src_idx:_empty_src_idx + 450]
+        check("Stock Analysis source: Refresh SEC call immediately below empty-state st.info",
+              "render_refresh_sec_button()" in _empty_block
+              and app_source.index("render_refresh_sec_button()", _empty_src_idx)
+                  - _empty_src_idx < 400
+              and "render_stock_ranking" not in _empty_block,
+              _empty_block)
+        _refresh_src = app_source[
+            app_source.index("def render_refresh_sec_button("):
+            app_source.index("def render_market_overview(")
         ]
-        check("Stock Ranking source: Refresh SEC directly under heading, HTML table, no checkbox selection",
-              _rank_src.index('st.subheader("Stock Ranking")')
-                  < _rank_src.index('"Refresh SEC"')
-                  < _rank_src.index("build_stock_ranking_html(")
+        check("Refresh SEC helper: smart all-DB scan under empty-state banner, no ranking/checkbox",
+              "Refresh SEC" in _refresh_src
+              and "smart_refresh_all_new_filings(" in _refresh_src
+              and "build_stock_ranking_html" not in _refresh_src
+              and "st.dataframe(" not in _refresh_src)
+        _rank_src = app_source[
+            app_source.index("def render_stock_ranking()"):
+            app_source.index("# Page 2 — Stock Analysis")
+        ]
+        check("Stock Ranking separate menu: sort selector + HTML table all tickers, no checkbox/dataframe",
+              "เรียงลำดับตาม" in _rank_src
+              and "build_stock_ranking_html(" in _rank_src
               and "rows[:10]" not in _rank_src
               and ".head(10)" not in _rank_src
               and "st.dataframe(" not in _rank_src
@@ -5279,16 +5290,22 @@ def main() -> int:
 
         at.sidebar.radio[0].set_value("Stock Ranking").run()
         check("render Stock Ranking: ไม่มี exception", len(at.exception) == 0, str(list(at.exception)))
-        check("render Stock Ranking: มีตารางทั้งหมด",
-              len(at.dataframe) >= 1
-              and {"Ticker", "Target Buy", "Quality (%)", "Valuation (%)",
-                   "DCF MoS (%)", "สถานะเข้าซื้อ"} <= set(at.dataframe[0].value.columns),
-              str(list(at.dataframe[0].value.columns)) if len(at.dataframe) else "no dataframe")
-        check("render Stock Ranking: มี filter Capital Model + sort",
-              len(at.selectbox) >= 2
-              and at.selectbox[0].label == "Capital Model"
-              and at.selectbox[1].label == "เรียงลำดับตาม",
+        _stock_rank_md = " ".join(str(item.value) for item in at.markdown)
+        check("render Stock Ranking: own menu แสดง HTML table ลิงก์ ?ticker= ไม่มี dataframe/checkbox",
+              len(at.dataframe) == 0
+              and len(at.checkbox) == 0
+              and "stock-ranking-table" in _stock_rank_md
+              and 'href="?ticker=' in _stock_rank_md
+              and 'target="_self"' in _stock_rank_md
+              and "selection_mode" not in _stock_rank_md,
+              str((len(at.dataframe), len(at.checkbox), _stock_rank_md[:200])))
+        check("render Stock Ranking: มี sort selector เรียงลำดับตาม",
+              len(at.selectbox) >= 1
+              and at.selectbox[0].label == "เรียงลำดับตาม",
               str([(item.label, item.value) for item in at.selectbox[:2]]))
+        check("render Stock Ranking: ไม่มีปุ่ม Refresh SEC (ย้ายไป Stock Analysis empty state)",
+              not any(item.label == "Refresh SEC" for item in at.button),
+              str([item.label for item in at.button]))
 
     sec6_md, sec6_caption, sec6_info, sec6_frames = [], [], [], []
     sec6_metrics = []
@@ -5707,33 +5724,33 @@ def main() -> int:
     rank_events = []
     rank_md_bodies = []
     rank_dataframes = []
+    rank_buttons = []
     def _rank_md(body, **kwargs):
         rank_md_bodies.append(body)
         rank_events.append(("markdown", body))
-    def _rank_button(label, **kwargs):
-        rank_events.append(("button", label))
-        return False
     with (
         mock.patch.object(app, "cached_rank", return_value=ranking_rows_many),
-        mock.patch.object(app.st, "subheader",
-                          side_effect=lambda text, **k: rank_events.append(("subheader", text))),
-        mock.patch.object(app.st, "button", side_effect=_rank_button),
+        mock.patch.object(app.st, "title",
+                          side_effect=lambda text, **k: rank_events.append(("title", text))),
         mock.patch.object(app.st, "selectbox", return_value="margin_of_safety"),
         mock.patch.object(app.st, "markdown", side_effect=_rank_md),
+        mock.patch.object(app.st, "button",
+                          side_effect=lambda label, **k: rank_buttons.append(label)),
         mock.patch.object(app.st, "dataframe",
                           side_effect=lambda *a, **k: rank_dataframes.append(a)),
         mock.patch.object(app.st, "caption"),
     ):
-        app.render_stock_ranking_section()
+        app.render_stock_ranking()
     rank_md_text = " ".join(rank_md_bodies)
-    check("Stock Ranking render: Refresh SEC directly under heading, HTML links, zero dataframe/checkboxes",
+    check("Stock Ranking dedicated page: title + sort + HTML links, zero dataframe/checkboxes/Refresh button",
           rank_events
-          and rank_events[0] == ("subheader", "Stock Ranking")
-          and rank_events[1] == ("button", "Refresh SEC")
+          and rank_events[0] == ("title", "Stock Ranking")
           and any(kind == "markdown" and "?ticker=TK15" in body
                   and 'target="_self"' in body for kind, body in rank_events)
           and len(rank_dataframes) == 0
-          and "selection_mode" not in rank_md_text,
+          and not rank_buttons
+          and "selection_mode" not in rank_md_text
+          and ranking_html.count('href="?ticker=') == 15,
           str([(kind, str(payload)[:90]) for kind, payload in rank_events]))
     class _FakeQueryParams:
         def __init__(self, value):
@@ -5801,14 +5818,21 @@ def main() -> int:
           and main_qp_state.get("navigation_page") == "Stock Analysis"
           and main_called == ["stock"],
           str((main_qp_state, main_qp.cleared, main_called)))
-    check("Stock Ranking heading + Refresh SEC placement (no Top-10 wording)",
+    check("Stock Ranking own top-level menu + Refresh SEC under Stock Analysis empty state",
           "Stock Ranking — Top 10" not in app_source
           and "แสดง 10 อันดับแรก" not in app_source
-          and 'st.subheader("Stock Ranking")' in app_source
+          and "render_stock_ranking_section" not in app_source
+          and 'st.title("Stock Ranking")' in app_source
+          and '"Stock Ranking"' in app_source[
+              app_source.index("def main("):app_source.index("if __name__")
+          ]
           and "consume_ticker_query_param(options)" in app_source
           and app_source.index("consume_ticker_query_param(options)")
-              < app_source.index('"Ticker ใน DB"'),
-          "ranking heading/cap/query placement")
+              < app_source.index('"Ticker ใน DB"')
+          and "consume_ticker_query_param()" in app_source[
+              app_source.index("def main("):app_source.index("if __name__")
+          ],
+          "ranking menu/query/refresh placement")
 
     print("\n=== RESULT ===")
     if failures:
