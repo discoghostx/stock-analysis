@@ -91,9 +91,49 @@ def main() -> int:
     news = [{"date": "2026-12-01", "title": "AVGO headline",
              "source": "Yahoo Finance", "summary_th": "สรุปข่าวไทย"}]
 
-    html_all = pdf_exporter.build_stock_report_html(
-        "AVGO", pdf_exporter.SELECTABLE_SECTIONS, ai_outputs, news
-    )
+    check("Page Registry: required fields + enabled/default + callable render_fn",
+          len(pdf_exporter.PAGE_REGISTRY) == 7
+          and all(all(field in entry for field in (
+              "page_id", "title", "category", "enabled", "default_selected",
+              "render_fn", "orientation"))
+              and callable(entry["render_fn"])
+              for entry in pdf_exporter.PAGE_REGISTRY)
+          and tuple(pdf_exporter.PDF_PAGE_REGISTRY) == tuple(pdf_exporter.PAGE_REGISTRY)
+          and all(entry["page_id"] in pdf_exporter.SELECTABLE_SECTIONS
+                  for entry in pdf_exporter.PAGE_REGISTRY))
+    snapshot_calls = []
+    _orig_capture = pdf_exporter.capture_report_snapshot
+
+    def _capture_spy(*args, **kwargs):
+        snapshot = _orig_capture(*args, **kwargs)
+        snapshot_calls.append({
+            "ticker": snapshot.ticker,
+            "orientation": snapshot.orientation,
+            "db_path": snapshot.db_path,
+            "db_exists": Path(snapshot.db_path).exists(),
+            "cover_ticker": snapshot.cover.get("ticker"),
+            "cover_price": snapshot.cover.get("price"),
+        })
+        return snapshot
+
+    with patch.object(pdf_exporter, "capture_report_snapshot", side_effect=_capture_spy):
+        html_all = pdf_exporter.build_stock_report_html(
+            "AVGO", pdf_exporter.SELECTABLE_SECTIONS, ai_outputs, news
+        )
+    check("Snapshot: one consistent SQLite snapshot per export, shared cover/timestamps",
+          len(snapshot_calls) == 1
+          and snapshot_calls[0]["ticker"] == "AVGO"
+          and snapshot_calls[0]["orientation"] == "landscape"
+          and snapshot_calls[0]["db_exists"] is True
+          and snapshot_calls[0]["cover_ticker"] == "AVGO"
+          and snapshot_calls[0]["cover_price"] is not None
+          and "allow_network=False" in (
+              Path(pdf_exporter.__file__).read_text(encoding="utf-8")
+          )
+          and "source.backup(dest)" in (
+              Path(pdf_exporter.__file__).read_text(encoding="utf-8")
+          ),
+          str(snapshot_calls))
     check("Page 1: cover + timestamps + exec summary always included",
           "AVGO" in html_all
           and "Data Update Timestamps" in html_all
@@ -108,17 +148,15 @@ def main() -> int:
           and "เจาะลึกรายได้และมาร์จิ้น" in html_all
           and "Valuation Engine" in html_all
           and "ข่าว" in html_all)
-    imgs = _img_uris(html_all)
-    check("charts: embedded crisp PNG data URIs (multiple charts)",
-          len(imgs) >= 8,
-          f"imgs={len(imgs)}")
-    png_ok = False
-    if imgs:
-        try:
-            png_ok = base64.b64decode(imgs[0].split(",", 1)[1])[:8] == b"\x89PNG\r\n\x1a\n"
-        except Exception:
-            png_ok = False
-    check("charts: embedded image decodes as valid PNG", png_ok)
+    plotly_divs = html_all.count('class="plotly-graph-div"')
+    check("charts: Plotly fig.to_html fragments embedded (multiple charts, inline JS)",
+          plotly_divs >= 8
+          and html_all.count("Plotly.newPlot") >= 8
+          and "plotly.js" in html_all
+          and '<div class="plotly-html">' in html_all
+          and not re.search(r'<img[^>]+src="data:image/png;base64,', html_all)
+          and len(_img_uris(html_all)) == 0,
+          f"divs={plotly_divs} newplot={html_all.count(chr(80)+'lotly.newPlot')}")
     html_titles = [
         "Revenue & Net Income (USD)", "Margin Trends (%)",
         "Cash Flow: CFO / Capex / Real FCF (USD)",
@@ -240,6 +278,29 @@ def main() -> int:
     check("news: no cached news falls back to SQLite SEC filings + note",
           "ไม่มี cached news ใน session" in html_no_news
           and "SEC 8-K / Recent Filings (SQLite)" in html_no_news)
+    check("Page Registry: default order + aliases + unknown disabled-filtered",
+          pdf_exporter.resolve_page_order(None)
+          == list(pdf_exporter.SELECTABLE_SECTIONS)
+          and pdf_exporter.resolve_page_order([
+              "news", "legacy-overview", "overview_valuation", "valuation",
+              "unknown_section", "news",
+          ]) == ["news", "overview", "valuation"],
+          str(pdf_exporter.resolve_page_order([
+              "news", "overview_valuation", "valuation", "unknown_section",
+          ])))
+    html_ordered = pdf_exporter.build_stock_report_html(
+        "AVGO", ["valuation", "overview", "news"], {}, news
+    )
+    pos_valuation = html_ordered.find('id="section-valuation"')
+    pos_overview = html_ordered.find('id="section-overview"')
+    pos_news = html_ordered.find('id="section-news"')
+    check("custom section order: exact requested sequence preserved in final HTML",
+          0 <= pos_valuation < pos_overview < pos_news,
+          str((pos_valuation, pos_overview, pos_news)))
+    check("Page Registry: callable render_fn accepts snapshot and returns section HTML",
+          all(callable(entry["render_fn"]) for entry in pdf_exporter.PAGE_REGISTRY)
+          and all(entry["enabled"] is True and entry["default_selected"] is True
+                  for entry in pdf_exporter.PAGE_REGISTRY))
 
     # Graceful chart fallback for a ticker with missing segment data
     html_jpm = pdf_exporter.build_stock_report_html(
@@ -306,21 +367,19 @@ def main() -> int:
           and "repeat(2" not in css
           and html_all.count("kpi-grid landscape-grid") >= 2
           and re.search(r"table\s*\{[^}]*font-size:\s*11px", css, re.S) is not None)
-    chart_img_ok = False
-    if imgs:
-        try:
-            img_bytes = base64.b64decode(imgs[0].split(",", 1)[1])
-            chart_img_ok = Image.open(io.BytesIO(img_bytes)).size == (
-                pdf_exporter.CHART_WIDTH, pdf_exporter.CHART_HEIGHT
-            )
-        except Exception:
-            chart_img_ok = False
-    check("charts: landscape 1150x420 PNG + CSS max-width 100% height auto",
-          pdf_exporter.CHART_WIDTH == 1150
-          and pdf_exporter.CHART_HEIGHT == 420
-          and chart_img_ok
-          and re.search(r"\.chart-card img\s*\{[^}]*max-width:\s*100%", css, re.S) is not None
-          and re.search(r"\.chart-card img\s*\{[^}]*height:\s*auto", css, re.S) is not None)
+    check("charts: explicit Plotly width ~980 landscape / ~680 portrait + print CSS",
+          pdf_exporter.CHART_WIDTH_LANDSCAPE == 980
+          and pdf_exporter.CHART_WIDTH_PORTRAIT == 680
+          and re.search(r'"width":\s*980', html_all) is not None
+          and re.search(r'"width":\s*680', html_portrait) is not None
+          and re.search(r'"width":\s*980', html_portrait) is None
+          and "thead { display: table-header-group; }" in css
+          and re.search(r"\btr\s*\{[^}]*break-inside:\s*avoid", css, re.S) is not None
+          and re.search(r"\.chart-card\s*\{[^}]*break-inside:\s*avoid", css, re.S) is not None
+          and ".report-section { break-before: page;" in css
+          and ".cover-page { break-after: page;" in css
+          and ".chart-card .plotly-html" in css,
+          str((pdf_exporter.CHART_WIDTH_LANDSCAPE, pdf_exporter.CHART_WIDTH_PORTRAIT)))
 
     captured = {}
 
@@ -332,26 +391,29 @@ def main() -> int:
         pdf_path.write_bytes(b"%PDF-1.4 mock pdf bytes")
         return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
-    with patch.object(pdf_exporter, "_find_edge_executable", return_value=r"C:\Edge\msedge.exe"), \
+    with patch.object(pdf_exporter, "_find_chromium_executable",
+                      return_value=r"C:\Chromium\chrome.exe"), \
          patch.object(pdf_exporter.subprocess, "run", side_effect=fake_run):
         pdf_data = pdf_exporter.render_pdf_bytes("<html><body>ทดสอบ</body></html>")
     cmd = captured.get("command") or []
-    check("render: msedge --headless --disable-gpu --no-pdf-header-footer --print-to-pdf",
-          cmd and cmd[0] == r"C:\Edge\msedge.exe"
+    check("render: Chromium headless flags + virtual-time-budget + print-to-pdf",
+          cmd and cmd[0] == r"C:\Chromium\chrome.exe"
           and "--headless" in cmd
           and "--disable-gpu" in cmd
           and "--no-pdf-header-footer" in cmd
+          and "--run-all-compositor-stages-before-draw" in cmd
+          and "--virtual-time-budget=8000" in cmd
           and any(arg.startswith("--print-to-pdf=") for arg in cmd))
     check("render: returns PDF bytes", pdf_data == b"%PDF-1.4 mock pdf bytes")
-    with patch.object(pdf_exporter, "_find_edge_executable", return_value=None):
+    with patch.object(pdf_exporter, "_find_chromium_executable", return_value=None):
         try:
             pdf_exporter.render_pdf_bytes("<html></html>")
             missing_error = ""
         except RuntimeError as exc:
             missing_error = str(exc)
-    check("render: clear error when msedge is missing",
-          "Microsoft Edge" in missing_error, missing_error)
-    edge_path = pdf_exporter._find_edge_executable()
+    check("render: clear error when Chromium is missing",
+          "Chromium" in missing_error, missing_error)
+    edge_path = pdf_exporter._find_chromium_executable()
     if edge_path:
         real_html_avgo = pdf_exporter.build_stock_report_html(
             "AVGO", ["overview", "financials", "revenue_margins"], {}, None,
@@ -385,7 +447,7 @@ def main() -> int:
         for name in failures:
             print(f"  - {name}")
         return 1
-    print(f"PASS — {checks}/{checks} checks | 7 sections, PNG charts, fallbacks, CSS, Edge render")
+    print(f"PASS — {checks}/{checks} checks | 7 pages registry, Plotly HTML, snapshot, order, Chromium")
     return 0
 
 

@@ -4408,6 +4408,17 @@ def main() -> int:
                    if orientation_radios else None,
                    orientation_radios[0].value
                    if orientation_radios else None)))
+        check("PDF tab: custom output order controls preserve exact selected sequence",
+              "ลำดับการแสดงผลใน PDF (Output Order)" in pdf_markdown
+              and "pdf_section_order_" in pdf_render_source
+              and "move_pdf_section_order(" in pdf_render_source
+              and "for key in order_state:" in pdf_render_source
+              and "selected_sections.append(key)" in pdf_render_source
+              and "PAGE_REGISTRY as PDF_PAGE_REGISTRY" in app_source
+              and "resolve_pdf_page_order(None)" in pdf_render_source
+              and any(item.label == "↑" for item in at.button)
+              and any(item.label == "↓" for item in at.button),
+              str([item.label for item in at.button if item.label in ("↑", "↓")]))
         check("BDC detection: label + BDC valuation cards replace NIM labels",
               app.format_capital_model("bank", ticker="ARCC")
               == "BDC / Specialty Finance (Justified P/B & Yield)"
@@ -6378,6 +6389,27 @@ def main() -> int:
           and order_events[2] == ("sentiment", order_latest)
           and order_events[3] == "heatmap",
           str(order_events))
+
+    base_pdf_order = list(app.PDF_SELECTABLE_SECTIONS)
+    moved_pdf_order = app.move_pdf_section_order(
+        base_pdf_order, "valuation", -1,
+        selected=["overview", "valuation"],
+    )
+    visible_after_move = [
+        key for key in moved_pdf_order if key in {"overview", "valuation"}
+    ]
+    normalized_pdf_order = app.normalize_pdf_section_order(
+        ["valuation", "unknown", "overview"], available=base_pdf_order
+    )
+    check("PDF ordering helpers: normalize + move selected section up/down in exact sequence",
+          list(app.PDF_SELECTABLE_SECTIONS) == [
+              "overview", "financials", "revenue_margins", "valuation",
+              "news", "ai_local", "ai_deepseek"]
+          and visible_after_move == ["valuation", "overview"]
+          and normalized_pdf_order[:2] == ["valuation", "overview"]
+          and "unknown" not in normalized_pdf_order
+          and set(normalized_pdf_order) == set(base_pdf_order),
+          str((moved_pdf_order, visible_after_move, normalized_pdf_order)))
 
     print("\n=== RESULT ===")
     if failures:

@@ -112,11 +112,13 @@ from src.ingestor import (  # noqa: E402
     pipeline_registry_sec,
 )
 from src.pdf_exporter import (  # noqa: E402
+    PAGE_REGISTRY as PDF_PAGE_REGISTRY,
     SECTION_LABELS as PDF_SECTION_LABELS,
     SELECTABLE_SECTIONS as PDF_SELECTABLE_SECTIONS,
     build_stock_report_html,
     get_stock_cover_data,
     render_pdf_bytes,
+    resolve_page_order as resolve_pdf_page_order,
 )
 from src import non_gaap_prototype  # noqa: E402
 from src import filing_text, product_summary, ingestor  # noqa: E402
@@ -9756,6 +9758,53 @@ def render_ai_analysis_tab(ticker: str) -> None:
             )
 
 
+def normalize_pdf_section_order(order, available=None) -> list[str]:
+    """Normalize a PDF section order and append missing available sections."""
+    available_list = list(available or PDF_SELECTABLE_SECTIONS)
+    normalized: list[str] = []
+    if isinstance(order, (list, tuple)):
+        for key in order:
+            key_text = str(key)
+            if key_text in available_list and key_text not in normalized:
+                normalized.append(key_text)
+    for key in available_list:
+        if key not in normalized:
+            normalized.append(key)
+    return normalized
+
+
+def move_pdf_section_order(order, page_id: str, direction: int,
+                           selected: list[str] | None = None) -> list[str]:
+    """Move a selected PDF section up (-1) or down (+1) in output order."""
+    normalized = normalize_pdf_section_order(order)
+    if selected is None:
+        target_list = list(normalized)
+        if page_id not in target_list:
+            return normalized
+        index = target_list.index(page_id)
+        new_index = index + int(direction)
+        if new_index < 0 or new_index >= len(target_list):
+            return normalized
+        target_list[index], target_list[new_index] = (
+            target_list[new_index], target_list[index]
+        )
+        return target_list
+    selected_set = {str(key) for key in selected if str(key) in normalized}
+    visible = [key for key in normalized if key in selected_set]
+    if page_id not in visible:
+        return normalized
+    index = visible.index(page_id)
+    new_index = index + int(direction)
+    if new_index < 0 or new_index >= len(visible):
+        return normalized
+    visible[index], visible[new_index] = visible[new_index], visible[index]
+    slots = [i for i, key in enumerate(normalized) if key in selected_set]
+    result = list(normalized)
+    for slot, key in zip(slots, visible):
+        result[slot] = key
+    return result
+
+
 def render_export_pdf_tab(ticker: str) -> None:
     st.subheader("📄 Export PDF")
     st.caption(
@@ -9841,7 +9890,13 @@ def render_export_pdf_tab(ticker: str) -> None:
     )
 
     st.markdown("#### Selectable Sections")
-    for key in PDF_SELECTABLE_SECTIONS:
+    order_state_key = f"pdf_section_order_{ticker}"
+    order_state = normalize_pdf_section_order(
+        st.session_state.get(order_state_key),
+        available=list(resolve_pdf_page_order(None)),
+    )
+    st.session_state[order_state_key] = order_state
+    for key in order_state:
         st.session_state.setdefault(f"pdf_section_{ticker}_{key}", True)
     select_cols = st.columns(2, gap="small")
     select_all_clicked = select_cols[0].button(
@@ -9851,18 +9906,48 @@ def render_export_pdf_tab(ticker: str) -> None:
         "ล้างการเลือก", key=f"pdf_clear_all_{ticker}", width="stretch"
     )
     if select_all_clicked:
-        for key in PDF_SELECTABLE_SECTIONS:
+        for key in order_state:
             st.session_state[f"pdf_section_{ticker}_{key}"] = True
     if clear_all_clicked:
-        for key in PDF_SELECTABLE_SECTIONS:
+        for key in order_state:
             st.session_state[f"pdf_section_{ticker}_{key}"] = False
     selected_sections: list[str] = []
-    for key in PDF_SELECTABLE_SECTIONS:
+    for key in order_state:
         if st.checkbox(
             PDF_SECTION_LABELS.get(key, key),
             key=f"pdf_section_{ticker}_{key}",
         ):
             selected_sections.append(key)
+
+    st.markdown("#### ลำดับการแสดงผลใน PDF (Output Order)")
+    if not selected_sections:
+        st.caption("ยังไม่ได้เลือกส่วน — PDF จะมีเฉพาะ Page 1 Cover")
+    else:
+        st.caption(
+            "ใช้ปุ่ม ↑ / ↓ จัดลำดับส่วนที่เลือกจากบนลงล่าง — "
+            "ลำดับนี้จะถูกใช้ในไฟล์ PDF ตามที่แสดง"
+        )
+        for position, key in enumerate(selected_sections, start=1):
+            move_cols = st.columns([9, 1, 1], vertical_alignment="center")
+            move_cols[0].markdown(
+                f"**{position}. {PDF_SECTION_LABELS.get(key, key)}**"
+            )
+            if move_cols[1].button(
+                "↑", key=f"pdf_move_up_{ticker}_{key}",
+                disabled=(position == 1), help="เลื่อนขึ้น",
+            ):
+                st.session_state[order_state_key] = move_pdf_section_order(
+                    order_state, key, -1, selected=selected_sections
+                )
+                st.rerun()
+            if move_cols[2].button(
+                "↓", key=f"pdf_move_down_{ticker}_{key}",
+                disabled=(position == len(selected_sections)), help="เลื่อนลง",
+            ):
+                st.session_state[order_state_key] = move_pdf_section_order(
+                    order_state, key, 1, selected=selected_sections
+                )
+                st.rerun()
 
     workspace = st.session_state.get(f"ai_workspace_{ticker}")
     if not isinstance(workspace, dict):

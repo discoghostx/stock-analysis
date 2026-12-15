@@ -1,20 +1,24 @@
 """Local stock analysis PDF report exporter (SQLite + Pillow charts + headless Edge)."""
 from __future__ import annotations
 
-import base64
+import contextvars
+import copy
 import html as html_lib
-import io
+import itertools
 import math
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+import plotly.graph_objects as go
+import plotly.offline as plotly_offline
 
 from src.database import get_connection
 from src.calc_engine import (
@@ -64,9 +68,37 @@ LEGACY_SECTION_ALIASES = {
     "technicals": "overview",
 }
 
-CHART_WIDTH = 1150
-CHART_HEIGHT = 420
+CHART_WIDTH_LANDSCAPE = 980
+CHART_WIDTH_PORTRAIT = 680
+CHART_WIDTH = CHART_WIDTH_LANDSCAPE
+CHART_HEIGHT = 390
+CHART_WIDTHS = {
+    "landscape": CHART_WIDTH_LANDSCAPE,
+    "portrait": CHART_WIDTH_PORTRAIT,
+}
+_REPORT_CHART_WIDTH = contextvars.ContextVar(
+    "report_chart_width", default=CHART_WIDTH_LANDSCAPE
+)
+_CHART_COUNTER = itertools.count(1)
 PDF_ORIENTATIONS = ("landscape", "portrait")
+COLORS = {
+    "blue": "#2563eb",
+    "sky": "#0ea5e9",
+    "green": "#22c55e",
+    "red": "#ef4444",
+    "amber": "#f59e0b",
+    "violet": "#8b5cf6",
+    "slate": "#64748b",
+}
+
+
+def _current_chart_width() -> int:
+    return int(_REPORT_CHART_WIDTH.get())
+
+
+def _chart_width_for_orientation(orientation: str | None) -> int:
+    mode = str(orientation or "landscape").strip().lower()
+    return CHART_WIDTHS.get(mode, CHART_WIDTH_LANDSCAPE)
 
 PDF_CSS = """
 @page { size: A4 landscape; margin: 10mm 12mm; }
@@ -83,6 +115,8 @@ body {
   print-color-adjust: exact;
 }
 .report-page { padding: 0; overflow: visible; }
+.cover-page { break-after: page; page-break-after: always; }
+.report-section { break-before: page; page-break-before: always; }
 .card {
   background: #ffffff;
   border: 1px solid #dbe3ef;
@@ -122,7 +156,8 @@ h4 { font-size: 13px; margin: 8px 0 4px; color: #334155; }
 }
 .kpi-item {
   background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  border: 1px solid #cbd5e1;
+  border-left: 4px solid #2563eb;
   border-radius: 10px;
   padding: 8px 10px;
   break-inside: avoid;
@@ -141,11 +176,16 @@ table {
 }
 .wide-table {
   width: 100%;
+  table-layout: fixed;
   font-size: 10.5px;
 }
 .wide-table th, .wide-table td {
   padding: 4px 6px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
+thead { display: table-header-group; }
+tfoot { display: table-footer-group; }
 th, td {
   border: 1px solid #e2e8f0;
   padding: 4px 6px;
@@ -173,6 +213,17 @@ tr { break-inside: avoid; page-break-inside: avoid; }
   display: block;
   margin: 0 auto;
   border-radius: 8px;
+  break-inside: avoid;
+}
+.chart-card .plotly-html {
+  width: 100%;
+  max-width: 100%;
+  overflow: visible;
+  break-inside: avoid;
+}
+.chart-card .plotly-graph-div {
+  max-width: 100%;
+  overflow: visible;
   break-inside: avoid;
 }
 .chart-card.fallback { background: #fff7ed; border-color: #fed7aa; }
@@ -259,217 +310,133 @@ def _latest_timestamp(value: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Chart rendering (Pillow -> crisp PNG data URIs)
+# Chart rendering (Plotly figure -> fig.to_html fragments)
 # ---------------------------------------------------------------------------
 
-_FONT_CACHE: dict[tuple[int, bool], Any] = {}
-_FONT_CANDIDATES = {
-    False: [
-        r"C:\Windows\Fonts\leelawadeeui.ttf",
-        r"C:\Windows\Fonts\leelawadee.ttf",
-        r"C:\Windows\Fonts\tahoma.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-    ],
-    True: [
-        r"C:\Windows\Fonts\leelawadeeui-bold.ttf",
-        r"C:\Windows\Fonts\leelawadeeui.ttf",
-        r"C:\Windows\Fonts\tahomabd.ttf",
-        r"C:\Windows\Fonts\tahoma.ttf",
-        r"C:\Windows\Fonts\arialbd.ttf",
-    ],
-}
+
+def _plotly_base_layout(title: str, width: int, height: int = CHART_HEIGHT) -> dict:
+    return dict(
+        title=dict(
+            text=str(title or ""), x=0.01, xanchor="left",
+            font=dict(size=16, color="#0f172a",
+                      family='"Leelawadee UI", "Tahoma", sans-serif'),
+        ),
+        width=int(width),
+        height=int(height),
+        autosize=False,
+        paper_bgcolor="#ffffff",
+        plot_bgcolor="#ffffff",
+        font=dict(family='"Leelawadee UI", "Tahoma", sans-serif',
+                  size=12, color="#334155"),
+        margin=dict(l=64, r=26, t=66, b=54),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                    xanchor="left", x=0.0,
+                    font=dict(size=11, color="#475569"),
+                    bgcolor="rgba(255,255,255,0.85)"),
+        hoverlabel=dict(bgcolor="#0f172a", font=dict(color="#f8fafc")),
+    )
 
 
-def _font(size: int, bold: bool = False):
-    key = (size, bold)
-    if key in _FONT_CACHE:
-        return _FONT_CACHE[key]
-    font = None
-    for candidate in _FONT_CANDIDATES.get(bold, _FONT_CANDIDATES[False]):
-        if Path(candidate).exists():
-            try:
-                font = ImageFont.truetype(candidate, size)
-                break
-            except Exception:
-                continue
-    if font is None:
-        try:
-            font = ImageFont.load_default(size=size)
-        except Exception:
-            font = ImageFont.load_default()
-    _FONT_CACHE[key] = font
-    return font
-
-
-def _text_w(draw: ImageDraw.ImageDraw, text: str, font) -> float:
-    try:
-        return float(draw.textlength(str(text), font=font))
-    except Exception:
-        return float(len(str(text)) * 8)
-
-
-def _fit_text(text: str, max_chars: int = 22) -> str:
-    text = str(text or "")
-    return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
-
-
-def _img_to_uri(img: Image.Image) -> str:
-    buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=True)
-    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{encoded}"
-
-
-def _axis_label(value: float, percent: bool = False) -> str:
-    if percent:
-        return f"{value:,.1f}%"
-    av = abs(value)
-    if av >= 1_000_000_000:
-        return f"{value / 1_000_000_000:,.1f}B"
-    if av >= 1_000_000:
-        return f"{value / 1_000_000:,.1f}M"
-    if av >= 1_000:
-        return f"{value / 1_000:,.1f}K"
-    if av >= 100:
-        return f"{value:,.0f}"
-    return f"{value:,.2f}"
-
-
-def _draw_title_legend(draw, width: int, title: str, series: list[tuple[str, list, str]]):
-    draw.text((34, 18), title, fill="#0f172a", font=_font(26, True))
-    x = 36
-    y = 54
-    for name, _values, color in series:
-        draw.rounded_rectangle((x, y + 3, x + 18, y + 18), radius=4, fill=color)
-        draw.text((x + 25, y), str(name), fill="#475569", font=_font(17))
-        x += int(_text_w(draw, str(name), _font(17)) + 44)
-        if x > width - 180:
-            x = 36
-            y += 23
-
-
-def _line_chart(title: str, labels: list[str], series: list[tuple[str, list, str]],
-                percent: bool = False) -> str | None:
+def _plotly_line_chart(title: str, labels: list[str],
+                       series: list[tuple[str, list, str]],
+                       percent: bool = False, width: int | None = None,
+                       height: int = CHART_HEIGHT) -> go.Figure | None:
     cleaned: list[tuple[str, list[float | None], str]] = []
     all_values: list[float] = []
     for name, values, color in series:
         vals = [_num(v) for v in values]
         if any(v is not None for v in vals):
-            cleaned.append((str(name), vals, color))
+            cleaned.append((str(name), vals, str(color)))
             all_values.extend(v for v in vals if v is not None)
     if not labels or not cleaned or not all_values:
         return None
-    width, height = CHART_WIDTH, CHART_HEIGHT
-    img = Image.new("RGB", (width, height), "#ffffff")
-    draw = ImageDraw.Draw(img)
-    _draw_title_legend(draw, width, title, [(n, v, c) for n, v, c in cleaned])
-    left, right, top, bottom = 92, width - 36, 102, height - 64
-    y_min, y_max = min(all_values), max(all_values)
-    if percent:
-        y_min = min(y_min, 0.0)
-    if y_max == y_min:
-        y_max += 1.0
-        y_min -= 1.0
-    pad = (y_max - y_min) * 0.08
-    y_min -= pad
-    y_max += pad
-    grid_color = "#e2e8f0"
-    text_color = "#64748b"
-    for i in range(5):
-        gy = top + (bottom - top) * i / 4
-        draw.line((left, gy, right, gy), fill=grid_color, width=1)
-        val = y_max - (y_max - y_min) * i / 4
-        label = _axis_label(val, percent)
-        draw.text((8, gy - 10), label, fill=text_color, font=_font(15))
-    n = len(labels)
-    x_positions = [left + (right - left) * (i / (n - 1) if n > 1 else 0.5) for i in range(n)]
-    step = max(1, math.ceil(n / 8))
-    for i, label in enumerate(labels):
-        if i % step == 0 or i == n - 1:
-            text = _fit_text(str(label), 14)
-            tw = _text_w(draw, text, _font(14))
-            draw.text((x_positions[i] - tw / 2, bottom + 10), text,
-                      fill=text_color, font=_font(14))
-    def ypix(v):
-        return top + (y_max - v) / (y_max - y_min) * (bottom - top)
+    fig = go.Figure()
+    yformat = ".2f%" if percent else ",.2f"
     for name, vals, color in cleaned:
-        prev = None
-        for i, val in enumerate(vals):
-            if val is None:
-                prev = None
-                continue
-            px, py = x_positions[i], ypix(val)
-            if prev is not None:
-                draw.line((prev[0], prev[1], px, py), fill=color, width=4)
-            draw.ellipse((px - 4, py - 4, px + 4, py + 4), fill=color)
-            prev = (px, py)
-    return _img_to_uri(img)
+        fig.add_trace(go.Scatter(
+            x=[str(label) for label in labels],
+            y=vals,
+            mode="lines+markers",
+            name=name,
+            line=dict(color=color, width=3),
+            marker=dict(size=5, color=color),
+            connectgaps=False,
+            hovertemplate=(
+                "%{x}<br><b>%{fullData.name}</b>: "
+                + ("%{y:,.2f}%" if percent else "%{y:,.2f}")
+                + "<extra></extra>"
+            ),
+        ))
+    layout = _plotly_base_layout(title, width or _current_chart_width(), height)
+    layout["xaxis"] = dict(
+        type="category", automargin=True, tickangle=0,
+        showgrid=False, tickfont=dict(size=11, color="#64748b"),
+        linecolor="#cbd5e1", mirror=False,
+    )
+    yaxis = dict(
+        automargin=True, gridcolor="#e2e8f0",
+        zerolinecolor="#cbd5e1", tickfont=dict(size=11, color="#64748b"),
+        tickformat=yformat,
+    )
+    if percent:
+        yaxis["ticksuffix"] = "%"
+    layout["yaxis"] = yaxis
+    layout["hovermode"] = "x unified"
+    fig.update_layout(**layout)
+    return fig
 
 
-def _bar_chart(title: str, labels: list[str], series: list[tuple[str, list, str]],
-               percent: bool = False) -> str | None:
+def _plotly_bar_chart(title: str, labels: list[str],
+                      series: list[tuple[str, list, str]],
+                      percent: bool = False, width: int | None = None,
+                      height: int = CHART_HEIGHT) -> go.Figure | None:
     cleaned: list[tuple[str, list[float | None], str]] = []
     all_values: list[float] = []
     for name, values, color in series:
         vals = [_num(v) for v in values]
         if any(v is not None for v in vals):
-            cleaned.append((str(name), vals, color))
+            cleaned.append((str(name), vals, str(color)))
             all_values.extend(v for v in vals if v is not None)
     if not labels or not cleaned or not all_values:
         return None
-    width, height = CHART_WIDTH, CHART_HEIGHT
-    img = Image.new("RGB", (width, height), "#ffffff")
-    draw = ImageDraw.Draw(img)
-    _draw_title_legend(draw, width, title, [(n, v, c) for n, v, c in cleaned])
-    left, right, top, bottom = 92, width - 36, 110, height - 64
-    y_min = min(0.0, min(all_values))
-    y_max = max(0.0, max(all_values))
-    if y_max == y_min:
-        y_max = 1.0
-    pad = (y_max - y_min) * 0.08
-    if y_max > 0:
-        y_max += pad
-    if y_min < 0:
-        y_min -= pad
-    grid_color = "#e2e8f0"
-    text_color = "#64748b"
-    for i in range(5):
-        gy = top + (bottom - top) * i / 4
-        draw.line((left, gy, right, gy), fill=grid_color, width=1)
-        val = y_max - (y_max - y_min) * i / 4
-        draw.text((8, gy - 10), _axis_label(val, percent), fill=text_color, font=_font(15))
-    zero_y = top + (y_max - 0.0) / (y_max - y_min) * (bottom - top) if y_max != y_min else bottom
-    n = len(labels)
-    group_width = (right - left) / max(n, 1)
-    bar_count = len(cleaned)
-    bar_gap = 4
-    inner = group_width * 0.72
-    bar_width = max(4.0, inner / max(bar_count, 1) - bar_gap)
-    def ypix(v):
-        return top + (y_max - v) / (y_max - y_min) * (bottom - top)
-    for i, label in enumerate(labels):
-        center = left + group_width * (i + 0.5)
-        group_left = center - inner / 2
-        for j, (name, vals, color) in enumerate(cleaned):
-            val = vals[i] if i < len(vals) else None
-            if val is None:
-                continue
-            bx0 = group_left + j * (bar_width + bar_gap)
-            bx1 = bx0 + bar_width
-            py = ypix(val)
-            y0, y1 = (py, zero_y) if val >= 0 else (zero_y, py)
-            if abs(y1 - y0) < 1:
-                y1 = y0 + 1
-            draw.rectangle((bx0, y0, bx1, y1), fill=color)
-        text = _fit_text(str(label), 13)
-        tw = _text_w(draw, text, _font(14))
-        draw.text((center - tw / 2, bottom + 10), text, fill=text_color, font=_font(14))
-    return _img_to_uri(img)
+    fig = go.Figure()
+    for name, vals, color in cleaned:
+        fig.add_trace(go.Bar(
+            x=[str(label) for label in labels],
+            y=vals,
+            name=name,
+            marker=dict(color=color, line=dict(width=0)),
+            hovertemplate=(
+                "%{x}<br><b>%{fullData.name}</b>: "
+                + ("%{y:,.2f}%" if percent else "%{y:,.2f}")
+                + "<extra></extra>"
+            ),
+        ))
+    layout = _plotly_base_layout(title, width or _current_chart_width(), height)
+    layout["barmode"] = "group"
+    layout["bargap"] = 0.24
+    layout["bargroupgap"] = 0.08
+    layout["xaxis"] = dict(
+        type="category", automargin=True,
+        showgrid=False, tickfont=dict(size=11, color="#64748b"),
+        linecolor="#cbd5e1",
+    )
+    yaxis = dict(
+        automargin=True, gridcolor="#e2e8f0",
+        zerolinecolor="#cbd5e1", tickfont=dict(size=11, color="#64748b"),
+        tickformat=".2f%" if percent else ",.2f",
+    )
+    if percent:
+        yaxis["ticksuffix"] = "%"
+    layout["yaxis"] = yaxis
+    fig.update_layout(**layout)
+    return fig
 
 
-def _donut_chart(title: str, labels: list[str], values: list[Any]) -> str | None:
-    pairs = []
+def _plotly_donut_chart(title: str, labels: list[str], values: list[Any],
+                        width: int | None = None,
+                        height: int = CHART_HEIGHT) -> go.Figure | None:
+    pairs: list[tuple[str, float]] = []
     for label, value in zip(labels, values):
         val = _num(value)
         if val is not None and val > 0:
@@ -480,45 +447,80 @@ def _donut_chart(title: str, labels: list[str], values: list[Any]) -> str | None
     total = sum(v for _, v in pairs)
     if total <= 0:
         return None
-    colors = ["#2563eb", "#0ea5e9", "#22c55e", "#f59e0b", "#ef4444",
-              "#8b5cf6", "#14b8a6", "#f97316", "#64748b", "#ec4899"]
-    width, height = CHART_WIDTH, CHART_HEIGHT
-    img = Image.new("RGB", (width, height), "#ffffff")
-    draw = ImageDraw.Draw(img)
-    draw.text((34, 18), title, fill="#0f172a", font=_font(26, True))
-    cx, cy, r = 280, 230, 135
-    box = (cx - r, cy - r, cx + r, cy + r)
-    start = -90.0
-    for idx, (label, val) in enumerate(pairs[:10]):
-        sweep = val / total * 360.0
-        color = colors[idx % len(colors)]
-        draw.pieslice(box, start=start, end=start + sweep, fill=color, outline="#ffffff", width=3)
-        start += sweep
-    inner_r = 78
-    draw.ellipse((cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r), fill="#ffffff")
-    draw.text((cx - 38, cy - 12), "Mix", fill="#334155", font=_font(20, True))
-    lx, ly = 520, 105
-    for idx, (label, val) in enumerate(pairs[:10]):
-        color = colors[idx % len(colors)]
-        draw.rounded_rectangle((lx, ly + 3, lx + 18, ly + 21), radius=4, fill=color)
-        pct = val / total * 100.0
-        line = f"{_fit_text(label, 26)}  {_fmt_money_plain(val)} ({pct:,.1f}%)"
-        draw.text((lx + 27, ly), line, fill="#334155", font=_font(18))
-        ly += 29
-    return _img_to_uri(img)
+    palette = ["#2563eb", "#0ea5e9", "#22c55e", "#f59e0b", "#ef4444",
+               "#8b5cf6", "#14b8a6", "#f97316", "#64748b", "#ec4899"]
+    top = pairs[:10]
+    fig = go.Figure(go.Pie(
+        labels=[label for label, _ in top],
+        values=[value for _, value in top],
+        hole=0.56,
+        sort=False,
+        marker=dict(colors=palette[:len(top)],
+                    line=dict(color="#ffffff", width=2)),
+        textinfo="label+percent",
+        textfont=dict(size=11, color="#f8fafc"),
+        hovertemplate="%{label}<br>%{value:,.0f}<br>%{percent}<extra></extra>",
+        showlegend=True,
+    ))
+    layout = _plotly_base_layout(title, width or _current_chart_width(), height)
+    layout["margin"] = dict(l=24, r=24, t=66, b=24)
+    layout["legend"] = dict(
+        orientation="v", yanchor="middle", y=0.5,
+        xanchor="left", x=1.02,
+        font=dict(size=11, color="#475569"),
+    )
+    layout["annotations"] = [dict(
+        text="Mix", x=0.5, y=0.5, xref="paper", yref="paper",
+        showarrow=False, font=dict(size=16, color="#334155"),
+    )]
+    fig.update_layout(**layout)
+    return fig
 
 
-def _chart_card(title: str, data_uri: str | None, fallback_html: str) -> str:
-    if data_uri:
+# Backward-compatible chart builder names (now return Plotly figures)
+_line_chart = _plotly_line_chart
+_bar_chart = _plotly_bar_chart
+_donut_chart = _plotly_donut_chart
+
+
+def _figure_to_html_fragment(fig: go.Figure, div_id: str) -> str:
+    fig.update_layout(
+        width=_current_chart_width(),
+        height=CHART_HEIGHT,
+        autosize=False,
+    )
+    return fig.to_html(
+        full_html=False,
+        include_plotlyjs=False,
+        div_id=div_id,
+        config={
+            "displayModeBar": False,
+            "staticPlot": True,
+            "responsive": False,
+        },
+    )
+
+
+def _chart_card(title: str, chart, fallback_html: str) -> str:
+    """Render a chart card from a Plotly figure / HTML fragment / fallback."""
+    chart_html = ""
+    if chart is not None:
+        if isinstance(chart, go.Figure):
+            slug = re.sub(r"[^a-zA-Z0-9]+", "-", str(title or "chart")).strip("-")[:40] or "chart"
+            div_id = f"pdf-chart-{next(_CHART_COUNTER)}-{slug}"
+            chart_html = _figure_to_html_fragment(chart, div_id)
+        else:
+            chart_html = str(chart)
+    if chart_html:
         return (
             '<div class="chart-card">'
-            f'<h3>{title}</h3>'
-            f'<img src="{data_uri}" alt="{html_lib.escape(title)}">'
+            f'<h3>{html_lib.escape(str(title))}</h3>'
+            f'<div class="plotly-html">{chart_html}</div>'
             '</div>'
         )
     return (
         '<div class="chart-card fallback">'
-        f'<h3>{title} — ตารางข้อมูล (ไม่มีข้อมูลกราฟ)</h3>'
+        f'<h3>{html_lib.escape(str(title))} — ตารางข้อมูล (ไม่มีข้อมูลกราฟ)</h3>'
         f'{fallback_html or "<p class=\"muted\">ไม่มีข้อมูลสำหรับกราฟ</p>"}'
         '</div>'
     )
@@ -568,7 +570,7 @@ def _kv_table(rows: list[tuple[str, Any]], table_class: str = "") -> str:
 # SQLite data helpers
 # ---------------------------------------------------------------------------
 
-def _load_cover_metrics(conn, ticker: str) -> dict:
+def _load_cover_metrics(conn, ticker: str, db_path: str | Path | None = None) -> dict:
     ticker = ticker.upper()
     company = _as_dict(conn.execute(
         "SELECT * FROM companies WHERE ticker=?", (ticker,)
@@ -602,7 +604,10 @@ def _load_cover_metrics(conn, ticker: str) -> dict:
     )
     valuation = None
     try:
-        valuation = value_stock(ticker)
+        if db_path is not None:
+            valuation = value_stock(ticker, db_path=db_path)
+        else:
+            valuation = value_stock(ticker)
     except Exception:
         valuation = None
     model = normalize_capital_model(
@@ -624,13 +629,15 @@ def _load_cover_metrics(conn, ticker: str) -> dict:
     graham_base = None
     if valuation is not None:
         try:
-            dcf_data = calculate_dcf_fair_value(ticker)
+            dcf_data = calculate_dcf_fair_value(ticker, conn=conn)
             dcf_fair_value = dcf_data.get("fair_value")
         except Exception:
             dcf_data = {}
             dcf_fair_value = None
         try:
-            sector_fair = calculate_sector_fair_value(ticker, allow_network=False)
+            sector_fair = calculate_sector_fair_value(
+                ticker, conn=conn, allow_network=False
+            )
             sector_fair_value = sector_fair.get("fair_value")
         except Exception:
             sector_fair = {}
@@ -654,7 +661,10 @@ def _load_cover_metrics(conn, ticker: str) -> dict:
             else sector_fair_value
         )
         try:
-            zones = build_price_zones(ticker, valuation, base_fair_value=primary_fair)
+            zones = build_price_zones(
+                ticker, valuation, base_fair_value=primary_fair,
+                db_path=db_path,
+            )
         except Exception:
             zones = {}
     price = valuation.price if valuation is not None else market.get("close_price_usd")
@@ -2085,45 +2095,273 @@ def _css_for_orientation(orientation: str | None = "landscape") -> str:
     return PDF_CSS
 
 
-def build_stock_report_html(
+# ---------------------------------------------------------------------------
+# Consistent SQLite snapshot + Page Registry
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ReportDataSnapshot:
+    """One immutable SQLite export snapshot shared by every selected page."""
+
+    ticker: str
+    orientation: str
+    db_path: str
+    conn: sqlite3.Connection
+    cover: dict
+    ai_outputs: dict | None
+    cached_news: list | None
+    captured_at: str
+    _temp_dir: Any = None
+
+    def close(self) -> None:
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        try:
+            if self._temp_dir is not None:
+                self._temp_dir.cleanup()
+        except Exception:
+            pass
+
+
+def capture_report_snapshot(
     ticker: str,
-    selected_sections,
     ai_outputs: dict | None = None,
     cached_news: list | None = None,
     orientation: str = "landscape",
-) -> str:
-    """Build a printable HTML report; Page 1 cover is always included."""
+) -> ReportDataSnapshot:
+    """Copy the live SQLite DB to a private snapshot and load cover once."""
     ticker_text = str(ticker or "").strip().upper()
     if not ticker_text:
         raise ValueError("ticker is required")
-    css = _css_for_orientation(orientation)
-    if selected_sections is None:
-        selected = set(SELECTABLE_SECTIONS)
-    else:
-        selected = set()
-        for item in selected_sections:
-            key = str(item)
-            selected.add(LEGACY_SECTION_ALIASES.get(key, key))
-    conn = get_connection()
+    mode = str(orientation or "landscape").strip().lower()
+    if mode not in PDF_ORIENTATIONS:
+        mode = "landscape"
+    temp_dir = tempfile.TemporaryDirectory(prefix="stock_pdf_snapshot_")
+    snapshot_path = Path(temp_dir.name) / "snapshot.db"
+    source = get_connection()
     try:
-        cover = _load_cover_metrics(conn, ticker_text)
-        sections_html: list[str] = []
-        if "overview" in selected:
-            sections_html.append(_render_overview(conn, ticker_text, cover))
-        if "financials" in selected:
-            sections_html.append(_render_financials(conn, ticker_text, cover))
-        if "revenue_margins" in selected:
-            sections_html.append(_render_revenue_margins(conn, ticker_text, cover))
-        if "valuation" in selected:
-            sections_html.append(_render_valuation(conn, ticker_text, cover))
-        if "news" in selected:
-            sections_html.append(_render_news(conn, ticker_text, cached_news))
-        if "ai_local" in selected:
-            sections_html.append(_render_ai_section("ai_local", ai_outputs))
-        if "ai_deepseek" in selected:
-            sections_html.append(_render_ai_section("ai_deepseek", ai_outputs))
+        dest = sqlite3.connect(snapshot_path)
+        try:
+            source.backup(dest)
+        finally:
+            dest.close()
     finally:
-        conn.close()
+        source.close()
+    snapshot_conn = get_connection(snapshot_path)
+    try:
+        cover = _load_cover_metrics(
+            snapshot_conn, ticker_text, db_path=snapshot_path
+        )
+    except Exception:
+        snapshot_conn.close()
+        temp_dir.cleanup()
+        raise
+    try:
+        ai_copy = copy.deepcopy(ai_outputs) if ai_outputs is not None else None
+    except Exception:
+        ai_copy = ai_outputs
+    try:
+        news_copy = copy.deepcopy(cached_news) if cached_news is not None else None
+    except Exception:
+        news_copy = cached_news
+    return ReportDataSnapshot(
+        ticker=ticker_text,
+        orientation=mode,
+        db_path=str(snapshot_path),
+        conn=snapshot_conn,
+        cover=cover,
+        ai_outputs=ai_copy,
+        cached_news=news_copy,
+        captured_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+        _temp_dir=temp_dir,
+    )
+
+
+def _render_overview_page(snapshot: ReportDataSnapshot) -> str:
+    return _render_overview(snapshot.conn, snapshot.ticker, snapshot.cover)
+
+
+def _render_financials_page(snapshot: ReportDataSnapshot) -> str:
+    return _render_financials(snapshot.conn, snapshot.ticker, snapshot.cover)
+
+
+def _render_revenue_margins_page(snapshot: ReportDataSnapshot) -> str:
+    return _render_revenue_margins(snapshot.conn, snapshot.ticker, snapshot.cover)
+
+
+def _render_valuation_page(snapshot: ReportDataSnapshot) -> str:
+    return _render_valuation(snapshot.conn, snapshot.ticker, snapshot.cover)
+
+
+def _render_news_page(snapshot: ReportDataSnapshot) -> str:
+    return _render_news(snapshot.conn, snapshot.ticker, snapshot.cached_news)
+
+
+def _render_ai_local_page(snapshot: ReportDataSnapshot) -> str:
+    return _render_ai_section("ai_local", snapshot.ai_outputs)
+
+
+def _render_ai_deepseek_page(snapshot: ReportDataSnapshot) -> str:
+    return _render_ai_section("ai_deepseek", snapshot.ai_outputs)
+
+
+PAGE_REGISTRY = (
+    {
+        "page_id": "overview",
+        "title": SECTION_LABELS["overview"],
+        "category": "Overview",
+        "enabled": True,
+        "default_selected": True,
+        "render_fn": _render_overview_page,
+        "orientation": "auto",
+    },
+    {
+        "page_id": "financials",
+        "title": SECTION_LABELS["financials"],
+        "category": "Financials",
+        "enabled": True,
+        "default_selected": True,
+        "render_fn": _render_financials_page,
+        "orientation": "auto",
+    },
+    {
+        "page_id": "revenue_margins",
+        "title": SECTION_LABELS["revenue_margins"],
+        "category": "Financials",
+        "enabled": True,
+        "default_selected": True,
+        "render_fn": _render_revenue_margins_page,
+        "orientation": "auto",
+    },
+    {
+        "page_id": "valuation",
+        "title": SECTION_LABELS["valuation"],
+        "category": "Valuation",
+        "enabled": True,
+        "default_selected": True,
+        "render_fn": _render_valuation_page,
+        "orientation": "auto",
+    },
+    {
+        "page_id": "news",
+        "title": SECTION_LABELS["news"],
+        "category": "News",
+        "enabled": True,
+        "default_selected": True,
+        "render_fn": _render_news_page,
+        "orientation": "auto",
+    },
+    {
+        "page_id": "ai_local",
+        "title": SECTION_LABELS["ai_local"],
+        "category": "AI Analysis",
+        "enabled": True,
+        "default_selected": True,
+        "render_fn": _render_ai_local_page,
+        "orientation": "auto",
+    },
+    {
+        "page_id": "ai_deepseek",
+        "title": SECTION_LABELS["ai_deepseek"],
+        "category": "AI Analysis",
+        "enabled": True,
+        "default_selected": True,
+        "render_fn": _render_ai_deepseek_page,
+        "orientation": "auto",
+    },
+)
+
+PAGE_REGISTRY_BY_ID = {
+    entry["page_id"]: entry for entry in PAGE_REGISTRY
+}
+PDF_PAGE_REGISTRY = PAGE_REGISTRY
+SELECTABLE_SECTIONS = tuple(
+    entry["page_id"] for entry in PAGE_REGISTRY
+    if entry.get("enabled", True) and entry.get("default_selected", True)
+)
+DEFAULT_PAGE_ORDER = SELECTABLE_SECTIONS
+
+
+def resolve_page_order(selected_sections=None) -> list[str]:
+    """Return enabled page_ids in the exact requested output order."""
+    if selected_sections is None:
+        return [
+            entry["page_id"] for entry in PAGE_REGISTRY
+            if entry.get("enabled", True) and entry.get("default_selected", True)
+        ]
+    if isinstance(selected_sections, str):
+        raw_items = [selected_sections]
+    else:
+        try:
+            raw_items = list(selected_sections)
+        except TypeError:
+            raw_items = [selected_sections]
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        key = str(raw or "").strip()
+        key = LEGACY_SECTION_ALIASES.get(key, key)
+        entry = PAGE_REGISTRY_BY_ID.get(key)
+        if entry is None or not entry.get("enabled", True):
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append(key)
+    return ordered
+
+
+def build_stock_report_html(
+    ticker: str,
+    selected_sections=None,
+    ai_outputs: dict | None = None,
+    cached_news: list | None = None,
+    orientation: str = "landscape",
+    section_order=None,
+    ordered_sections=None,
+) -> str:
+    """Build standalone printable HTML; Page 1 cover is always included."""
+    if section_order is None:
+        section_order = ordered_sections
+    if section_order is not None:
+        selected_sections = section_order
+    ticker_text = str(ticker or "").strip().upper()
+    if not ticker_text:
+        raise ValueError("ticker is required")
+    mode = str(orientation or "landscape").strip().lower()
+    if mode not in PDF_ORIENTATIONS:
+        mode = "landscape"
+    css = _css_for_orientation(mode)
+    ordered_pages = resolve_page_order(selected_sections)
+    snapshot = capture_report_snapshot(
+        ticker_text, ai_outputs=ai_outputs, cached_news=cached_news,
+        orientation=mode,
+    )
+    try:
+        cover_html = _render_cover(snapshot.cover)
+        sections_html: list[str] = []
+        for page_id in ordered_pages:
+            entry = PAGE_REGISTRY_BY_ID[page_id]
+            raw_orientation = entry.get("orientation")
+            page_orientation = (
+                mode if raw_orientation in (None, "", "auto", "both")
+                else str(raw_orientation)
+            )
+            page_width = _chart_width_for_orientation(page_orientation)
+            token = _REPORT_CHART_WIDTH.set(page_width)
+            try:
+                sections_html.append(entry["render_fn"](snapshot))
+            finally:
+                _REPORT_CHART_WIDTH.reset(token)
+    finally:
+        snapshot.close()
+    body = "".join(sections_html)
+    plotly_script = ""
+    if "Plotly.newPlot" in body or "plotly-graph-div" in body:
+        plotly_js = plotly_offline.get_plotlyjs()
+        plotly_script = f"<script>{plotly_js}</script>"
     title = f"{ticker_text} Stock Analysis Report"
     return f"""<!DOCTYPE html>
 <html lang="th">
@@ -2132,29 +2370,39 @@ def build_stock_report_html(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html_lib.escape(title)}</title>
 <style>{css}</style>
+{plotly_script}
 </head>
 <body>
 <div class="report-page">
-{_render_cover(cover)}
-{''.join(sections_html)}
+<div class="cover-page">
+{cover_html}
+</div>
+{body}
 </div>
 </body>
 </html>"""
 
 
 # ---------------------------------------------------------------------------
-# Headless Edge PDF rendering
+# Headless Chromium PDF rendering (standalone HTML -> Chromium print)
 # ---------------------------------------------------------------------------
 
-def _find_edge_executable() -> str | None:
+def _find_chromium_executable() -> str | None:
     env_path = (
-        os.environ.get("PDF_EDGE_PATH")
+        os.environ.get("PDF_CHROMIUM_PATH")
+        or os.environ.get("CHROMIUM_PATH")
+        or os.environ.get("CHROME_PATH")
+        or os.environ.get("PDF_EDGE_PATH")
         or os.environ.get("MSEDGE_PATH")
         or ""
     ).strip()
     if env_path and Path(env_path).exists():
         return env_path
-    which_names = ["msedge.exe", "msedge", "microsoft-edge"]
+    which_names = [
+        "chromium", "chromium-browser", "google-chrome",
+        "google-chrome-stable", "chrome", "msedge.exe", "msedge",
+        "microsoft-edge",
+    ]
     for name in which_names:
         found = shutil.which(name)
         if found:
@@ -2163,11 +2411,17 @@ def _find_edge_executable() -> str | None:
     program_files = os.environ.get("PROGRAMFILES", "")
     program_files_x86 = os.environ.get("PROGRAMFILES(X86)", "")
     candidates = [
+        Path(program_files) / "Google/Chrome/Application/chrome.exe" if program_files else None,
+        Path(program_files_x86) / "Google/Chrome/Application/chrome.exe" if program_files_x86 else None,
+        Path(local_app) / "Google/Chrome/Application/chrome.exe" if local_app else None,
+        Path(program_files) / "Chromium/Application/chrome.exe" if program_files else None,
+        Path(local_app) / "Chromium/Application/chrome.exe" if local_app else None,
         Path(program_files_x86) / "Microsoft/Edge/Application/msedge.exe" if program_files_x86 else None,
         Path(program_files) / "Microsoft/Edge/Application/msedge.exe" if program_files else None,
         Path(local_app) / "Microsoft/Edge/Application/msedge.exe" if local_app else None,
         Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
         Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
     ]
     for candidate in candidates:
         if candidate and candidate.exists():
@@ -2175,13 +2429,17 @@ def _find_edge_executable() -> str | None:
     return None
 
 
+# Backward-compatible alias (existing code/tests may still reference the name)
+_find_edge_executable = _find_chromium_executable
+
+
 def render_pdf_bytes(html_content: str) -> bytes:
-    """Render HTML to PDF bytes using local headless Microsoft Edge."""
-    edge = _find_edge_executable()
-    if not edge:
+    """Render standalone HTML to PDF bytes using local headless Chromium/Edge."""
+    browser = _find_chromium_executable()
+    if not browser:
         raise RuntimeError(
-            "ไม่พบ Microsoft Edge (msedge.exe) สำหรับ render PDF — "
-            "กรุณาติดตั้ง Edge หรือกำหนด PDF_EDGE_PATH"
+            "ไม่พบ Chromium/Chrome หรือ Microsoft Edge สำหรับ render PDF — "
+            "กรุณาติดตั้ง Chromium/Chrome/Edge หรือกำหนด PDF_CHROMIUM_PATH"
         )
     with tempfile.TemporaryDirectory(prefix="stock_pdf_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -2189,10 +2447,12 @@ def render_pdf_bytes(html_content: str) -> bytes:
         pdf_path = tmp_path / "report.pdf"
         html_path.write_text(str(html_content or ""), encoding="utf-8")
         command = [
-            edge,
+            browser,
             "--headless",
             "--disable-gpu",
             "--no-pdf-header-footer",
+            "--run-all-compositor-stages-before-draw",
+            "--virtual-time-budget=8000",
             f"--print-to-pdf={pdf_path}",
             html_path.resolve().as_uri(),
         ]
@@ -2202,12 +2462,15 @@ def render_pdf_bytes(html_content: str) -> bytes:
                 check=False,
             )
         except Exception as exc:
-            raise RuntimeError(f"เรียก Microsoft Edge ไม่สำเร็จ: {exc}") from exc
+            raise RuntimeError(f"เรียก Chromium ไม่สำเร็จ: {exc}") from exc
         if result.returncode != 0:
             raise RuntimeError(
-                "Microsoft Edge render PDF ล้มเหลว: "
+                "Chromium render PDF ล้มเหลว: "
                 f"{(result.stderr or result.stdout or '').strip()[:500]}"
             )
         if not pdf_path.exists() or pdf_path.stat().st_size == 0:
-            raise RuntimeError("Microsoft Edge ไม่ได้สร้างไฟล์ PDF")
-        return pdf_path.read_bytes()
+            raise RuntimeError("Chromium ไม่ได้สร้างไฟล์ PDF")
+        data = pdf_path.read_bytes()
+        if not data.startswith(b"%PDF"):
+            raise RuntimeError("ไฟล์ผลลัพธ์จาก Chromium ไม่ใช่ PDF ที่ถูกต้อง")
+        return data
