@@ -223,27 +223,30 @@ def test_bulk_phase2_cleans_woken_session_on_error():
 
 
 def test_bank_margin_invokes_product_descriptions_without_commercial_tables():
-    calls = []
-    with mock.patch.object(app, "load_financial_income_breakdown",
-                           return_value={"components": []}), \
-            mock.patch.object(app, "is_bdc_company", return_value=False), \
-            mock.patch.object(app, "_bank_currency", return_value="USD"), \
-            mock.patch.object(app, "render_bank_income_mix"), \
-            mock.patch.object(app, "render_bank_income_trend"), \
-            mock.patch.object(app, "render_bank_spread"), \
-            mock.patch.object(app, "render_geographical_revenue"), \
-            mock.patch.object(app, "render_bank_income_table"), \
-            mock.patch.object(app.st, "subheader"), \
-            mock.patch.object(app.st, "caption"), \
-            mock.patch.object(app, "render_product_descriptions",
-                              side_effect=lambda ticker: calls.append(("desc", ticker))), \
-            mock.patch.object(app, "render_dimension_description_block",
-                              side_effect=lambda ticker, dimension, heading:
-                              calls.append(("dimension", ticker, dimension))):
-        app.render_bank_revenue_margin("JPM")
-    assert ("desc", "JPM") in calls
-    assert ("dimension", "JPM", "PRODUCT_SERVICE") in calls
-    assert ("dimension", "JPM", "SEGMENT") in calls
+    for ticker in ("JPM", "ARCC"):
+        calls = []
+        with mock.patch.object(app, "load_financial_income_breakdown",
+                               return_value={"components": []}), \
+                mock.patch.object(app, "is_bdc_company", return_value=ticker == "ARCC"), \
+                mock.patch.object(app, "_bank_currency", return_value="USD"), \
+                mock.patch.object(app, "render_bank_income_mix"), \
+                mock.patch.object(app, "render_bank_income_trend"), \
+                mock.patch.object(app, "render_bank_spread"), \
+                mock.patch.object(app, "render_geographical_revenue"), \
+                mock.patch.object(app, "render_bank_income_table"), \
+                mock.patch.object(app.st, "subheader"), \
+                mock.patch.object(app.st, "caption"), \
+                mock.patch.object(app, "render_product_descriptions",
+                                  side_effect=lambda t: calls.append(("desc", t))):
+            app.render_bank_revenue_margin(ticker)
+        assert calls == [("desc", ticker)]
+
+
+class _Ctx:
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        return False
 
 
 def test_bank_margin_description_heading_and_button_for_jpm_arcc():
@@ -273,30 +276,94 @@ def test_bank_margin_description_heading_and_button_for_jpm_arcc():
         },
     }
     for ticker, record in records.items():
-        markdowns, button_labels = [], []
+        markdowns, captions, button_labels = [], [], []
+        columns_calls, container_calls, expander_calls = [], [], []
         with mock.patch.object(
                     app, "load_latest_annual_filing_metadata",
                     return_value={"accession_number": record["accession_number"],
                                   "form_type": "10-K", "filed_date": record["filing_date"]}), \
                 mock.patch.object(product_summary, "load_cached_summary",
                                   return_value=record), \
-                mock.patch.object(app, "_is_bank_or_bdc_margin_ticker", return_value=True), \
                 mock.patch.object(app.st, "markdown",
                                   side_effect=lambda value, *a, **k:
                                   markdowns.append(str(value))), \
+                mock.patch.object(app.st, "caption",
+                                  side_effect=lambda value, *a, **k:
+                                  captions.append(str(value))), \
                 mock.patch.object(app.st, "button",
                                   side_effect=lambda label, **kwargs:
                                   button_labels.append(str(label)) or False), \
-                mock.patch.object(app.st, "caption"):
+                mock.patch.object(app.st, "columns",
+                                  side_effect=lambda spec, *a, **k:
+                                  columns_calls.append(spec) or [_Ctx() for _ in range(4)]), \
+                mock.patch.object(app.st, "container",
+                                  side_effect=lambda *a, **k:
+                                  container_calls.append(k) or _Ctx()), \
+                mock.patch.object(app.st, "expander",
+                                  side_effect=lambda *a, **k:
+                                  expander_calls.append((a, k)) or _Ctx()):
             app.render_product_descriptions(ticker)
         joined = " ".join(markdowns)
-        assert app.PRODUCT_SERVICE_DESCRIPTION_HEADING in joined
+        assert app.PRODUCT_DESCRIPTION_HEADING in joined
+        assert app.PRODUCT_SERVICE_DESCRIPTION_HEADING not in joined
         assert "สรุป/อัปเดตคำอธิบาย (Local AI)" in button_labels
-        assert any(
+        assert columns_calls and all(spec == 4 for spec in columns_calls)
+        assert all(call.get("border") is True for call in container_calls)
+        assert all(
             name in joined for name in record["summaries"].get("SEGMENT", {})
-        ) or any(
+        ) or all(
             name in joined for name in record["summaries"].get("PRODUCT_SERVICE", {})
         )
+
+
+def test_product_description_4col_card_grid_with_overflow_expander():
+    names = [f"Category {index}" for index in range(1, 11)]
+    record = {
+        "ticker": "PFE", "accession_number": "ACC-PFE",
+        "form_type": "10-K", "filing_date": "2026-02-01", "model": "local",
+        "categories": {"PRODUCT_SERVICE": names, "SEGMENT": []},
+        "summaries": {"PRODUCT_SERVICE": {
+            name: [f"{name} bullet 1", f"{name} bullet 2"] for name in names
+        }},
+    }
+    markdowns, captions, button_labels = [], [], []
+    columns_calls, container_calls, expander_calls = [], [], []
+    with mock.patch.object(
+                app, "load_latest_annual_filing_metadata",
+                return_value={"accession_number": "ACC-PFE",
+                              "form_type": "10-K", "filed_date": "2026-02-01"}), \
+            mock.patch.object(product_summary, "load_cached_summary",
+                              return_value=record), \
+            mock.patch.object(app.st, "markdown",
+                              side_effect=lambda value, *a, **k:
+                              markdowns.append(str(value))), \
+            mock.patch.object(app.st, "caption",
+                              side_effect=lambda value, *a, **k:
+                              captions.append(str(value))), \
+            mock.patch.object(app.st, "button",
+                              side_effect=lambda label, **kwargs:
+                              button_labels.append(str(label)) or False), \
+            mock.patch.object(app.st, "columns",
+                              side_effect=lambda spec, *a, **k:
+                              columns_calls.append(spec) or [_Ctx() for _ in range(4)]), \
+            mock.patch.object(app.st, "container",
+                              side_effect=lambda *a, **k:
+                              container_calls.append(k) or _Ctx()), \
+            mock.patch.object(app.st, "expander",
+                              side_effect=lambda *a, **k:
+                              expander_calls.append((a, k)) or _Ctx()):
+        app.render_product_descriptions("PFE")
+    joined = " ".join(markdowns)
+    assert columns_calls == [4, 4, 4]
+    assert len(container_calls) == 10
+    assert all(call.get("border") is True for call in container_calls)
+    assert expander_calls == [(("ดูหมวดเพิ่มเติม (อีก 2 หมวด)",), {"expanded": False})]
+    assert app.PRODUCT_DESCRIPTION_HEADING in joined
+    assert "สรุป/อัปเดตคำอธิบาย (Local AI)" in button_labels
+    for name in names:
+        assert f"**{name}**" in joined
+        assert f"{name} bullet 1" in joined
+        assert f"{name} bullet 2" in joined
 
 
 def test_already_ticker_auto_summarizes_missing_cache_and_bank_margin_ui():
@@ -320,5 +387,7 @@ def test_already_ticker_auto_summarizes_missing_cache_and_bank_margin_ui():
     bank_src = source[source.index("def render_bank_revenue_margin"):
                       source.index("_NARRATIVE_CURRENCY_MAP")]
     assert "render_product_descriptions(ticker)" in bank_src
-    assert "render_dimension_description_block(" in bank_src
-    assert '"PRODUCT_SERVICE"' in bank_src and '"SEGMENT"' in bank_src
+    showcase_src = source[source.index("def render_product_showcase("):
+                           source.index("SEGMENT_BAR_PALETTE = (")]
+    assert "\n    render_product_descriptions(" in showcase_src
+    assert "\n        render_product_descriptions(" not in showcase_src

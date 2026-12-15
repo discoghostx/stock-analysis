@@ -6201,6 +6201,22 @@ def _product_description_groups(
     return groups
 
 
+def _render_description_card_grid(
+    cards: list[tuple[str, str, list[str]]]
+) -> None:
+    """Render description cards in a 4-column grid (1 card = 1 category)."""
+    for row_start in range(0, len(cards), 4):
+        row_cards = cards[row_start:row_start + 4]
+        columns = st.columns(4)
+        for column, (dimension_label, name, bullets) in zip(columns, row_cards):
+            with column:
+                with st.container(border=True):
+                    st.markdown(f"**{name}**")
+                    if dimension_label:
+                        st.caption(dimension_label)
+                    st.markdown("\n".join(f"- {bullet}" for bullet in bullets))
+
+
 def _render_product_description_groups(
     record: dict, allowed_categories: dict | None = None
 ) -> None:
@@ -6208,11 +6224,21 @@ def _render_product_description_groups(
     if not groups:
         st.caption("ยังไม่มีข้อความสรุปที่ใช้งานได้ในแคช")
         return
+    cards: list[tuple[str, str, list[str]]] = []
     for dimension_label, rows in groups:
-        st.markdown(f"**{dimension_label}**")
         for name, bullets in rows:
-            st.markdown(f"**{name}**")
-            st.markdown("\n".join(f"- {bullet}" for bullet in bullets))
+            cards.append((dimension_label, name, bullets))
+    if not cards:
+        st.caption("ยังไม่มีข้อความสรุปที่ใช้งานได้ในแคช")
+        return
+    visible_cards = cards[:8]
+    remaining_cards = cards[8:]
+    _render_description_card_grid(visible_cards)
+    if remaining_cards:
+        with st.expander(
+            f"ดูหมวดเพิ่มเติม (อีก {len(remaining_cards)} หมวด)", expanded=False
+        ):
+            _render_description_card_grid(remaining_cards)
 
 
 def load_product_description_record(ticker: str) -> dict | None:
@@ -6283,33 +6309,10 @@ def _run_product_description_progress(ticker: str) -> dict:
             pass
 
 
-def _is_bank_or_bdc_margin_ticker(ticker: str) -> bool:
-    normalized = str(ticker or "").strip().upper()
-    if not normalized:
-        return False
-    try:
-        if is_bdc_company(normalized):
-            return True
-    except Exception:
-        pass
-    try:
-        for row in load_companies():
-            if str(row.get("ticker") or "").strip().upper() == normalized:
-                return normalize_capital_model(row.get("capital_model")) == "bank"
-    except Exception:
-        pass
-    return False
-
-
 def render_product_descriptions(
     ticker: str, allowed_categories: dict | None = None
 ) -> None:
-    heading = (
-        PRODUCT_SERVICE_DESCRIPTION_HEADING
-        if _is_bank_or_bdc_margin_ticker(ticker)
-        else PRODUCT_DESCRIPTION_HEADING
-    )
-    st.markdown(f"#### {heading}")
+    st.markdown(f"#### {PRODUCT_DESCRIPTION_HEADING}")
     meta = load_latest_annual_filing_metadata(ticker) or {}
     accession = str(meta.get("accession_number") or "").strip()
     cached_record = (
@@ -6380,52 +6383,53 @@ def render_product_showcase(ticker: str) -> None:
          if analysis.get("revenue_mix", {}).get(dim, {}).get("rows")),
         None,
     )
+    allowed_mix_categories: dict[str, list[str]] | None = None
     if dimension is None:
         st.info("SEC ยังไม่เปิดเผย Revenue Mix ที่มีรายได้เป็นบวกในปีล่าสุด")
-        return
-    st.caption(f"มุมมอง: {SEGMENT_DIMENSION_LABELS.get(dimension, dimension)} "
-               "— แยกหัวข้อ Product / Service และ Business Segments ด้านล่าง")
-    mix = analysis["revenue_mix"][dimension]
-    rows = mix["rows"]
-    left, right = st.columns([1.1, 1])
-    with left:
-        pie = build_revenue_mix_donut(rows, dimension)
-        st.plotly_chart(pie, use_container_width=True)
-    with right:
-        table_rows = []
-        for row in rows:
-            card = cards_by_segment.get((row["segment_name"] or "").lower(), {})
-            table_rows.append({
-                "กลุ่มธุรกิจ / สินค้า": row["segment_name"],
-                "Revenue Model": card.get("revenue_model") or "N/A",
-                "รายได้ปีล่าสุด": format_enterprise_value(row.get("revenue")),
-                "สัดส่วน (%)": f"{row.get('pie_share_pct'):,.2f}%"
-                if row.get("pie_share_pct") is not None else "N/A",
-                "YoY (%)": f"{row.get('yoy_pct'):,.2f}%"
-                if row.get("yoy_pct") is not None else "N/A",
-            })
-        st.markdown(f"**สรุปสัดส่วนรายได้ปี {str(mix['period_end'])[:4]}**")
-        st.dataframe(pd.DataFrame(table_rows), hide_index=True)
+    else:
+        st.caption(f"มุมมอง: {SEGMENT_DIMENSION_LABELS.get(dimension, dimension)} "
+                   "— แยกหัวข้อ Product / Service และ Business Segments ด้านล่าง")
+        mix = analysis["revenue_mix"][dimension]
+        rows = mix["rows"]
         allowed_mix_categories = {
             dimension: [
                 str(row.get("segment_name")) for row in rows
                 if str(row.get("segment_name") or "").strip()
             ]
         }
-        render_product_descriptions(
-            ticker, allowed_categories=allowed_mix_categories
-        )
-        adjustments = mix.get("adjustments_eliminations", [])
-        if adjustments:
-            notes = "; ".join(
-                f"{item['segment_name']}: {format_enterprise_value(item.get('revenue'))}"
-                f" ({item.get('reason', 'N/A')})"
-                for item in adjustments
-            )
-            st.caption(f"หมายเหตุ — รายการที่ตัดออกจากพาย: {notes}")
-        else:
-            st.caption("ไม่มีรายการหักล้าง/ศูนย์ที่ต้องแสดงเพิ่มเติม")
-
+        left, right = st.columns([1.1, 1])
+        with left:
+            pie = build_revenue_mix_donut(rows, dimension)
+            st.plotly_chart(pie, use_container_width=True)
+        with right:
+            table_rows = []
+            for row in rows:
+                card = cards_by_segment.get((row["segment_name"] or "").lower(), {})
+                table_rows.append({
+                    "กลุ่มธุรกิจ / สินค้า": row["segment_name"],
+                    "Revenue Model": card.get("revenue_model") or "N/A",
+                    "รายได้ปีล่าสุด": format_enterprise_value(row.get("revenue")),
+                    "สัดส่วน (%)": f"{row.get('pie_share_pct'):,.2f}%"
+                    if row.get("pie_share_pct") is not None else "N/A",
+                    "YoY (%)": f"{row.get('yoy_pct'):,.2f}%"
+                    if row.get("yoy_pct") is not None else "N/A",
+                })
+            st.markdown(f"**สรุปสัดส่วนรายได้ปี {str(mix['period_end'])[:4]}**")
+            st.dataframe(pd.DataFrame(table_rows), hide_index=True)
+            adjustments = mix.get("adjustments_eliminations", [])
+            if adjustments:
+                notes = "; ".join(
+                    f"{item['segment_name']}: {format_enterprise_value(item.get('revenue'))}"
+                    f" ({item.get('reason', 'N/A')})"
+                    for item in adjustments
+                )
+                st.caption(f"หมายเหตุ — รายการที่ตัดออกจากพาย: {notes}")
+            else:
+                st.caption("ไม่มีรายการหักล้าง/ศูนย์ที่ต้องแสดงเพิ่มเติม")
+    # Full-width AI description section directly below the 2-column Mix block.
+    render_product_descriptions(
+        ticker, allowed_categories=allowed_mix_categories
+    )
 
 SEGMENT_BAR_PALETTE = (
     "#38BDF8", "#22C55E", "#F59E0B", "#A855F7", "#EF4444", "#14B8A6",
@@ -7664,12 +7668,6 @@ def render_bank_revenue_margin(ticker: str) -> None:
     render_geographical_revenue(ticker)
     render_bank_income_table(breakdown, currency)
     render_product_descriptions(ticker)
-    render_dimension_description_block(
-        ticker, "PRODUCT_SERVICE", PRODUCT_SERVICE_DESCRIPTION_HEADING
-    )
-    render_dimension_description_block(
-        ticker, "SEGMENT", SEGMENT_DESCRIPTION_HEADING
-    )
 
 
 _NARRATIVE_CURRENCY_MAP = {

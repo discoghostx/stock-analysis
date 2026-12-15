@@ -1180,7 +1180,7 @@ def main() -> int:
           str((avgo_context[:500], nee_context[:500])))
     check("AI context: utility WACC/CapEx read-only context + disabled DCF",
           "WACC (read-only audit): 6.36%" in nee_context
-          and "K_e (Cost of Equity): 7.80%" in nee_context
+          and "K_e (Cost of Equity): 7.81%" in nee_context
           and "K_d (Cost of Debt): 4.31%" in nee_context
           and "Adjusted FCFF Normalized 3Y (USD, read-only): -9.00B" in nee_context
           and "CapEx FY latest (USD): 24.61B" in nee_context
@@ -1223,13 +1223,13 @@ def main() -> int:
           avgo_context[avgo_context.find("### Dividend History"):
                         avgo_context.find("### Dividend History") + 1800])
     check("AI context: exact Fair Value dollar fields + buy-zone thresholds",
-          "DCF Fair Value: 127.65" in avgo_context
-          and "Model DCF: 125.55" in avgo_context
+          "DCF Fair Value: 127.53" in avgo_context
+          and "Model DCF: 125.44" in avgo_context
           and "Relative / DDM Fair Value: 122.26" in avgo_context
           and "Benjamin Graham Fair Value: 140.95" in avgo_context
           and "Graham Revised: 221.50" in avgo_context
           and "Target Buy Price / Buy Zone thresholds:" in avgo_context
-          and "Base Fair Value 127.65" in avgo_context
+          and "Base Fair Value 127.53" in avgo_context
           and "DCF Fair Value: N/A (MODEL_NOT_MEANINGFUL" in nee_context
           and "Relative / DDM Fair Value: 41.44" in nee_context,
           avgo_context[avgo_context.find("- DCF Fair Value"):
@@ -1366,8 +1366,8 @@ def main() -> int:
           and nee_norm.get("base_fcf") is not None
           and nee_norm["base_fcf"] < 0
           and close(nee_norm["base_fcf"], -8_999_871_512.887905, 1e-6)
-          and close(nee_norm.get("wacc_pct"), 6.355381321153006, 1e-5)
-          and close(nee_norm.get("ke_pct"), 7.799000205993652, 1e-5)
+          and close(nee_norm.get("wacc_pct"), 6.360270648020541, 1e-5)
+          and close(nee_norm.get("ke_pct"), 7.8069996261596675, 1e-5)
           and close(nee_norm.get("kd_pct"), 4.310279809940417, 1e-5)
           and nee_norm.get("fair_value") is None
           and all(row.get("fair_value") is None

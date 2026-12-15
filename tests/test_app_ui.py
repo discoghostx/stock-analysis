@@ -2355,6 +2355,10 @@ def main() -> int:
         mock.patch.object(
             app.st, "button",
             side_effect=lambda *a, **k: (captured_desc_buttons.append((a, k)) or False)),
+        mock.patch.object(app.st, "columns",
+                          side_effect=lambda *a, **k: [mock.MagicMock() for _ in range(4)]),
+        mock.patch.object(app.st, "container", side_effect=lambda *a, **k: mock.MagicMock()),
+        mock.patch.object(app.st, "expander", side_effect=lambda *a, **k: mock.MagicMock()),
         mock.patch.object(app.st, "info"),
     ):
         app.render_product_descriptions("AVGO")
@@ -2362,11 +2366,11 @@ def main() -> int:
     desc_caption_text = " ".join(str(arg) for args in captured_desc_caption for arg in args)
     check("Product descriptions UI cached: grouped bullets + source badge + update button offline",
           app.PRODUCT_DESCRIPTION_HEADING in desc_md_text
-          and "Product / Service" in desc_md_text
-          and "Business Segments" in desc_md_text
-          and "Hyperion" in desc_md_text
+          and "Product / Service" in (desc_md_text + " " + desc_caption_text)
+          and "Business Segments" in (desc_md_text + " " + desc_caption_text)
+          and "**Hyperion**" in desc_md_text
           and "ชิป AI accelerator" in desc_md_text
-          and "Infrastructure Software" in desc_md_text
+          and "**Infrastructure Software**" in desc_md_text
           and "อ้างอิงจาก 10-K / 20-F · สรุปด้วย Local AI" in desc_caption_text
           and any(call[0] and call[0][0] == "สรุป/อัปเดตคำอธิบาย (Local AI)"
                   for call in captured_desc_buttons),
@@ -2406,12 +2410,20 @@ def main() -> int:
         app_source_layout.index("SEGMENT_BAR_PALETTE = (")
     ]
     right_start = showcase_source.index("with right:")
-    right_block = showcase_source[right_start:]
-    check("Product descriptions rendered inside right_col directly beneath Revenue Mix table",
+    desc_call_pos = showcase_source.index("render_product_descriptions(")
+    desc_line_start = showcase_source.rfind("\n", 0, desc_call_pos) + 1
+    desc_call_indent = (
+        len(showcase_source[desc_line_start:desc_call_pos])
+        - len(showcase_source[desc_line_start:desc_call_pos].lstrip())
+    )
+    check("Product descriptions rendered full-width below 2-column Revenue Mix block",
           showcase_source.count("render_product_descriptions(") == 1
-          and right_block.index("st.dataframe(pd.DataFrame(table_rows), hide_index=True)")
-              < right_block.index("render_product_descriptions(")
-          and "allowed_categories=allowed_mix_categories" in right_block
+          and desc_call_indent == 4
+          and desc_call_pos > right_start
+          and desc_call_pos > showcase_source.index(
+              "st.dataframe(pd.DataFrame(table_rows), hide_index=True)"
+          )
+          and "allowed_categories=allowed_mix_categories" in showcase_source
           and "with left:" in showcase_source,
           showcase_source[:800])
     ui_progress_calls, placeholder_empty_calls = [], []
@@ -2494,6 +2506,10 @@ def main() -> int:
         mock.patch.object(
             app.st, "button",
             side_effect=lambda *a, **k: (desc1_buttons.append(a) or False)),
+        mock.patch.object(app.st, "columns",
+                          side_effect=lambda *a, **k: [mock.MagicMock() for _ in range(4)]),
+        mock.patch.object(app.st, "container", side_effect=lambda *a, **k: mock.MagicMock()),
+        mock.patch.object(app.st, "expander", side_effect=lambda *a, **k: mock.MagicMock()),
         mock.patch.object(app.st, "info"),
     ):
         app.render_product_descriptions(
@@ -2524,6 +2540,8 @@ def main() -> int:
             app, "get_active_description_categories",
             return_value={"PRODUCT_SERVICE": ["Product", "Subscriptions and Services"]}),
         mock.patch.object(app.st, "container", side_effect=lambda *a, **k: mock.MagicMock()),
+        mock.patch.object(app.st, "columns",
+                          side_effect=lambda *a, **k: [mock.MagicMock() for _ in range(4)]),
         mock.patch.object(
             app.st, "markdown",
             side_effect=lambda *a, **k: sec2_md.append(" ".join(str(x) for x in a))),
@@ -2549,6 +2567,8 @@ def main() -> int:
             app, "get_active_description_categories",
             return_value={"SEGMENT": ["Semiconductor Solutions", "Infrastructure Software"]}),
         mock.patch.object(app.st, "container", side_effect=lambda *a, **k: mock.MagicMock()),
+        mock.patch.object(app.st, "columns",
+                          side_effect=lambda *a, **k: [mock.MagicMock() for _ in range(4)]),
         mock.patch.object(
             app.st, "markdown",
             side_effect=lambda *a, **k: sec3_md.append(" ".join(str(x) for x in a))),
@@ -5325,7 +5345,7 @@ def main() -> int:
         check("Valuation: NEE audit shows negative FCFF + WACC/Ke/Kd",
               str(nee_audit_map.get("Adjusted FCFF ฐานคำนวณ", "")).startswith("$-")
               and str(nee_audit_map.get("WACC", "")) == "6.36%"
-              and str(nee_audit_map.get("K_e (Cost of Equity)", "")) == "7.80%"
+              and str(nee_audit_map.get("K_e (Cost of Equity)", "")) == "7.81%"
               and str(nee_audit_map.get("K_d (Cost of Debt)", "")) == "4.31%",
               str(nee_audit_map))
 
@@ -7301,11 +7321,9 @@ def main() -> int:
             app_source.index("def render_bank_revenue_margin"):
             app_source.index("_NARRATIVE_CURRENCY_MAP")
         ]
-        check("Bank/BDC Margin UI renders product descriptions + dimension blocks",
+        check("Bank/BDC Margin UI renders unconditional full-width product descriptions",
               "render_product_descriptions(ticker)" in upg_bank_src
-              and "render_dimension_description_block(" in upg_bank_src
-              and '"PRODUCT_SERVICE"' in upg_bank_src
-              and '"SEGMENT"' in upg_bank_src,
+              and "render_dimension_description_block(" not in upg_bank_src,
               upg_bank_src[:500])
 
     print("\n=== RESULT ===")
