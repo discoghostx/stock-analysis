@@ -103,6 +103,8 @@ from src.pdf_exporter import (  # noqa: E402
     get_stock_cover_data,
     render_pdf_bytes,
 )
+from src import non_gaap_prototype  # noqa: E402
+
 from src.ai_engine import (  # noqa: E402
     AIEngineError,
     DEEPSEEK_DEFAULT_MODEL,
@@ -2283,6 +2285,205 @@ def render_net_income_bridge(ticker: str, view: str = "annual",
     st.dataframe(data["table"].reset_index(), hide_index=True)
 
 
+SUPPLEMENTAL_NON_GAAP_ROWS = (
+    ("operating_expenses_subtotal", "Operating Expenses Subtotal", "money"),
+    ("non_operating_total", "Non-Operating Total", "money"),
+    ("supplemental_ebit", "Supplemental EBIT", "money"),
+    ("unusual_items_total", "Total Unusual Items", "money"),
+    ("normalized_ebitda", "Normalized EBITDA", "money"),
+    ("normalized_net_income", "Normalized Net Income", "money"),
+    ("normalized_diluted_eps", "Normalized Diluted EPS", "eps"),
+)
+
+
+@st.cache_data(show_spinner=False)
+def load_supplemental_non_gaap(ticker: str, view: str = "annual",
+                               years: int | None = None,
+                               quarters: int | None = None) -> dict:
+    """Display-only Supplemental & Non-GAAP table (never used in valuation)."""
+    ticker = str(ticker or "").upper()
+    cutoff = (
+        (date.today() - timedelta(days=int(years * 365.25))).isoformat()
+        if (view == "annual" and years) else None
+    )
+    is_items = (
+        "revenue", "gross_profit", "operating_expenses", "rnd", "sga",
+        "operating_income", "pretax_income", "interest_expense",
+        "interest_income", "other_nonoperating",
+        "net_investment_other_non_op", "net_income", "shares_diluted_wa",
+        "restructuring_irregular_items", "unusual_items",
+        "restructuring_charges",
+    )
+    cf_items = ("depreciation_amortization",)
+    all_items = [*is_items, *cf_items]
+    placeholders = ",".join("?" for _ in all_items)
+    conn = get_connection()
+    try:
+        rows = [dict(row) for row in conn.execute(
+            "SELECT c.period_end_date, c.statement_type, c.line_item,"
+            " c.value_usd, c.duration_days, c.fiscal_year, f.form_type"
+            " FROM canonical_financials c"
+            " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+            " WHERE c.ticker=? AND c.statement_type IN ('IS','CF')"
+            f" AND c.line_item IN ({placeholders}) AND c.value_usd IS NOT NULL",
+            (ticker, *all_items),
+        ).fetchall()]
+    finally:
+        conn.close()
+    values: dict[str, dict[str, float]] = {}
+    period_forms: dict[str, list[str]] = {}
+    for row in rows:
+        period_end = str(row.get("period_end_date") or "")
+        if not period_end:
+            continue
+        if cutoff and period_end < cutoff:
+            continue
+        duration = row.get("duration_days")
+        try:
+            duration_int = int(duration) if duration is not None else None
+        except (TypeError, ValueError):
+            duration_int = None
+        matches = (
+            duration_int is not None and 330 <= duration_int <= 400
+            if view == "annual"
+            else duration_int is not None and 70 <= duration_int <= 110
+        )
+        if not matches:
+            continue
+        form = str(row.get("form_type") or "?")
+        base_form = form.upper().split("/")[0]
+        if view == "annual" and base_form not in ("10-K", "20-F"):
+            continue
+        if view == "quarterly" and base_form not in ("10-Q", "6-K"):
+            continue
+        period_forms.setdefault(period_end, []).append(form)
+        item_name = str(row.get("line_item") or "")
+        values.setdefault(period_end, {})[item_name] = float(row["value_usd"])
+    all_periods = sorted(str(period) for period in period_forms)
+    if not all_periods:
+        return {"has_data": False, "table": pd.DataFrame(), "view": view}
+    if view == "quarterly" and quarters:
+        all_periods = all_periods[-int(quarters):]
+    period_labels: dict[str, str] = {}
+    for period in all_periods:
+        forms = period_forms.get(period) or ["?"]
+        if view == "quarterly" and "6-K" in forms:
+            form = "6-K"
+        elif view == "annual" and any(value in ("10-K", "20-F") for value in forms):
+            form = next(value for value in forms if value in ("10-K", "20-F"))
+        else:
+            form = str(Counter(forms).most_common(1)[0][0])
+        period_labels[period] = f"{period} ({form})"
+
+    def _optional_unusual(period_values: dict[str, float]) -> float:
+        for key in ("restructuring_irregular_items", "unusual_items",
+                    "restructuring_charges"):
+            if key in period_values:
+                return float(period_values[key])
+        return 0.0
+
+    computed: dict[str, list[str]] = {
+        key: [] for key, _label, _kind in SUPPLEMENTAL_NON_GAAP_ROWS
+    }
+    for period in all_periods:
+        period_values = values.get(period) or {}
+        rnd = period_values.get("rnd")
+        sga = period_values.get("sga")
+        operating_expenses = period_values.get("operating_expenses")
+        other_opex_total = None
+        if (operating_expenses is not None and rnd is not None
+                and sga is not None):
+            other_opex_total = operating_expenses - rnd - sga
+        unusual = _optional_unusual(period_values)
+        opex_subtotal = non_gaap_prototype.operating_expenses_subtotal(
+            rnd=rnd, sga=sga,
+            other_operating_expenses=other_opex_total,
+            operating_expenses_reported=operating_expenses,
+            unusual_items=unusual,
+        )
+        operating_income = period_values.get("operating_income")
+        pretax_income = period_values.get("pretax_income")
+        interest_expense = period_values.get("interest_expense")
+        interest_income = period_values.get("interest_income")
+        net_investment = period_values.get("net_investment_other_non_op")
+        if (net_investment is None and pretax_income is not None
+                and operating_income is not None):
+            net_investment = (
+                pretax_income - operating_income
+                + (interest_expense or 0.0)
+                - (interest_income or 0.0)
+            )
+        non_operating = non_gaap_prototype.non_operating_total(
+            net_investment_other_non_op=net_investment,
+            interest_expense=interest_expense,
+            interest_income=interest_income,
+            other_nonoperating=period_values.get("other_nonoperating"),
+            unusual_items=unusual,
+        )
+        supp_ebit = non_gaap_prototype.supplemental_ebit(
+            operating_income=operating_income,
+            unusual_items=unusual,
+            gross_profit=period_values.get("gross_profit"),
+            operating_expenses_subtotal=opex_subtotal,
+        )
+        norm_ebitda = non_gaap_prototype.normalized_ebitda(
+            operating_income=operating_income,
+            depreciation_amortization=period_values.get("depreciation_amortization"),
+            unusual_items=unusual,
+        )
+        norm_ni = non_gaap_prototype.normalized_net_income(
+            net_income=period_values.get("net_income"),
+            unusual_items=unusual,
+        )
+        norm_eps = non_gaap_prototype.normalized_diluted_eps(
+            normalized_net_income=norm_ni,
+            diluted_shares=period_values.get("shares_diluted_wa"),
+        )
+        metric_values = {
+            "operating_expenses_subtotal": opex_subtotal,
+            "non_operating_total": non_operating,
+            "supplemental_ebit": supp_ebit,
+            "unusual_items_total": unusual,
+            "normalized_ebitda": norm_ebitda,
+            "normalized_net_income": norm_ni,
+            "normalized_diluted_eps": norm_eps,
+        }
+        for key, _label, kind in SUPPLEMENTAL_NON_GAAP_ROWS:
+            value = metric_values.get(key)
+            if value is None:
+                computed[key].append("N/A")
+            elif kind == "eps":
+                computed[key].append(f"{float(value):,.2f}")
+            else:
+                computed[key].append(f"{float(value) / 1_000_000.0:,.2f}")
+    table = pd.DataFrame.from_dict(
+        {label: computed[key] for key, label, _kind in SUPPLEMENTAL_NON_GAAP_ROWS},
+        orient="index",
+        columns=[period_labels[period] for period in all_periods],
+    )
+    table.index.name = "Line Item"
+    return {"has_data": True, "table": table, "view": view}
+
+
+def render_supplemental_non_gaap(ticker: str, view: str = "annual",
+                                 years: int | None = None,
+                                 quarters: int | None = None) -> None:
+    title = "ข้อมูลเสริมและตัวเลขปรับปรุง (Supplemental & Non-GAAP)"
+    st.markdown("---")
+    st.markdown(f"**{title}**")
+    st.caption(
+        "Isolated supplemental display only — ไม่ถูกใช้ใน DCF / P/E / Graham / "
+        "แบบจำลอง Valuation ใด ๆ · USD Millions (ยกเว้น EPS) · "
+        "รายการที่ไม่เปิดเผยแสดง N/A (ไม่เติม 0)"
+    )
+    data = load_supplemental_non_gaap(ticker, view=view, years=years,
+                                      quarters=quarters)
+    if not data["has_data"]:
+        st.info("ยังไม่มีข้อมูลเพียงพอสำหรับตาราง Supplemental & Non-GAAP")
+        return
+    st.dataframe(data["table"].reset_index(), hide_index=True)
+
+
 def render_statement_pair(ticker: str, statement_type: str, title: str,
                           chart_type: str, earnings: dict | None = None,
                           snapshot: dict | None = None) -> None:
@@ -2326,6 +2527,8 @@ def render_statement_pair(ticker: str, statement_type: str, title: str,
                            quarter_count, chart_type)
     if statement_type == "CF":
         render_payout_section(ticker, annual_years, chart_type)
+    if statement_type == "IS":
+        render_supplemental_non_gaap(ticker, view="annual", years=annual_years)
     st.divider()
 
 

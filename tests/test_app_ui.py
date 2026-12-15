@@ -524,6 +524,35 @@ def main() -> int:
           and "render_net_income_bridge" in ui_source
           and "รายการประกอบกำไรสุทธิ (GAAP Net Income Bridge)" in ui_source
           and 'statement_type == "IS"' in ui_source)
+    supplemental_rows = [
+        "Operating Expenses Subtotal", "Non-Operating Total",
+        "Supplemental EBIT", "Total Unusual Items", "Normalized EBITDA",
+        "Normalized Net Income", "Normalized Diluted EPS",
+    ]
+    supplemental_avgo = app.load_supplemental_non_gaap("AVGO", "annual", years=10)
+    supplemental_source = (ROOT / "src" / "non_gaap_prototype.py").read_text(encoding="utf-8")
+    calc_source = (ROOT / "src" / "calc_engine.py").read_text(encoding="utf-8")
+    check("Supplemental & Non-GAAP: isolated 7-row table at bottom of IS tab",
+          supplemental_avgo["has_data"]
+          and all(label in supplemental_avgo["table"].index
+                  for label in supplemental_rows)
+          and len(supplemental_avgo["table"].columns) >= 1
+          and "ข้อมูลเสริมและตัวเลขปรับปรุง (Supplemental & Non-GAAP)" in ui_source
+          and "from src import non_gaap_prototype" in ui_source
+          and "load_supplemental_non_gaap" in ui_source
+          and "render_supplemental_non_gaap" in ui_source
+          and "ไม่ถูกใช้ใน DCF / P/E / Graham" in ui_source
+          and "render_net_income_bridge" in ui_source
+          and ui_source.index("render_net_income_bridge(ticker, view=\"quarterly\"")
+          < ui_source.index("render_supplemental_non_gaap(ticker, view=\"annual\""),
+          str(supplemental_avgo["table"].shape))
+    check("Supplemental & Non-GAAP: prototype never feeds valuation math",
+          "non_gaap_prototype" not in calc_source
+          and "non_gaap_prototype" not in (ROOT / "src" / "pdf_exporter.py").read_text(encoding="utf-8")
+          and "supplemental_ebit" in supplemental_source
+          and "normalized_ebitda" in supplemental_source
+          and "0.0 if number is None" in supplemental_source,
+          "isolation/null-safety check")
     asml_rpo_backlog = app.load_rpo_backlog_data("ASML")
     asml_rpo = asml_rpo_backlog["metrics"]["rpo"]
     expected_asml_usd = 46_500_000_000.0 * 1.1747292280197144
