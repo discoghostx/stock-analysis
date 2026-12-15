@@ -149,6 +149,24 @@ def main() -> int:
           and "Operational / Segment KPIs" in html_all
           and "Margin Trends" in html_all
           and "Revenue Mix Chart" in html_all)
+    check("RPO & Backlog: two separate lines + metrics + historical chart",
+          "RPO & Backlog (งานในมือรอรับรู้รายได้และคำสั่งซื้อคงค้าง)" in html_all
+          and "RPO (Remaining Performance Obligation — สัญญาผูกพัน ASC 606)" in html_all
+          and "Order Backlog (คำสั่งซื้อคงค้างรอส่งมอบ)" in html_all
+          and "N/A — ไม่ได้เปิดเผยข้อมูล Backlog ใน XBRL" in html_all
+          and "RPO / Annual Revenue (x)" in html_all
+          and "Backlog / Annual Revenue (x)" in html_all
+          and "กราฟ RPO / Backlog ย้อนหลัง" in html_all
+          and "canonical_financials (line_item rpo/backlog)" in html_all,
+          "RPO/Backlog block missing")
+    html_jpm_rm = pdf_exporter.build_stock_report_html(
+        "JPM", ["revenue_margins"], {}, None
+    )
+    check("RPO & Backlog: clean empty-state notice when neither disclosed",
+          "ไม่พบข้อมูล RPO และ Backlog ใน XBRL" in html_jpm_rm
+          and "rpo-backlog-empty" in html_jpm_rm
+          and "ไม่ได้เปิดเผยข้อมูล RPO ใน XBRL" in html_jpm_rm
+          and "ไม่ได้เปิดเผยข้อมูล Backlog ใน XBRL" in html_jpm_rm)
     check("valuation: multiples, PEG, DCF, Graham, relative/DDM, zones, audit",
           "Trailing PEG" in html_all
           and "Forward PEG" in html_all
@@ -313,7 +331,8 @@ def main() -> int:
     edge_path = pdf_exporter._find_edge_executable()
     if edge_path:
         real_html = pdf_exporter.build_stock_report_html(
-            "AVGO", ["overview"], {}, None, orientation="landscape"
+            "AVGO", ["overview", "revenue_margins"], {}, None,
+            orientation="landscape",
         )
         real_pdf = pdf_exporter.render_pdf_bytes(real_html)
         check("render: real headless Microsoft Edge produces valid PDF bytes",

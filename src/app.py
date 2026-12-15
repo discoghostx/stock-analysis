@@ -3463,9 +3463,230 @@ def render_bank_revenue_margin(ticker: str) -> None:
     render_bank_income_table(breakdown, currency)
 
 
+@st.cache_data(show_spinner=False)
+def load_rpo_backlog_data(ticker: str) -> dict:
+    """Load distinct canonical RPO and Order Backlog history from SQLite."""
+    ticker = str(ticker or "").upper()
+    conn = get_connection()
+    try:
+        rows = [dict(row) for row in conn.execute(
+            "SELECT line_item, period_end_date, period_type, fiscal_year,"
+            " fiscal_period, value_usd, reporting_currency, source_tag"
+            " FROM canonical_financials WHERE ticker=?"
+            " AND line_item IN ('rpo','backlog') AND value_usd IS NOT NULL"
+            " ORDER BY period_end_date ASC",
+            (ticker,),
+        ).fetchall()]
+        revenue_rows = [dict(row) for row in conn.execute(
+            "SELECT fiscal_year, period_end_date, value_usd"
+            " FROM canonical_financials WHERE ticker=? AND statement_type='IS'"
+            " AND line_item='revenue' AND period_type='Y' AND value_usd IS NOT NULL"
+            " ORDER BY fiscal_year ASC, period_end_date ASC",
+            (ticker,),
+        ).fetchall()]
+    finally:
+        conn.close()
+    revenue_by_year: dict[int, dict] = {}
+    for row in revenue_rows:
+        fy = _safe_int(row.get("fiscal_year"))
+        if fy is not None:
+            revenue_by_year[fy] = row
+    latest_revenue = (
+        _safe_float(revenue_by_year[max(revenue_by_year)].get("value_usd"))
+        if revenue_by_year else None
+    )
+    if latest_revenue is None and revenue_rows:
+        latest_revenue = _safe_float(revenue_rows[-1].get("value_usd"))
+    clean_rows = []
+    metrics = {}
+    for metric_key in ("rpo", "backlog"):
+        by_period: dict[str, dict] = {}
+        for row in rows:
+            if row.get("line_item") != metric_key:
+                continue
+            date_key = str(row.get("period_end_date") or "")
+            if date_key:
+                by_period[date_key] = row
+        ordered = sorted(by_period.values(), key=lambda item: str(item.get("period_end_date") or ""))
+        clean_rows.extend(ordered)
+        if not ordered:
+            metrics[metric_key] = {
+                "latest": None, "value": None, "yoy": None,
+                "ratio": None, "annual_revenue": latest_revenue,
+                "history": [],
+            }
+            continue
+        latest = ordered[-1]
+        value = _safe_float(latest.get("value_usd"))
+        fiscal_year = _safe_int(latest.get("fiscal_year"))
+        fiscal_period = str(latest.get("fiscal_period") or "").strip().upper()
+        period_type = str(latest.get("period_type") or "").strip().upper()
+        prior = None
+        if fiscal_year is not None:
+            prior = next((row for row in ordered
+                          if _safe_int(row.get("fiscal_year")) == fiscal_year - 1
+                          and str(row.get("fiscal_period") or "").strip().upper() == fiscal_period
+                          and row is not latest), None)
+            if prior is None:
+                prior = next((row for row in ordered
+                              if _safe_int(row.get("fiscal_year")) == fiscal_year - 1
+                              and str(row.get("period_type") or "").strip().upper() == period_type
+                              and row is not latest), None)
+        if prior is None:
+            try:
+                latest_ts = pd.to_datetime(latest.get("period_end_date"))
+                candidates = []
+                for row in ordered:
+                    if row is latest:
+                        continue
+                    diff_days = (latest_ts - pd.to_datetime(row.get("period_end_date"))).days
+                    if 300 <= diff_days <= 430:
+                        candidates.append(row)
+                if candidates:
+                    prior = candidates[-1]
+            except Exception:
+                prior = None
+        prior_value = _safe_float(prior.get("value_usd")) if prior else None
+        yoy = (
+            (value - prior_value) / abs(prior_value) * 100.0
+            if value is not None and prior_value not in (None, 0)
+            else None
+        )
+        rev_row = revenue_by_year.get(fiscal_year) if fiscal_year is not None else None
+        annual_revenue = _safe_float(rev_row.get("value_usd")) if rev_row else latest_revenue
+        ratio = (
+            value / annual_revenue
+            if value is not None and annual_revenue not in (None, 0)
+            else None
+        )
+        metrics[metric_key] = {
+            "latest": latest,
+            "value": value,
+            "yoy": yoy,
+            "ratio": ratio,
+            "annual_revenue": annual_revenue,
+            "history": ordered,
+        }
+    return {
+        "rows": clean_rows,
+        "revenue_by_year": revenue_by_year,
+        "latest_revenue": latest_revenue,
+        "metrics": metrics,
+    }
+
+
+def _rpo_period_label(row: dict) -> str:
+    fiscal_period = str(row.get("fiscal_period") or "").strip().upper()
+    fiscal_year = _safe_int(row.get("fiscal_year"))
+    if fiscal_period.startswith("Q") and fiscal_year:
+        return f"{fiscal_period} {fiscal_year}"
+    if fiscal_period in ("FY", "Y", "") and fiscal_year:
+        return f"FY{fiscal_year}"
+    if fiscal_year:
+        return f"{fiscal_period} {fiscal_year}".strip()
+    return str(row.get("period_end_date") or "N/A")
+
+
+def render_rpo_backlog_section(ticker: str) -> None:
+    st.markdown("### RPO & Backlog (งานในมือรอรับรู้รายได้และคำสั่งซื้อคงค้าง)")
+    data = load_rpo_backlog_data(ticker)
+    metrics = data.get("metrics") or {}
+    rpo = metrics.get("rpo") or {}
+    backlog = metrics.get("backlog") or {}
+
+    st.markdown("**RPO (Remaining Performance Obligation — สัญญาผูกพัน ASC 606)**")
+    if rpo.get("value") is None:
+        st.info("N/A — ไม่ได้เปิดเผยข้อมูล RPO ใน XBRL")
+    else:
+        rpo_cols = st.columns(3)
+        rpo_cols[0].metric(
+            "Latest RPO ($)",
+            format_enterprise_value(rpo.get("value"), "USD"),
+        )
+        rpo_cols[1].metric(
+            "YoY Growth (%)",
+            format_percent_points(rpo.get("yoy")),
+        )
+        rpo_cols[2].metric(
+            "RPO / Annual Revenue (x)",
+            format_metric(rpo.get("ratio"), "ratio"),
+        )
+
+    st.markdown("**Order Backlog (คำสั่งซื้อคงค้างรอส่งมอบ)**")
+    if backlog.get("value") is None:
+        st.info("N/A — ไม่ได้เปิดเผยข้อมูล Backlog ใน XBRL")
+    else:
+        backlog_cols = st.columns(3)
+        backlog_cols[0].metric(
+            "Latest Backlog ($)",
+            format_enterprise_value(backlog.get("value"), "USD"),
+        )
+        backlog_cols[1].metric(
+            "YoY Growth (%)",
+            format_percent_points(backlog.get("yoy")),
+        )
+        backlog_cols[2].metric(
+            "Backlog / Annual Revenue (x)",
+            format_metric(backlog.get("ratio"), "ratio"),
+        )
+
+    rows = data.get("rows") or []
+    rpo_history = rpo.get("history") or []
+    backlog_history = backlog.get("history") or []
+    if not rpo_history and not backlog_history:
+        st.info(
+            "ไม่พบข้อมูล RPO และ Backlog ใน XBRL (ไม่ได้เปิดเผยข้อมูล) — "
+            "ไม่มีกราฟประวัติให้แสดง"
+        )
+        return
+    rows_sorted = sorted(rows, key=lambda item: str(item.get("period_end_date") or ""))
+    all_dates = sorted({str(row.get("period_end_date") or "") for row in rows_sorted})
+    date_to_label: dict[str, str] = {}
+    for row in rows_sorted:
+        date_key = str(row.get("period_end_date") or "")
+        if date_key:
+            date_to_label[date_key] = _rpo_period_label(row)
+    x_labels = [date_to_label.get(date_key, date_key) for date_key in all_dates]
+    fig = go.Figure()
+    for metric_key, display_name, color in (
+        ("rpo", "RPO (ASC 606)", "#2563eb"),
+        ("backlog", "Order Backlog", "#f59e0b"),
+    ):
+        series_by_date = {
+            str(row.get("period_end_date") or ""): _safe_float(row.get("value_usd"))
+            for row in rows_sorted if row.get("line_item") == metric_key
+        }
+        if not any(value is not None for value in series_by_date.values()):
+            continue
+        fig.add_trace(go.Scatter(
+            x=x_labels,
+            y=[series_by_date.get(date_key) for date_key in all_dates],
+            mode="lines+markers",
+            name=display_name,
+            line=dict(color=color, width=3),
+            marker=dict(size=8),
+            connectgaps=False,
+            hovertemplate="%{x}<br>%{y:,.0f} USD<extra></extra>",
+        ))
+    fig.update_layout(
+        title="กราฟ RPO / Backlog ย้อนหลัง",
+        height=380,
+        xaxis_title="Period",
+        yaxis_title="USD",
+        legend=dict(orientation="h", y=-0.25),
+        hovermode="x unified",
+    )
+    st.plotly_chart(fig, use_container_width=True)
+    st.caption(
+        "แหล่งข้อมูล: canonical_financials (line_item rpo/backlog) จาก SEC XBRL — "
+        "ไม่เติม 0 เมื่อไม่เปิดเผย"
+    )
+
+
 def render_revenue_margin(ticker: str) -> None:
     st.subheader("เจาะลึกรายได้และมาร์จิ้น")
     st.caption("ข้อมูลจาก SEC XBRL dimensions และ MD&A — ไม่ใช้ข้อมูล Yahoo ในการคำนวณ")
+    render_rpo_backlog_section(ticker)
     company = next((row for row in load_companies()
                     if row["ticker"] == ticker.upper()), {})
     if normalize_capital_model(company.get("capital_model")) == "bank":

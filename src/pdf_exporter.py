@@ -1353,6 +1353,235 @@ def _render_financials(conn, ticker: str, cover: dict) -> str:
     </section>"""
 
 
+def _pdf_date(value: Any) -> date | None:
+    if value is None:
+        return None
+    try:
+        return datetime.fromisoformat(str(value)[:10]).date()
+    except Exception:
+        return None
+
+
+def _pdf_int(value: Any) -> int | None:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _pdf_rpo_period_label(row: dict) -> str:
+    fiscal_period = str(row.get("fiscal_period") or "").strip().upper()
+    fiscal_year = _pdf_int(row.get("fiscal_year"))
+    if fiscal_period.startswith("Q") and fiscal_year:
+        return f"{fiscal_period} {fiscal_year}"
+    if fiscal_period in ("FY", "Y", "") and fiscal_year:
+        return f"FY{fiscal_year}"
+    if fiscal_year:
+        return f"{fiscal_period} {fiscal_year}".strip()
+    return str(row.get("period_end_date") or "N/A")
+
+
+def _load_rpo_backlog_pdf_data(conn, ticker: str) -> dict:
+    ticker = ticker.upper()
+    rows = [dict(row) for row in conn.execute(
+        "SELECT line_item, period_end_date, period_type, fiscal_year,"
+        " fiscal_period, value_usd, reporting_currency, source_tag"
+        " FROM canonical_financials WHERE ticker=?"
+        " AND line_item IN ('rpo','backlog') AND value_usd IS NOT NULL"
+        " ORDER BY period_end_date ASC",
+        (ticker,),
+    ).fetchall()]
+    revenue_rows = [dict(row) for row in conn.execute(
+        "SELECT fiscal_year, period_end_date, value_usd"
+        " FROM canonical_financials WHERE ticker=? AND statement_type='IS'"
+        " AND line_item='revenue' AND period_type='Y' AND value_usd IS NOT NULL"
+        " ORDER BY fiscal_year ASC, period_end_date ASC",
+        (ticker,),
+    ).fetchall()]
+    revenue_by_year: dict[int, float] = {}
+    for row in revenue_rows:
+        fy = _pdf_int(row.get("fiscal_year"))
+        value = _num(row.get("value_usd"))
+        if fy is not None and value is not None:
+            revenue_by_year[fy] = value
+    latest_revenue = revenue_by_year.get(max(revenue_by_year)) if revenue_by_year else None
+    if latest_revenue is None and revenue_rows:
+        latest_revenue = _num(revenue_rows[-1].get("value_usd"))
+    metrics: dict[str, dict] = {}
+    clean_rows: list[dict] = []
+    for metric_key in ("rpo", "backlog"):
+        by_period: dict[str, dict] = {}
+        for row in rows:
+            if row.get("line_item") != metric_key:
+                continue
+            date_key = str(row.get("period_end_date") or "")
+            if date_key:
+                by_period[date_key] = row
+        ordered = sorted(by_period.values(), key=lambda item: str(item.get("period_end_date") or ""))
+        clean_rows.extend(ordered)
+        if not ordered:
+            metrics[metric_key] = {
+                "value": None, "yoy": None, "ratio": None, "history": [],
+            }
+            continue
+        latest = ordered[-1]
+        value = _num(latest.get("value_usd"))
+        fiscal_year = _pdf_int(latest.get("fiscal_year"))
+        fiscal_period = str(latest.get("fiscal_period") or "").strip().upper()
+        period_type = str(latest.get("period_type") or "").strip().upper()
+        prior = None
+        if fiscal_year is not None:
+            prior = next((row for row in ordered
+                          if _pdf_int(row.get("fiscal_year")) == fiscal_year - 1
+                          and str(row.get("fiscal_period") or "").strip().upper() == fiscal_period
+                          and row is not latest), None)
+            if prior is None:
+                prior = next((row for row in ordered
+                              if _pdf_int(row.get("fiscal_year")) == fiscal_year - 1
+                              and str(row.get("period_type") or "").strip().upper() == period_type
+                              and row is not latest), None)
+        if prior is None:
+            latest_date = _pdf_date(latest.get("period_end_date"))
+            if latest_date is not None:
+                candidates = []
+                for row in ordered:
+                    if row is latest:
+                        continue
+                    row_date = _pdf_date(row.get("period_end_date"))
+                    if row_date is None:
+                        continue
+                    diff_days = (latest_date - row_date).days
+                    if 300 <= diff_days <= 430:
+                        candidates.append(row)
+                if candidates:
+                    prior = candidates[-1]
+        prior_value = _num(prior.get("value_usd")) if prior else None
+        yoy = (
+            (value - prior_value) / abs(prior_value) * 100.0
+            if value is not None and prior_value not in (None, 0)
+            else None
+        )
+        annual_revenue = (
+            revenue_by_year.get(fiscal_year, latest_revenue)
+            if fiscal_year is not None else latest_revenue
+        )
+        ratio = (
+            value / annual_revenue
+            if value is not None and annual_revenue not in (None, 0)
+            else None
+        )
+        metrics[metric_key] = {
+            "value": value, "yoy": yoy, "ratio": ratio,
+            "annual_revenue": annual_revenue, "history": ordered,
+        }
+    return {"rows": clean_rows, "metrics": metrics}
+
+
+def _render_rpo_backlog_block(conn, ticker: str) -> str:
+    data = _load_rpo_backlog_pdf_data(conn, ticker)
+    metrics = data.get("metrics") or {}
+    rpo = metrics.get("rpo") or {}
+    backlog = metrics.get("backlog") or {}
+    if rpo.get("value") is None:
+        rpo_cells = [
+            "N/A — ไม่ได้เปิดเผยข้อมูล RPO ใน XBRL", "N/A", "N/A",
+        ]
+    else:
+        rpo_cells = [
+            _fmt_money(rpo.get("value")), _fmt_pct(rpo.get("yoy")),
+            _fmt_ratio(rpo.get("ratio")),
+        ]
+    if backlog.get("value") is None:
+        backlog_cells = [
+            "N/A — ไม่ได้เปิดเผยข้อมูล Backlog ใน XBRL", "N/A", "N/A",
+        ]
+    else:
+        backlog_cells = [
+            _fmt_money(backlog.get("value")), _fmt_pct(backlog.get("yoy")),
+            _fmt_ratio(backlog.get("ratio")),
+        ]
+    rpo_table = _table(
+        ["Line", "Latest RPO ($)", "YoY Growth (%)", "RPO / Annual Revenue (x)"],
+        [[
+            "RPO (Remaining Performance Obligation — สัญญาผูกพัน ASC 606)",
+            rpo_cells[0], rpo_cells[1], rpo_cells[2],
+        ]],
+        table_class="wide-table",
+    )
+    backlog_table = _table(
+        ["Line", "Latest Backlog ($)", "YoY Growth (%)", "Backlog / Annual Revenue (x)"],
+        [[
+            "Order Backlog (คำสั่งซื้อคงค้างรอส่งมอบ)",
+            backlog_cells[0], backlog_cells[1], backlog_cells[2],
+        ]],
+        table_class="wide-table",
+    )
+    rows_sorted = sorted(
+        data.get("rows") or [],
+        key=lambda item: str(item.get("period_end_date") or ""),
+    )
+    if not rows_sorted:
+        chart_html = (
+            '<div class="card rpo-backlog-empty">'
+            '<p class="muted">ไม่พบข้อมูล RPO และ Backlog ใน XBRL '
+            '(ไม่ได้เปิดเผยข้อมูล) — ไม่มีกราฟประวัติให้แสดง</p></div>'
+        )
+    else:
+        all_dates = sorted({str(row.get("period_end_date") or "") for row in rows_sorted})
+        date_to_label = {}
+        for row in rows_sorted:
+            date_key = str(row.get("period_end_date") or "")
+            if date_key:
+                date_to_label[date_key] = _pdf_rpo_period_label(row)
+        x_labels = [date_to_label.get(date_key, date_key) for date_key in all_dates]
+        series = []
+        for metric_key, display_name, color in (
+            ("rpo", "RPO (ASC 606)", "#2563eb"),
+            ("backlog", "Order Backlog", "#f59e0b"),
+        ):
+            series_by_date = {
+                str(row.get("period_end_date") or ""): _num(row.get("value_usd"))
+                for row in rows_sorted if row.get("line_item") == metric_key
+            }
+            if not any(value is not None for value in series_by_date.values()):
+                continue
+            series.append((
+                display_name,
+                [series_by_date.get(date_key) for date_key in all_dates],
+                color,
+            ))
+        chart_uri = _line_chart("กราฟ RPO / Backlog ย้อนหลัง", x_labels, series) if series else None
+        fallback = _table(
+            ["Period", "RPO (USD)", "Backlog (USD)"],
+            [
+                [
+                    html_lib.escape(date_to_label.get(date_key, date_key)),
+                    _fmt_money(next(
+                        (_num(row.get("value_usd")) for row in rows_sorted
+                         if row.get("line_item") == "rpo"
+                         and str(row.get("period_end_date") or "") == date_key), None
+                    )),
+                    _fmt_money(next(
+                        (_num(row.get("value_usd")) for row in rows_sorted
+                         if row.get("line_item") == "backlog"
+                         and str(row.get("period_end_date") or "") == date_key), None
+                    )),
+                ]
+                for date_key in all_dates
+            ],
+            table_class="wide-table",
+        )
+        chart_html = _chart_card("กราฟ RPO / Backlog ย้อนหลัง", chart_uri, fallback)
+    return (
+        '<h3>RPO & Backlog (งานในมือรอรับรู้รายได้และคำสั่งซื้อคงค้าง)</h3>'
+        f"{rpo_table}"
+        f"{backlog_table}"
+        f"{chart_html}"
+        '<p class="section-note">แหล่งข้อมูล: canonical_financials '
+        '(line_item rpo/backlog) จาก SEC XBRL — ไม่เติม 0 เมื่อไม่เปิดเผย</p>'
+    )
+
+
 def _render_revenue_margins(conn, ticker: str, cover: dict) -> str:
     latest_segments, by_dimension = _latest_segment_data(conn, ticker)
     segment_tables = []
@@ -1464,9 +1693,11 @@ def _render_revenue_margins(conn, ticker: str, cover: dict) -> str:
              for label, r in zip(labels, primary_rows)],
         )
     revenue_section = "".join(segment_tables)
+    rpo_backlog_block = _render_rpo_backlog_block(conn, ticker)
     return f"""
     <section class="card report-section" id="section-revenue_margins" data-section="revenue_margins">
       <h2>เจาะลึกรายได้และมาร์จิ้น</h2>
+      {rpo_backlog_block}
       {revenue_section}
       <h3>Revenue Mix Chart</h3>
       {_chart_card("Revenue Mix — Latest Period", primary_uri, primary_fallback)}

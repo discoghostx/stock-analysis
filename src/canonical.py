@@ -451,6 +451,7 @@ def _prepare(company: Company, raw: RawFact) -> _Prepared:
         "operating_lease_liability", "operating_lease_liability_current",
         "operating_lease_liability_noncurrent", "finance_lease_liability",
         "finance_lease_liability_current", "finance_lease_liability_noncurrent",
+        "rpo", "backlog",
         # CF
         "net_income_cf", "depreciation_amortization", "stock_based_comp", "deferred_tax",
         "working_capital_change", "ocf", "capex", "intangible_capex", "acquisitions", "investing_cash_flow",

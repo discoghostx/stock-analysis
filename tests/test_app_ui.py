@@ -423,6 +423,44 @@ def main() -> int:
                                   for row in auto_kpis)
           and all(row.get("source") == "AUTO_SEC" for row in auto_kpis),
           str(auto_kpis[:2]))
+    rpo_backlog_data = app.load_rpo_backlog_data("AVGO")
+    rpo_metric = rpo_backlog_data["metrics"]["rpo"]
+    check("Revenue deep dive: canonical RPO/Backlog separate history",
+          rpo_metric.get("value") is not None
+          and len(rpo_metric.get("history") or []) >= 2
+          and "backlog" in rpo_backlog_data["metrics"]
+          and rpo_metric.get("value") == 179200000000.0,
+          str({k: rpo_metric.get(k) for k in ("value", "yoy", "ratio")}))
+    synthetic_facts_df = pd.DataFrame([
+        {"concept": "us-gaap:RevenueRemainingPerformanceObligation",
+         "numeric_value": 12_000_000_000, "is_dimensioned": False,
+         "statement_type": "BalanceSheet", "currency": "USD",
+         "period_end": "2026-08-02", "period_instant": None, "period_start": None,
+         "fiscal_year": 2026, "fiscal_period": "Q3", "unit_ref": "USD"},
+        {"concept": "us-gaap:OrderBacklog",
+         "numeric_value": 7_500_000_000, "is_dimensioned": False,
+         "statement_type": "Disclosures", "currency": "USD",
+         "period_end": "2026-08-02", "period_instant": None, "period_start": None,
+         "fiscal_year": 2026, "fiscal_period": "Q3", "unit_ref": "USD"},
+    ])
+    extracted_rpo_backlog = ingestor._facts_from_dataframe(
+        synthetic_facts_df, "USD", "10-Q", "0001", date(2026, 9, 1), 1, "AVGO"
+    )
+    missing_rpo_backlog = ingestor._facts_from_dataframe(
+        synthetic_facts_df.iloc[[0]].assign(concept="us-gaap:Revenues"),
+        "USD", "10-Q", "0001", date(2026, 9, 1), 1, "AVGO",
+    )
+    check("SEC ingestion: RPO + Backlog distinct canonical metrics (no zero fabrication)",
+          {(fact.line_item, fact.statement_type)
+           for fact in extracted_rpo_backlog}
+          == {("rpo", "BS"), ("backlog", "BS")}
+          and all(fact.period_start_date is None and fact.period_end_date is not None
+                  for fact in extracted_rpo_backlog)
+          and sorted(float(fact.value) for fact in extracted_rpo_backlog
+                     if fact.value is not None)
+          == [7_500_000_000.0, 12_000_000_000.0]
+          and missing_rpo_backlog == [],
+          str([(f.line_item, f.value) for f in extracted_rpo_backlog]))
     mix_dimension = next(
         dim for dim in ("PRODUCT_SERVICE", "SEGMENT")
         if segment_analysis["revenue_mix"].get(dim, {}).get("rows")
@@ -1753,6 +1791,25 @@ def main() -> int:
               "5.1 แยกตามสินค้าและบริการ" in revenue_text
               and "5.2 แยกตามสายธุรกิจ" in revenue_text,
               revenue_text[:1200])
+        ui_metric_items = list(at.metric)
+        check("Revenue deep dive: RPO & Backlog two separate lines + trend chart",
+              "RPO & Backlog (งานในมือรอรับรู้รายได้และคำสั่งซื้อคงค้าง)" in revenue_text
+              and "RPO (Remaining Performance Obligation — สัญญาผูกพัน ASC 606)"
+              in revenue_text
+              and "Order Backlog (คำสั่งซื้อคงค้างรอส่งมอบ)" in revenue_text
+              and any(item.label == "Latest RPO ($)" and item.value != "N/A"
+                      for item in ui_metric_items)
+              and any(item.label == "RPO / Annual Revenue (x)"
+                      for item in ui_metric_items)
+              and any("N/A — ไม่ได้เปิดเผยข้อมูล Backlog ใน XBRL" in str(item.value)
+                      for item in at.info)
+              and "def load_rpo_backlog_data" in app_source
+              and "def render_rpo_backlog_section" in app_source
+              and "render_rpo_backlog_section(ticker)" in app_source
+              and "กราฟ RPO / Backlog ย้อนหลัง" in app_source
+              and "go.Scatter(" in app_source,
+              str([(item.label, item.value) for item in ui_metric_items
+                   if "RPO" in item.label or "Backlog" in item.label]))
         check("Revenue deep dive: ไม่มี expander/ฟอร์ม KPI ในหัวข้อ 6",
               not any("เพิ่มตัวชี้วัดเสริม" in getattr(item, "label", "")
                       or "Operational KPIs" in getattr(item, "label", "")

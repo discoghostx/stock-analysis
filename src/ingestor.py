@@ -262,6 +262,30 @@ def verify_schema_contract(conn: sqlite3.Connection) -> None:
 # Concept → canonical line_item mapping (spec §6 tag priorities)
 # ---------------------------------------------------------------------------
 
+RPO_CONCEPT_TAGS = (
+    "RevenueRemainingPerformanceObligation",
+    "RevenueRemainingPerformanceObligationAmount",
+    "RemainingPerformanceObligation",
+    "TransactionPriceAllocatedToRemainingPerformanceObligations",
+    "ContractWithCustomerLiability",
+)
+BACKLOG_CONCEPT_TAGS = (
+    "OrderBacklog",
+    "UnfilledOrders",
+    "Backlog",
+    "BacklogAmount",
+    "OrderBacklogAmount",
+    "OrdersBacklog",
+    "TotalBacklog",
+    "ContractBacklog",
+    "RemainingBacklog",
+    "UnfilledOrderBacklog",
+    "BacklogOrders",
+)
+_RPO_TAG_RANK = {tag: rank for rank, tag in enumerate(RPO_CONCEPT_TAGS)}
+_BACKLOG_TAG_RANK = {tag: rank for rank, tag in enumerate(BACKLOG_CONCEPT_TAGS)}
+RPO_BACKLOG_LINE_ITEMS = frozenset({"rpo", "backlog"})
+
 TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
     ("IS", "revenue"): (
         "RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues",
@@ -444,6 +468,8 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
     ("CF", "net_change_in_cash"): (
         "CashAndCashEquivalentsPeriodIncreaseDecrease", "IncreaseDecreaseInCashAndCashEquivalents",
     ),
+    ("BS", "rpo"): RPO_CONCEPT_TAGS,
+    ("BS", "backlog"): BACKLOG_CONCEPT_TAGS,
 }
 
 STATEMENT_CODE = {
@@ -1291,25 +1317,38 @@ def _facts_from_dataframe(
         # NEE disclosure total must not be combined with its CF component tags.
         if local in capex_excluded_tags:
             continue
-        raw_statement = str(row.get("statement_type") or "")
-        if raw_statement == "CashFlowStatementParenthetical" and local in DA_PARENTHETICAL_TAGS:
-            statement_type = "CF"
+        rpo_rank = _RPO_TAG_RANK.get(local)
+        backlog_rank = _BACKLOG_TAG_RANK.get(local)
+        if rpo_rank is not None or backlog_rank is not None:
+            # RPO and Order Backlog are distinct point-in-time canonical metrics.
+            statement_type = "BS"
+            if rpo_rank is not None and (backlog_rank is None or rpo_rank <= backlog_rank):
+                line_item = "rpo"
+                priority = int(rpo_rank)
+            else:
+                line_item = "backlog"
+                priority = int(backlog_rank) if backlog_rank is not None else 0
+            preference = 0
         else:
-            statement_type = STATEMENT_CODE.get(raw_statement)
-        preference = 0
-        if statement_type is not None:
-            match = CONCEPT_INDEX.get((statement_type, local))
-            if match is None:
+            raw_statement = str(row.get("statement_type") or "")
+            if raw_statement == "CashFlowStatementParenthetical" and local in DA_PARENTHETICAL_TAGS:
+                statement_type = "CF"
+            else:
+                statement_type = STATEMENT_CODE.get(raw_statement)
+            preference = 0
+            if statement_type is not None:
+                match = CONCEPT_INDEX.get((statement_type, local))
+                if match is None:
+                    continue
+                line_item, priority = match
+            elif raw_statement in FALLBACK_STATEMENTS:
+                matches = GLOBAL_CONCEPT_INDEX.get(local)
+                if not matches:
+                    continue
+                priority, statement_type, line_item = matches[0]
+                preference = 1
+            else:
                 continue
-            line_item, priority = match
-        elif raw_statement in FALLBACK_STATEMENTS:
-            matches = GLOBAL_CONCEPT_INDEX.get(local)
-            if not matches:
-                continue
-            priority, statement_type, line_item = matches[0]
-            preference = 1
-        else:
-            continue
         unit = unit_basis_for(line_item)
 
         currency = str(row.get("currency") or "").strip().upper()
@@ -1325,6 +1364,8 @@ def _facts_from_dataframe(
         if period_end is None:
             continue
         period_start = _as_date(row.get("period_start"))
+        if line_item in RPO_BACKLOG_LINE_ITEMS:
+            period_start = None
         key = (statement_type, line_item, period_start, period_end)
         score = (preference, priority)
         is_da_component = (
