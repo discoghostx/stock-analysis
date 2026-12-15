@@ -19,8 +19,10 @@ import logging
 import os
 import py_compile
 import io
+import json
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -1012,16 +1014,21 @@ def main() -> int:
           str(geo_synth_rows))
     captured_geo_md, captured_geo_figs = [], []
     captured_geo_frames, captured_geo_info = [], []
+    captured_geo_events = []
+    def _capture_geo_plotly(fig, **kwargs):
+        captured_geo_figs.append(fig)
+        captured_geo_events.append(("plotly", fig))
+    def _capture_geo_dataframe(frame, **kwargs):
+        captured_geo_frames.append(frame)
+        captured_geo_events.append(("dataframe", frame))
     with (
         mock.patch.object(
             app.st, "markdown",
             side_effect=lambda *a, **k: captured_geo_md.append(a)),
         mock.patch.object(
-            app.st, "plotly_chart",
-            side_effect=lambda fig, **k: captured_geo_figs.append(fig)),
+            app.st, "plotly_chart", side_effect=_capture_geo_plotly),
         mock.patch.object(
-            app.st, "dataframe",
-            side_effect=lambda frame, **k: captured_geo_frames.append(frame)),
+            app.st, "dataframe", side_effect=_capture_geo_dataframe),
         mock.patch.object(app.st, "caption"),
         mock.patch.object(
             app.st, "info",
@@ -1029,11 +1036,34 @@ def main() -> int:
     ):
         app.render_geographical_revenue("AVGO")
     geo_loaded = app.load_geographical_revenue("AVGO", years=5)
-    geo_fig = captured_geo_figs[0] if captured_geo_figs else None
+    geo_map_fig = captured_geo_figs[0] if len(captured_geo_figs) >= 1 else None
+    geo_fig = captured_geo_figs[1] if len(captured_geo_figs) >= 2 else None
     geo_frame = captured_geo_frames[0] if captured_geo_frames else None
     geo_fig_colors = [trace.marker.color for trace in geo_fig.data] if geo_fig else []
+    map_trace = geo_map_fig.data[0] if geo_map_fig is not None and geo_map_fig.data else None
+    map_locations = set(map_trace.locations) if map_trace is not None else set()
+    check("Section 4 order: World Choropleth Map -> Grouped Bar Chart -> Breakdown Table",
+          len(captured_geo_figs) == 2
+          and len(captured_geo_frames) == 1
+          and len(captured_geo_events) >= 3
+          and captured_geo_events[0][0] == "plotly"
+          and captured_geo_events[1][0] == "plotly"
+          and captured_geo_events[2][0] == "dataframe"
+          and captured_geo_events[0][1] is geo_map_fig
+          and captured_geo_events[1][1] is geo_fig
+          and captured_geo_events[2][1] is geo_frame,
+          str([(kind, type(obj).__name__) for kind, obj in captured_geo_events]))
+    check("Section 4 World Map: choropleth maps USA/CHN/SGP/TWN, skips Other, hover Country/Revenue/Share",
+          map_trace is not None
+          and getattr(map_trace, "type", None) == "choropleth"
+          and {"USA", "CHN", "SGP", "TWN"} <= map_locations
+          and geo_map_fig.layout.geo.projection.type == "natural earth"
+          and "Country:" in map_trace.hovertemplate
+          and "Revenue ($M):" in map_trace.hovertemplate
+          and "Share (%):" in map_trace.hovertemplate,
+          str((map_locations, getattr(map_trace, "hovertemplate", None))))
     check("Section 4 Geographical Revenue: grouped bar chart barmode=group USD Millions",
-          len(captured_geo_figs) == 1
+          len(captured_geo_figs) == 2
           and any("### 4. โครงสร้างรายได้แยกตามภูมิภาค (Geographical Revenue)" in str(arg)
                   for args in captured_geo_md for arg in args)
           and geo_fig is not None
@@ -1062,6 +1092,43 @@ def main() -> int:
           and any(row["ภูมิภาค / ประเทศ"] == "Taiwan" and row["YoY (%)"] == "N/A"
                   for row in geo_frame.to_dict("records")),
           str(geo_frame.to_dict("records")[:2]) if geo_frame is not None else "missing")
+    broad_geo_data = {
+        "has_data": True, "periods": ["2024-12-31", "2025-12-31"],
+        "latest_period": "2025-12-31", "regions": ["EMEA", "Other"],
+        "rows": [
+            {"segment_name": "EMEA", "latest_revenue_usd_millions": 500.0,
+             "latest_share_pct": 50.0, "yoy_pct": 10.0,
+             "values_usd_millions": {"2024-12-31": 450.0, "2025-12-31": 500.0}},
+            {"segment_name": "Other", "latest_revenue_usd_millions": 500.0,
+             "latest_share_pct": 50.0, "yoy_pct": None,
+             "values_usd_millions": {"2024-12-31": None, "2025-12-31": 500.0}},
+        ],
+        "values_usd_millions": pd.DataFrame(
+            {"EMEA": [450.0, 500.0], "Other": [None, 500.0]},
+            index=["2024-12-31", "2025-12-31"],
+        ),
+        "adjustments_eliminations": [],
+    }
+    broad_figs, broad_captions = [], []
+    with (
+        mock.patch.object(app, "load_geographical_revenue", return_value=broad_geo_data),
+        mock.patch.object(app.st, "markdown"),
+        mock.patch.object(
+            app.st, "plotly_chart",
+            side_effect=lambda fig, **k: broad_figs.append(fig)),
+        mock.patch.object(app.st, "dataframe"),
+        mock.patch.object(
+            app.st, "caption",
+            side_effect=lambda *a, **k: broad_captions.append(a)),
+        mock.patch.object(app.st, "info"),
+    ):
+        app.render_geographical_revenue("BROAD")
+    check("Section 4 World Map: broad regions/Other -> compact note, bar chart still renders",
+          len(broad_figs) == 1
+          and broad_figs[0].layout.barmode == "group"
+          and any("ไม่พบประเทศที่แมปบนแผนที่ได้" in str(msg)
+                  for args in broad_captions for msg in args),
+          str(broad_captions))
     fallback_info, fallback_figs, fallback_frames = [], [], []
     with (
         mock.patch.object(app.st, "markdown"),
@@ -1277,10 +1344,11 @@ def main() -> int:
           and "  " not in clean_20f,
           clean_20f[:400])
     long_narrative = filing_text.cap_narrative_text(
-        ("Sentence about products. " * 1200), 14_000
+        ("Sentence about products. " * 1200), filing_text.MAX_NARRATIVE_CHARS
     )
-    check("Filing text cap ~14,000 chars cleanly",
-          0 < len(long_narrative) <= 14_000
+    check("Filing text cap 16,000 chars cleanly",
+          filing_text.MAX_NARRATIVE_CHARS == 16_000
+          and 0 < len(long_narrative) <= 16_000
           and not long_narrative.endswith("produc")
           and long_narrative.startswith("Sentence about products."),
           f"len={len(long_narrative)}")
@@ -1547,7 +1615,7 @@ def main() -> int:
           and "ชิป AI accelerator" in desc_md_text
           and "Infrastructure Software" in desc_md_text
           and "อ้างอิงจาก 10-K / 20-F · สรุปด้วย Local AI" in desc_caption_text
-          and any(call[0] and call[0][0] == "อัปเดตคำอธิบาย (Local AI)"
+          and any(call[0] and call[0][0] == "สรุป/อัปเดตคำอธิบาย (Local AI)"
                   for call in captured_desc_buttons),
           str((desc_md_text[:400], desc_caption_text, captured_desc_buttons)))
     uncached_md, uncached_info, uncached_buttons = [], [], []
@@ -1573,11 +1641,290 @@ def main() -> int:
     check("Product descriptions UI uncached: generate button + clear offline message, no error",
           app.PRODUCT_DESCRIPTION_HEADING in " ".join(
               str(arg) for args in uncached_md for arg in args)
-          and any(call[0] and call[0][0] == "สรุปสินค้าจากรายงาน 10-K / 20-F (Local AI)"
+          and any(call[0] and call[0][0] == "สรุป/อัปเดตคำอธิบาย (Local AI)"
                   for call in uncached_buttons)
           and any("LM Studio" in str(msg) and "Ollama" in str(msg)
                   for args in uncached_info for msg in args),
           str((uncached_buttons, uncached_info)))
+
+    headless_calls, headless_gc = [], []
+    def fake_headless_run(cmd, **kwargs):
+        headless_calls.append((list(cmd), dict(kwargs)))
+        return types.SimpleNamespace(returncode=0)
+    def fake_headless_post_ok(url, **kwargs):
+        headless_calls.append(("POST " + str(url), kwargs.get("json")))
+        return FakeHttpResponse({
+            "choices": [{"message": {"content": json.dumps({
+                "Hyperion": ["ชิป AI accelerator", "ใช้ในศูนย์ข้อมูล"],
+                "Tomahawk": ["สวิตช์ Ethernet"],
+            }, ensure_ascii=False)}}]
+        })
+    def fake_headless_post_timeout(url, **kwargs):
+        headless_calls.append(("POST " + str(url), kwargs.get("json")))
+        raise TimeoutError("local model timed out")
+    with tempfile.TemporaryDirectory() as tmp:
+        headless_cache = Path(tmp) / "product_descriptions_cache.json"
+        with (
+            mock.patch.object(product_summary.subprocess, "run",
+                              side_effect=fake_headless_run),
+            mock.patch.object(product_summary.requests, "get",
+                              side_effect=ConnectionError("not running")),
+            mock.patch.object(product_summary.requests, "post",
+                              side_effect=fake_headless_post_ok),
+            mock.patch.object(product_summary.gc, "collect",
+                              side_effect=lambda: headless_gc.append(1)),
+        ):
+            headless_ok = product_summary.summarize_filing_products(
+                "AVGO", fetched_avgo["narrative_text"],
+                {"PRODUCT_SERVICE": ["Hyperion", "Tomahawk"], "SEGMENT": []},
+                accession_number="000HEADLESS-OK", filing_date="2025-12-18",
+                form_type="10-K", cache_path=headless_cache,
+            )
+        ok_cmds = [cmd for cmd, _ in headless_calls if isinstance(cmd, list)]
+        ok_kwargs = [kw for cmd, kw in headless_calls if isinstance(cmd, list)]
+        ok_posts = [payload for label, payload in headless_calls
+                    if isinstance(label, str) and label.startswith("POST")]
+        check("Headless LM Studio: lms server start + lms load --gpu max --context 9600 -y + cleanup",
+              headless_ok.get("ok")
+              and ["lms", "server", "start"] in ok_cmds
+              and ["lms", "load", "qwen/qwen3.5-9b", "--gpu", "max",
+                   "--context-length", "9600", "-y"] in ok_cmds
+              and ok_cmds.index(["lms", "server", "start"])
+                  < ok_cmds.index(["lms", "load", "qwen/qwen3.5-9b", "--gpu", "max",
+                                   "--context-length", "9600", "-y"])
+              and ok_cmds[-2:] == [["lms", "unload", "--all"],
+                                   ["lms", "server", "stop"]]
+              and all(kw.get("creationflags") == subprocess.CREATE_NO_WINDOW
+                      for kw in ok_kwargs)
+              and ok_posts
+              and ok_posts[0]["temperature"] == 0.1
+              and ok_posts[0]["max_tokens"] == 1500
+              and ok_posts[0].get("think") is False
+              and ok_posts[0].get("chat_template_kwargs", {}).get("enable_thinking") is False
+              and headless_gc
+              and product_summary.load_cached_summary(
+                  "AVGO", "000HEADLESS-OK", path=headless_cache) is not None,
+              str((headless_ok.get("error"), ok_cmds, ok_posts[:1], len(headless_gc))))
+        headless_calls.clear()
+        headless_gc.clear()
+        failed_cache = Path(tmp) / "failed_cache.json"
+        with (
+            mock.patch.object(product_summary.subprocess, "run",
+                              side_effect=fake_headless_run),
+            mock.patch.object(product_summary.requests, "get",
+                              side_effect=ConnectionError("not running")),
+            mock.patch.object(product_summary.requests, "post",
+                              side_effect=fake_headless_post_timeout),
+            mock.patch.object(product_summary.gc, "collect",
+                              side_effect=lambda: headless_gc.append(1)),
+        ):
+            headless_failed = product_summary.summarize_filing_products(
+                "AVGO", fetched_avgo["narrative_text"],
+                {"PRODUCT_SERVICE": ["Hyperion", "Tomahawk"], "SEGMENT": []},
+                accession_number="000HEADLESS-FAIL", filing_date="2025-12-18",
+                form_type="10-K", cache_path=failed_cache,
+            )
+        fail_cmds = [cmd for cmd, _ in headless_calls if isinstance(cmd, list)]
+        check("Headless LM Studio failure: guaranteed finally lms unload --all + lms server stop + gc",
+              headless_failed.get("ok") is False
+              and fail_cmds[-2:] == [["lms", "unload", "--all"],
+                                     ["lms", "server", "stop"]]
+              and headless_gc
+              and not failed_cache.exists(),
+              str((headless_failed.get("error"), fail_cmds, len(headless_gc))))
+        # Primary qwen load fails -> fallback gemma load, same single cleanup.
+        headless_calls.clear()
+        headless_gc.clear()
+        def fake_qwen_fail_run(cmd, **kwargs):
+            headless_calls.append((list(cmd), dict(kwargs)))
+            if "load" in cmd and "qwen/qwen3.5-9b" in cmd:
+                return types.SimpleNamespace(returncode=1)
+            return types.SimpleNamespace(returncode=0)
+        fallback_cache = Path(tmp) / "fallback_cache.json"
+        with (
+            mock.patch.object(product_summary.subprocess, "run",
+                              side_effect=fake_qwen_fail_run),
+            mock.patch.object(product_summary.requests, "get",
+                              side_effect=ConnectionError("not running")),
+            mock.patch.object(product_summary.requests, "post",
+                              side_effect=fake_headless_post_ok),
+            mock.patch.object(product_summary.gc, "collect",
+                              side_effect=lambda: headless_gc.append(1)),
+        ):
+            gemma_result = product_summary.summarize_filing_products(
+                "AVGO", fetched_avgo["narrative_text"],
+                {"PRODUCT_SERVICE": ["Hyperion", "Tomahawk"], "SEGMENT": []},
+                accession_number="000HEADLESS-GEMMA", filing_date="2025-12-18",
+                form_type="10-K", cache_path=fallback_cache,
+            )
+        gemma_cmds = [cmd for cmd, _ in headless_calls if isinstance(cmd, list)]
+        check("Headless model fallback: qwen3.5-9b primary -> gemma-4-12b-qat fallback",
+              gemma_result.get("ok")
+              and any("qwen/qwen3.5-9b" in cmd and "load" in cmd for cmd in gemma_cmds)
+              and any("google/gemma-4-12b-qat" in cmd and "load" in cmd for cmd in gemma_cmds)
+              and gemma_result["record"]["model"] == "google/gemma-4-12b-qat"
+              and gemma_cmds[-2:] == [["lms", "unload", "--all"],
+                                      ["lms", "server", "stop"]],
+              str((gemma_result.get("error"), gemma_cmds)))
+        # Graceful offline: no lms / ollama CLI or server -> no exception.
+        headless_calls.clear()
+        headless_gc.clear()
+        with (
+            mock.patch.object(product_summary.subprocess, "run",
+                              side_effect=FileNotFoundError("lms missing")),
+            mock.patch.object(product_summary.subprocess, "Popen",
+                              side_effect=FileNotFoundError("ollama missing")),
+            mock.patch.object(product_summary.requests, "get",
+                              side_effect=ConnectionError("offline")),
+            mock.patch.object(product_summary.requests, "post",
+                              side_effect=ConnectionError("offline")),
+            mock.patch.object(product_summary.gc, "collect",
+                              side_effect=lambda: headless_gc.append(1)),
+        ):
+            offline_headless = product_summary.summarize_filing_products(
+                "AVGO", fetched_avgo["narrative_text"],
+                {"PRODUCT_SERVICE": ["Hyperion"], "SEGMENT": []},
+                accession_number="000OFFLINE", cache_path=Path(tmp) / "off.json",
+            )
+        check("Headless offline: missing lms/ollama CLI returns graceful error without crash",
+              offline_headless.get("ok") is False
+              and offline_headless.get("error") == "offline"
+              and headless_gc,
+              str(offline_headless))
+    # Batch: single model load + single cleanup, skip already cached filing.
+    batch_conn = sqlite3.connect(":memory:")
+    batch_conn.row_factory = sqlite3.Row
+    batch_conn.executescript("""
+        CREATE TABLE companies (ticker TEXT, security_type TEXT);
+        CREATE TABLE sec_filings (
+            ticker TEXT, form_type TEXT, accession_number TEXT,
+            filed_date TEXT, period_end_date TEXT
+        );
+        CREATE TABLE revenue_segments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ticker TEXT, fiscal_year INTEGER,
+            period_end TEXT, period_type TEXT, dimension_type TEXT,
+            segment_name TEXT, revenue REAL, source_tag TEXT
+        );
+        INSERT INTO companies VALUES ('AVGO', 'US');
+        INSERT INTO companies VALUES ('MCD', 'US');
+        INSERT INTO sec_filings VALUES
+            ('AVGO', '10-K', 'BATCH-AVGO', '2025-12-18', '2025-11-02'),
+            ('MCD', '10-K', 'BATCH-MCD', '2026-02-20', '2025-12-31');
+        INSERT INTO revenue_segments
+            (ticker, fiscal_year, period_end, period_type, dimension_type, segment_name, revenue)
+        VALUES
+            ('AVGO', 2025, '2025-11-02', 'FY', 'PRODUCT_SERVICE', 'Hyperion', 12000),
+            ('MCD', 2025, '2025-12-31', 'FY', 'PRODUCT_SERVICE', 'McDelivery', 5000);
+    """)
+    with tempfile.TemporaryDirectory() as tmp:
+        batch_cache = Path(tmp) / "batch_cache.json"
+        product_summary.save_cached_summary(
+            "AVGO", "BATCH-AVGO", {"PRODUCT_SERVICE": {"Hyperion": ["cached"]}},
+            filing_date="2025-12-18", form_type="10-K", model="qwen/qwen3.5-9b",
+            categories={"PRODUCT_SERVICE": ["Hyperion"], "SEGMENT": []},
+            path=batch_cache,
+        )
+        batch_calls, batch_gc, batch_fetch = [], [], []
+        def fake_batch_run(cmd, **kwargs):
+            batch_calls.append((list(cmd), dict(kwargs)))
+            return types.SimpleNamespace(returncode=0)
+        def fake_batch_post(url, **kwargs):
+            batch_calls.append(("POST", kwargs.get("json")))
+            return FakeHttpResponse({
+                "choices": [{"message": {"content": json.dumps({
+                    "McDelivery": ["บริการส่งอาหาร", "แอปพลิเคชันและระบบสั่งซื้อ"],
+                }, ensure_ascii=False)}}]
+            })
+        def fake_batch_fetch(ticker, form_type=None, conn=None, **kwargs):
+            batch_fetch.append(ticker)
+            return {
+                "ticker": ticker, "form_type": "10-K",
+                "accession_number": "BATCH-MCD",
+                "filing_date": "2026-02-20",
+                "narrative_text": "McDonald's products include McDelivery services.",
+            }
+        with (
+            mock.patch.object(product_summary.subprocess, "run",
+                              side_effect=fake_batch_run),
+            mock.patch.object(product_summary.requests, "get",
+                              side_effect=ConnectionError("not running")),
+            mock.patch.object(product_summary.requests, "post",
+                              side_effect=fake_batch_post),
+            mock.patch.object(product_summary.gc, "collect",
+                              side_effect=lambda: batch_gc.append(1)),
+            mock.patch.object(filing_text, "fetch_latest_annual_filing",
+                              side_effect=fake_batch_fetch),
+        ):
+            batch_result = product_summary.summarize_tickers_batch(
+                ["AVGO", "MCD", "AVGO"], conn=batch_conn, cache_path=batch_cache
+            )
+            batch_mcd_cached = product_summary.load_cached_summary(
+                "MCD", "BATCH-MCD", path=batch_cache) is not None
+    batch_conn.close()
+    batch_cmds = [cmd for cmd, _ in batch_calls if isinstance(cmd, list)]
+    check("Batch Refresh All: single model load/cleanup, skip cached accession, process uncached",
+          batch_result.get("ok")
+          and batch_result["skipped"] == ["AVGO"]
+          and batch_result["processed"] == ["MCD"]
+          and batch_fetch == ["MCD"]
+          and sum(1 for cmd in batch_cmds if cmd[:3] == ["lms", "server", "start"]) == 1
+          and sum(1 for cmd in batch_cmds if cmd[:2] == ["lms", "load"]) == 1
+          and sum(1 for cmd in batch_cmds if cmd[:2] == ["lms", "unload"]) == 1
+          and sum(1 for cmd in batch_cmds if cmd[:3] == ["lms", "server", "stop"]) == 1
+          and [["lms", "unload", "--all"], ["lms", "server", "stop"]]
+          == [cmd for cmd in batch_cmds if cmd[0] == "lms"][-2:]
+          and len(batch_gc) == 1
+          and batch_mcd_cached,
+          str((batch_result, batch_cmds, batch_fetch, len(batch_gc))))
+    auto_calls = []
+    with (
+        mock.patch.object(
+            app, "pipeline_registry_sec",
+            side_effect=lambda ticker, force_refresh=False: {
+                "gate": "FORCE_REFRESH" if force_refresh else "NEW",
+                "filings": 1, "canonical_rows": 1, "metrics": 1, "errors": [],
+            }),
+        mock.patch.object(
+            app, "pipeline_market_daily",
+            side_effect=lambda tickers: {"rows": 1, "dividend_rows": 0, "errors": []}),
+        mock.patch.object(
+            app.product_summary, "generate_product_description",
+            side_effect=lambda ticker, **kwargs: (
+                auto_calls.append((ticker, kwargs)) or {"ok": True, "record": {}})),
+    ):
+        app.ingest_ticker("NEW1", force_refresh=False)
+        app.ingest_ticker("NEW1", force_refresh=True)
+    check("Auto-run product summary on new ticker and single Refresh SEC",
+          [(ticker, kwargs.get("force")) for ticker, kwargs in auto_calls]
+          == [("NEW1", False), ("NEW1", True)],
+          str(auto_calls))
+    refresh_all_batch_calls = []
+    with (
+        mock.patch.object(
+            app, "pipeline_registry_sec",
+            side_effect=lambda ticker, force_refresh=False: (
+                product_summary.ingest_summaries_deferred()
+                and {"gate": "FORCE_REFRESH", "errors": []}
+            ) or {"gate": "FORCE_REFRESH", "errors": []}),
+        mock.patch.object(
+            app, "pipeline_market_daily",
+            side_effect=lambda tickers: {"rows": 1, "errors": []}),
+        mock.patch.object(
+            app.product_summary, "summarize_tickers_batch",
+            side_effect=lambda tickers, **kwargs: (
+                refresh_all_batch_calls.append((list(tickers), kwargs))
+                or {"ok": True, "processed": [], "skipped": [], "errors": []})),
+    ):
+        refresh_all_result = app.refresh_all_tickers(["AVGO", "TSM"])
+    check("Refresh All: deferred per-ticker + single summarize_tickers_batch call",
+          len(refresh_all_batch_calls) == 1
+          and refresh_all_batch_calls[0][0] == ["AVGO", "TSM"]
+          and "product_summary" in refresh_all_result,
+          str(refresh_all_batch_calls))
+    ingestor_source = (ROOT / "src" / "ingestor.py").read_text(encoding="utf-8")
+    check("Ingestion pipeline wires auto product summary + defer for batch",
+          "product_summary.generate_product_description(" in ingestor_source
+          and "product_summary.ingest_summaries_deferred()" in ingestor_source)
 
     # ----------------------------------------------- saved assumptions CRUD
     with tempfile.TemporaryDirectory() as tmp:

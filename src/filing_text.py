@@ -17,7 +17,7 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 
-MAX_NARRATIVE_CHARS = 14_000
+MAX_NARRATIVE_CHARS = 16_000
 ANNUAL_FORM_TYPES = ("10-K", "20-F")
 DEFAULT_DB_PATH = (
     Path(__file__).resolve().parents[1] / "data" / "stock_analysis.db"
@@ -335,9 +335,9 @@ def extract_clean_narrative(
     segment = extract_segment_footnote(cleaned)
     parts: list[str] = []
     if business:
-        parts.append(cap_narrative_text(business, 9_000))
+        parts.append(cap_narrative_text(business, 10_500))
     if segment:
-        parts.append(cap_narrative_text(segment, 5_000))
+        parts.append(cap_narrative_text(segment, 5_500))
     if not parts:
         parts = [cleaned]
     combined = "\n\n".join(parts)

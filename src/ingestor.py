@@ -55,6 +55,7 @@ from src.database import (
     get_connection, init_db, list_product_showcase, list_segment_kpis,
     upsert_product_showcase, upsert_revenue_segment, upsert_segment_kpi,
 )
+from src import product_summary
 
 ENGINE_VERSION = "step4-0.4.0"
 DEFAULT_SEC_IDENTITY = "StockAnalysisPlatform rig.ghostx@gmail.com"
@@ -2538,6 +2539,7 @@ def pipeline_registry_sec(ticker: str, force_refresh: bool = False) -> dict:
         "segments": 0,
         "auto_products": None,
         "auto_kpis": None,
+        "product_summary": None,
         "errors": [],
         "api": {},
     }
@@ -2737,6 +2739,19 @@ def pipeline_registry_sec(ticker: str, force_refresh: bool = False) -> dict:
         stats["auto_kpis"] = auto_populate_segment_kpis(ticker)
     except Exception as exc:
         stats["errors"].append(f"auto_kpis: {type(exc).__name__}: {exc}"[:300])
+    if not product_summary.ingest_summaries_deferred():
+        try:
+            stats["product_summary"] = product_summary.generate_product_description(
+                ticker,
+                force=(stats.get("gate") == "FORCE_REFRESH"),
+            )
+        except Exception as exc:
+            stats["product_summary"] = {
+                "ok": False, "error": f"{type(exc).__name__}: {exc}",
+            }
+            stats["errors"].append(
+                f"product_summary: {type(exc).__name__}: {exc}"[:300]
+            )
     return stats
 
 

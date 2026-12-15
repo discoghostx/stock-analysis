@@ -40,6 +40,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.calc_engine import (
     BDC_CAPITAL_MODEL_LABEL,
+    GEO_COUNTRY_ISO3,
     KPI_BACKLOG_LABEL,
     KPI_RPO_LABEL,
     RANKING_CRITERIA,
@@ -1598,6 +1599,15 @@ def ranking_frame(rows: list[dict], criterion: str) -> pd.DataFrame:
 def ingest_ticker(ticker: str, force_refresh: bool = False) -> tuple[dict, dict]:
     """Single-ticker unified refresh: SEC filings then market + dividends."""
     stats = pipeline_registry_sec(ticker, force_refresh=force_refresh)
+    if isinstance(stats, dict) and "product_summary" not in stats:
+        try:
+            stats["product_summary"] = product_summary.generate_product_description(
+                ticker, force=bool(force_refresh)
+            )
+        except Exception as exc:
+            stats["product_summary"] = {
+                "ok": False, "error": f"{type(exc).__name__}: {exc}",
+            }
     market = pipeline_market_daily([ticker])
     st.cache_data.clear()
     try:
@@ -1614,21 +1624,54 @@ def refresh_all_tickers(
     results: list[dict] = []
     errors: list[str] = []
     total = len(tickers)
-    for index, ticker in enumerate(tickers, start=1):
-        ticker = str(ticker).upper()
-        if progress_callback is not None:
-            progress_callback(index, total, ticker)
-        stats = pipeline_registry_sec(ticker, force_refresh=True)
-        market = pipeline_market_daily([ticker])
-        results.append({
-            "ticker": ticker,
-            "stats": stats,
-            "market": market,
-        })
-        for message in (stats or {}).get("errors", []) or []:
-            errors.append(f"{ticker}: {message}")
-        for message in (market or {}).get("errors", []) or []:
-            errors.append(f"{ticker}: {message}")
+    normalized_tickers = [str(ticker).upper() for ticker in tickers]
+    batch_summary = None
+    with product_summary.defer_ingest_summaries():
+        for index, ticker in enumerate(normalized_tickers, start=1):
+            if progress_callback is not None:
+                progress_callback(index, total, ticker)
+            stats = pipeline_registry_sec(ticker, force_refresh=True)
+            market = pipeline_market_daily([ticker])
+            results.append({
+                "ticker": ticker,
+                "stats": stats,
+                "market": market,
+            })
+            for message in (stats or {}).get("errors", []) or []:
+                errors.append(f"{ticker}: {message}")
+            for message in (market or {}).get("errors", []) or []:
+                errors.append(f"{ticker}: {message}")
+    try:
+        uncached_tickers: list[str] = []
+        conn = get_connection()
+        try:
+            for ticker in normalized_tickers:
+                meta = filing_text.get_latest_annual_filing_metadata(
+                    ticker, conn=conn
+                )
+                accession = str((meta or {}).get("accession_number") or "")
+                if accession and product_summary.load_cached_summary(
+                    ticker, accession
+                ) is not None:
+                    continue
+                uncached_tickers.append(ticker)
+        finally:
+            conn.close()
+        if uncached_tickers:
+            batch_summary = product_summary.summarize_tickers_batch(
+                uncached_tickers
+            )
+        else:
+            batch_summary = {
+                "ok": True, "processed": [], "skipped": list(normalized_tickers),
+                "errors": [],
+            }
+    except Exception as exc:
+        batch_summary = {
+            "ok": False, "processed": [], "skipped": [],
+            "errors": [f"{type(exc).__name__}: {exc}"],
+        }
+        errors.append(f"product_summary: {type(exc).__name__}: {exc}")
     st.cache_data.clear()
     try:
         cached_ai_preview_context.clear()
@@ -1638,6 +1681,7 @@ def refresh_all_tickers(
         "tickers": total,
         "results": results,
         "errors": errors,
+        "product_summary": batch_summary,
     }
 
 
@@ -4047,7 +4091,9 @@ def load_latest_annual_filing_metadata(ticker: str) -> dict | None:
 def _generate_product_description(ticker: str) -> dict:
     conn = get_connection()
     try:
-        return product_summary.generate_product_description(ticker, conn=conn)
+        return product_summary.generate_product_description(
+            ticker, conn=conn, force=True
+        )
     except Exception as exc:
         return {
             "ok": False, "error": "unexpected_error",
@@ -4119,7 +4165,7 @@ def render_product_descriptions(ticker: str) -> None:
         cached_record = product_summary.get_latest_cached_summary(ticker)
     if cached_record is not None:
         update_clicked = st.button(
-            "อัปเดตคำอธิบาย (Local AI)",
+            "สรุป/อัปเดตคำอธิบาย (Local AI)",
             key=f"product_desc_update_{ticker}",
             help="สร้างคำอธิบายสินค้า/บริการจากรายงาน 10-K / 20-F ใหม่ด้วย Local AI",
         )
@@ -4140,7 +4186,7 @@ def render_product_descriptions(ticker: str) -> None:
             _render_product_description_groups(cached_record)
         return
     generate_clicked = st.button(
-        "สรุปสินค้าจากรายงาน 10-K / 20-F (Local AI)",
+        "สรุป/อัปเดตคำอธิบาย (Local AI)",
         key=f"product_desc_generate_{ticker}",
         help="อ่าน Item 1 Business / Item 4 ของรายงานประจำปีและสรุปด้วย Local AI",
     )
@@ -4404,6 +4450,97 @@ def build_geographic_choropleth(map_data: list[dict]):
     return choropleth
 
 
+def build_geographical_revenue_map_data(data: dict) -> list[dict]:
+    """Map latest-FY country-level geographical revenue to ISO-3 polygons.
+
+    Skips Other/unallocated/elimination and broad-region rows; never raises.
+    """
+    mapped: list[dict] = []
+    seen_iso: set[str] = set()
+    for row in (data or {}).get("rows", []) or []:
+        name = str(row.get("segment_name") or row.get("region") or "").strip()
+        if not name:
+            continue
+        key = " ".join(name.lower().replace("&", "and").split())
+        if any(token in key for token in
+               ("other", "unallocated", "elimination", "consolidat")):
+            continue
+        iso3 = GEO_COUNTRY_ISO3.get(key)
+        if not iso3:
+            # Allow names like "United States (US)" -> normalize punctuation.
+            cleaned = re.sub(r"[^a-z0-9 ]+", " ", key)
+            cleaned = " ".join(cleaned.split())
+            iso3 = GEO_COUNTRY_ISO3.get(cleaned)
+        if not iso3 or iso3 in seen_iso:
+            continue
+        latest_revenue = row.get("latest_revenue_usd_millions")
+        latest_share = row.get("latest_share_pct")
+        if latest_revenue is None and latest_share is None:
+            continue
+        seen_iso.add(iso3)
+        mapped.append({
+            "iso3": iso3,
+            "country": name,
+            "country_name": name,
+            "sec_region_label": name,
+            "revenue": latest_revenue,
+            "revenue_usd_millions": latest_revenue,
+            "share_pct": latest_share,
+            "latest_share_pct": latest_share,
+        })
+    return mapped
+
+
+def build_geographical_revenue_choropleth(map_data: list[dict]):
+    """Natural-earth world choropleth for latest FY country revenue/share."""
+    mapped = [row for row in (map_data or []) if row.get("iso3")]
+    if not mapped:
+        return None
+    locations = [row["iso3"] for row in mapped]
+    shares = [
+        float(row["share_pct"]) if row.get("share_pct") is not None else 0.0
+        for row in mapped
+    ]
+    customdata = [
+        [
+            row.get("country") or row.get("sec_region_label") or row["iso3"],
+            (float(row["revenue"]) if row.get("revenue") is not None else 0.0),
+            (float(row["share_pct"]) if row.get("share_pct") is not None else 0.0),
+        ]
+        for row in mapped
+    ]
+    fig = go.Figure(go.Choropleth(
+        locations=locations,
+        z=shares,
+        customdata=customdata,
+        colorscale="Blues",
+        marker_line_width=0.4,
+        marker_line_color="rgba(15,23,42,0.35)",
+        colorbar=dict(title="Share (%)"),
+        hovertemplate=(
+            "Country: %{customdata[0]}<br>"
+            "Revenue ($M): %{customdata[1]:,.2f}<br>"
+            "Share (%): %{customdata[2]:.2f}%<extra></extra>"
+        ),
+    ))
+    fig.update_layout(
+        title="Geographical Revenue — Latest FY (USD Millions & Share)",
+        height=500,
+        margin=dict(t=40, b=20, l=10, r=10),
+        geo=dict(
+            projection=dict(type="natural earth"),
+            showframe=False,
+            bgcolor="rgba(0,0,0,0)",
+            landcolor="#1f2937",
+            oceancolor="rgba(0,0,0,0)",
+            showocean=False,
+            countrycolor="rgba(148,163,184,0.25)",
+        ),
+        paper_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
+
+
 def load_geographical_revenue(ticker: str, years: int = 5) -> dict:
     """Load annual geographical revenue breakdown (USD Millions, mix, YoY)."""
     conn = get_connection()
@@ -4425,6 +4562,20 @@ def render_geographical_revenue(ticker: str) -> None:
         return
     regions = [str(column) for column in values.columns]
     periods = [str(period) for period in values.index]
+
+    # 1) World Choropleth Map — latest FY country-level revenue/share.
+    map_data = build_geographical_revenue_map_data(data)
+    if map_data:
+        choropleth = build_geographical_revenue_choropleth(map_data)
+        if choropleth is not None:
+            st.plotly_chart(choropleth, use_container_width=True)
+    else:
+        st.caption(
+            "ไม่พบประเทศที่แมปบนแผนที่ได้ (ข้อมูลภูมิภาคเป็น broad regions หรือ Other) "
+            "— แสดงกราฟและตารางด้านล่างแทน"
+        )
+
+    # 2) Grouped Bar Chart — multi-year countries/regions including Other.
     colors = _dimension_bar_colors(regions)
     totals = values.sum(axis=1).replace(0, np.nan)
     shares = values.div(totals, axis=0) * 100.0
@@ -4467,6 +4618,7 @@ def render_geographical_revenue(ticker: str) -> None:
     )
     st.plotly_chart(fig, use_container_width=True)
 
+    # 3) Breakdown Table — historical annual USD Millions/mix/YoY.
     latest_period = str(data.get("latest_period") or periods[-1])
     table_rows = []
     for row in data.get("rows", []):

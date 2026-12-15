@@ -1,18 +1,23 @@
-"""Local-LLM product/segment descriptions from SEC annual filing narrative.
+"""Headless local-LLM product/segment summaries from SEC annual filing text.
 
-Queries the existing `revenue_segments` member names, detects a local
-LM Studio / Ollama OpenAI-compatible server without blocking, asks the model
-for strict JSON descriptions mapped to those exact categories, strips any
-``<think>...</think>`` reasoning, and caches results in a local JSON file
-(data/product_descriptions_cache.json) keyed by (ticker, accession_number).
+Queries the existing `revenue_segments` member names, starts LM Studio /
+Ollama headless when needed (no GUI required), loads the preferred model at
+9600 context / max GPU, asks for strict JSON mapped to exact category names,
+strips ``<think>...</think>`` blocks, caches to
+data/product_descriptions_cache.json keyed by (ticker, accession_number), and
+always cleans up VRAM/RAM/process resources in ``finally``.
 """
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import gc
 import json
 import os
 import re
 import sqlite3
+import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,18 +33,39 @@ DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "stock_analysis.db"
 
 LMSTUDIO_DEFAULT_BASE_URL = "http://localhost:1234/v1"
 OLLAMA_DEFAULT_BASE_URL = "http://localhost:11434"
-PREFERRED_LOCAL_MODELS = (
-    "qwen/qwen3.5-9b",
-    "google/gemma-4-12b-qat",
-)
+LOCAL_MODEL_PRIMARY = "qwen/qwen3.5-9b"
+LOCAL_MODEL_FALLBACK = "google/gemma-4-12b-qat"
+PREFERRED_LOCAL_MODELS = (LOCAL_MODEL_PRIMARY, LOCAL_MODEL_FALLBACK)
+LOCAL_CONTEXT_LENGTH = 9600
+LOCAL_MAX_TOKENS = 1500
+LOCAL_TEMPERATURE = 0.1
+OLLAMA_NUM_GPU = 999
+DEFAULT_MAX_TOKENS = LOCAL_MAX_TOKENS
 DETECT_TIMEOUT = 0.4
 GENERATE_TIMEOUT = 120.0
-DEFAULT_MAX_TOKENS = 2400
 OFFLINE_MESSAGE = (
-    "ไม่พบ LM Studio หรือ Ollama ที่กำลังทำงานในเครื่อง — "
-    "กรุณาเปิด LM Studio (http://localhost:1234/v1) หรือ "
-    "Ollama (http://localhost:11434) ก่อนกดสรุป"
+    "ไม่พบ LM Studio หรือ Ollama ที่กำลังทำงาน/ติดตั้งในเครื่อง — "
+    "กรุณาติดตั้ง LM Studio CLI (lms) หรือ Ollama เพื่อสรุปด้วย Local AI "
+    "(ข้อมูล SEC และหน้านี้ยังทำงานได้ตามปกติ)"
 )
+
+_INGEST_SUMMARY_DEFERRED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ingest_summary_deferred", default=False
+)
+
+
+@contextlib.contextmanager
+def defer_ingest_summaries():
+    """Defer per-ticker auto summaries (used by Refresh All batch)."""
+    token = _INGEST_SUMMARY_DEFERRED.set(True)
+    try:
+        yield
+    finally:
+        _INGEST_SUMMARY_DEFERRED.reset(token)
+
+
+def ingest_summaries_deferred() -> bool:
+    return bool(_INGEST_SUMMARY_DEFERRED.get())
 
 
 def get_cache_path(path: str | Path | None = None) -> Path:
@@ -196,7 +222,6 @@ def _is_heavy_model(entry: dict) -> bool:
     size_gb = _model_size_gb(entry)
     if size_gb is not None and size_gb > 30.0:
         return True
-    # Parameter-count heuristic from model name (e.g. 70b, 32b, 235b).
     for match in re.finditer(r"(\d+(?:\.\d+)?)\s*b(?:[-_/]|$)", model_id.lower()):
         try:
             if float(match.group(1)) > 30.0:
@@ -212,8 +237,6 @@ def _entry_is_loaded(entry: dict) -> bool:
     state = str(entry.get("state") or entry.get("status") or "").lower()
     if "loaded" in state or "ready" in state:
         return True
-    # Ollama `/api/tags` lists installed models; running state may appear in
-    # `details` or not at all. Do not penalize missing state.
     return False
 
 
@@ -255,13 +278,32 @@ def _fetch_models(
     return []
 
 
+def _http_json(url: str, timeout: float) -> Any:
+    try:
+        response = requests.get(url, timeout=timeout)
+        if hasattr(response, "raise_for_status"):
+            response.raise_for_status()
+        return response.json()
+    except Exception:
+        return None
+
+
+def _probe_models(provider: str, base_url: str, timeout: float) -> tuple[bool, list[dict]]:
+    """Return (server_http_reachable, model_entries)."""
+    for url in _models_urls(provider, base_url):
+        payload = _http_json(url, timeout)
+        if payload is not None:
+            entries = _extract_model_entries(payload)
+            return True, entries
+    return False, []
+
+
 def detect_local_llm(timeout: float = DETECT_TIMEOUT) -> dict | None:
     """Return active local LLM server + preferred model, or None offline."""
     candidates = [
         ("lmstudio", os.environ.get("LMSTUDIO_BASE_URL") or LMSTUDIO_DEFAULT_BASE_URL),
         ("ollama", os.environ.get("OLLAMA_BASE_URL") or OLLAMA_DEFAULT_BASE_URL),
     ]
-    # Preserve order but avoid duplicate base URLs.
     seen: set[str] = set()
     for provider, base_url in candidates:
         normalized = _normalize_base(base_url)
@@ -282,6 +324,246 @@ def detect_local_llm(timeout: float = DETECT_TIMEOUT) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
+# Headless lifecycle & guaranteed cleanup
+# ---------------------------------------------------------------------------
+
+def _no_window_flags() -> int:
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0)
+
+
+def _run_process(args: list[str], timeout: float = 30.0):
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+        "creationflags": _no_window_flags(),
+    }
+    try:
+        return subprocess.run(args, **kwargs)
+    except TypeError:
+        kwargs.pop("creationflags", None)
+        return subprocess.run(args, **kwargs)
+
+
+def _run_lms(command_args: list[str], timeout: float = 30.0) -> bool:
+    """Run `lms ...` silently; False on missing CLI/error/timeout."""
+    args = ["lms", *command_args]
+    try:
+        result = _run_process(args, timeout=timeout)
+        return getattr(result, "returncode", 0) == 0
+    except Exception:
+        return False
+
+
+def _popen_headless(args: list[str], timeout: float = 20.0):
+    kwargs: dict[str, Any] = {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "creationflags": _no_window_flags(),
+    }
+    try:
+        return subprocess.Popen(args, **kwargs)
+    except TypeError:
+        kwargs.pop("creationflags", None)
+        return subprocess.Popen(args, **kwargs)
+
+
+def _candidate_models(available_ids: list[str], preferred_model: str | None = None) -> list[str]:
+    available = [str(model) for model in available_ids if model]
+    available_lower = {model.lower(): model for model in available}
+    candidates: list[str] = []
+
+    def _add(model: str | None) -> None:
+        if model and model not in candidates:
+            candidates.append(model)
+
+    if preferred_model:
+        _add(preferred_model)
+    for preferred in PREFERRED_LOCAL_MODELS:
+        if not available:
+            _add(preferred)
+        elif preferred.lower() in available_lower:
+            _add(available_lower[preferred.lower()])
+    for model in available:
+        _add(model)
+    if not candidates:
+        for preferred in PREFERRED_LOCAL_MODELS:
+            _add(preferred)
+    return candidates
+
+
+def _prepare_headless_session(
+    preferred_model: str | None = None,
+    timeout: float = DETECT_TIMEOUT,
+) -> dict:
+    """Start headless LM Studio (or Ollama) and load preferred model.
+
+    Returns a session dict; never raises. Callers MUST pass it to
+    ``_cleanup_headless_session`` in a finally block.
+    """
+    lm_base = _normalize_base(
+        os.environ.get("LMSTUDIO_BASE_URL") or LMSTUDIO_DEFAULT_BASE_URL
+    )
+    ollama_base = _normalize_base(
+        os.environ.get("OLLAMA_BASE_URL") or OLLAMA_DEFAULT_BASE_URL
+    )
+    session: dict[str, Any] = {
+        "provider": "lmstudio",
+        "base_url": lm_base,
+        "ollama_base_url": ollama_base,
+        "model": None,
+        "max_tokens": LOCAL_MAX_TOKENS,
+        "temperature": LOCAL_TEMPERATURE,
+        "context_length": LOCAL_CONTEXT_LENGTH,
+        "started_by_app": False,
+        "lms_started_by_app": False,
+        "lms_attempted": True,
+        "lms_available": True,
+        "ollama_started": False,
+        "ollama_process": None,
+        "ready": False,
+        "started_commands": [],
+    }
+    try:
+        reachable, entries = _probe_models("lmstudio", lm_base, timeout)
+        available = [entry["id"] for entry in entries]
+        candidates = _candidate_models(available, preferred_model)
+        if reachable and available:
+            # Server already running with loaded models: use preferred model
+            # directly (do not start/load); cleanup still unloads in finally.
+            session.update({
+                "provider": "lmstudio",
+                "base_url": lm_base,
+                "model": candidates[0] if candidates else available[0],
+                "lms_available": False,
+                "ready": True,
+            })
+            return session
+        if not reachable:
+            if _run_lms(["server", "start"], timeout=30.0):
+                session["lms_started_by_app"] = True
+                session["started_by_app"] = True
+                session["started_commands"].append(["lms", "server", "start"])
+            else:
+                session["lms_available"] = False
+        loaded_model = None
+        if session["lms_available"]:
+            for model in candidates:
+                if _run_lms([
+                    "load", model, "--gpu", "max",
+                    "--context-length", str(LOCAL_CONTEXT_LENGTH), "-y",
+                ], timeout=120.0):
+                    loaded_model = model
+                    session["started_commands"].append([
+                        "lms", "load", model, "--gpu", "max",
+                        "--context-length", str(LOCAL_CONTEXT_LENGTH), "-y",
+                    ])
+                    break
+        if loaded_model:
+            session.update({
+                "provider": "lmstudio",
+                "base_url": lm_base,
+                "model": loaded_model,
+                "ready": True,
+            })
+            return session
+
+        # Fallback: headless Ollama server.
+        ollama_reachable, ollama_entries = _probe_models(
+            "ollama", ollama_base, timeout
+        )
+        if not ollama_reachable:
+            try:
+                process = _popen_headless(["ollama", "serve"])
+                session["ollama_process"] = process
+                session["ollama_started"] = True
+                session["started_by_app"] = True
+                session["started_commands"].append(["ollama", "serve"])
+                # Brief wait for the local endpoint (non-blocking on failure).
+                for _ in range(4):
+                    time.sleep(0.15)
+                    ollama_reachable, ollama_entries = _probe_models(
+                        "ollama", ollama_base, timeout
+                    )
+                    if ollama_reachable:
+                        break
+            except Exception:
+                ollama_reachable = False
+                ollama_entries = []
+        if not ollama_entries and ollama_reachable:
+            ollama_entries = _fetch_models("ollama", ollama_base, timeout)
+        if ollama_reachable:
+            ollama_available = [entry["id"] for entry in ollama_entries]
+            ollama_candidates = _candidate_models(ollama_available, preferred_model)
+            session.update({
+                "provider": "ollama",
+                "base_url": ollama_base,
+                "model": ollama_candidates[0],
+                "ready": True,
+            })
+        return session
+    except Exception:
+        return session
+
+
+def _unload_ollama_model(base_url: str, model: str | None) -> None:
+    base = _normalize_base(base_url)
+    if not base:
+        return
+    endpoints = [f"{base}/api/generate"]
+    if base.endswith("/v1"):
+        root = base[:-3]
+        endpoints = [f"{root}/api/generate", f"{base}/generate"]
+    for url in endpoints:
+        try:
+            requests.post(url, json={"model": model or "", "keep_alive": 0},
+                          timeout=2.0)
+            return
+        except Exception:
+            continue
+
+
+def _cleanup_headless_session(session: dict | None) -> None:
+    """Always unload models/stop app-started server and collect GC."""
+    session = session or {}
+    try:
+        if session.get("lms_attempted"):
+            try:
+                _run_lms(["unload", "--all"], timeout=30.0)
+            except Exception:
+                pass
+            if session.get("lms_started_by_app"):
+                try:
+                    _run_lms(["server", "stop"], timeout=30.0)
+                except Exception:
+                    pass
+        if session.get("provider") == "ollama" or session.get("ollama_started"):
+            try:
+                _unload_ollama_model(
+                    session.get("base_url") or session.get("ollama_base_url") or "",
+                    session.get("model"),
+                )
+            except Exception:
+                pass
+            process = session.get("ollama_process")
+            if session.get("ollama_started") and process is not None:
+                try:
+                    process.terminate()
+                    if hasattr(process, "wait"):
+                        process.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+    finally:
+        try:
+            gc.collect()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # Prompt / response parsing
 # ---------------------------------------------------------------------------
 
@@ -289,7 +571,6 @@ def strip_think_tags(text: str | None) -> str:
     text = str(text or "")
     text = re.sub(r"<think\b[^>]*>.*?</think\s*>", "", text,
                   flags=re.IGNORECASE | re.DOTALL)
-    # Tolerate an unclosed leading think block.
     text = re.sub(r"<think\b[^>]*>.*", "", text,
                   flags=re.IGNORECASE | re.DOTALL)
     text = re.sub(r"</?think\b[^>]*>", "", text, flags=re.IGNORECASE)
@@ -346,7 +627,6 @@ def parse_summary_json(
         parsed = None
     if not isinstance(parsed, dict):
         return {}
-    # Accept a nested {"PRODUCT_SERVICE": {...}, "SEGMENT": {...}} shape too.
     flat: dict[str, Any] = {}
     for value in parsed.values():
         if isinstance(value, dict):
@@ -377,7 +657,6 @@ def parse_summary_json(
                                 bullets.append(item[key].strip())
                                 break
             if bullets:
-                # 3–5 concise bullets; never fabricate missing content.
                 dim_result[name] = bullets[:5]
         if dim_result:
             result[dimension] = dim_result
@@ -392,9 +671,16 @@ def _chat_completions_url(base_url: str) -> str:
     base = _normalize_base(base_url)
     if base.endswith("/v1"):
         return f"{base}/chat/completions"
-    if base.rstrip("/").endswith(":11434"):
-        return f"{base}/v1/chat/completions"
     return f"{base}/v1/chat/completions"
+
+
+def _ollama_chat_url(base_url: str) -> str:
+    base = _normalize_base(base_url)
+    if base.endswith("/v1"):
+        base = base[:-3]
+    if base.endswith("/api/chat"):
+        return base
+    return f"{base}/api/chat"
 
 
 def call_local_llm(
@@ -402,31 +688,58 @@ def call_local_llm(
     base_url: str,
     model: str,
     timeout: float = GENERATE_TIMEOUT,
-    max_tokens: int = DEFAULT_MAX_TOKENS,
+    max_tokens: int = LOCAL_MAX_TOKENS,
+    provider: str = "lmstudio",
 ) -> str:
-    """Call local OpenAI-compatible chat completions endpoint."""
-    url = _chat_completions_url(base_url)
-    payload = {
-        "model": model,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "ตอบเป็น JSON object ภาษาไทยเท่านั้น ตามรายการ key ที่ผู้ใช้ระบุ "
-                    "และห้ามแต่งตัวเลขทางการเงิน"
-                ),
+    """Call local OpenAI-compatible or Ollama chat endpoint."""
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "ตอบเป็น JSON object ภาษาไทยเท่านั้น ตามรายการ key ที่ผู้ใช้ระบุ "
+                "และห้ามแต่งตัวเลขทางการเงิน"
+            ),
+        },
+        {"role": "user", "content": prompt},
+    ]
+    provider = str(provider or "lmstudio").lower()
+    if provider == "ollama":
+        url = _ollama_chat_url(base_url)
+        payload = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            "think": False,
+            "keep_alive": 0,
+            "options": {
+                "temperature": LOCAL_TEMPERATURE,
+                "num_ctx": LOCAL_CONTEXT_LENGTH,
+                "num_gpu": OLLAMA_NUM_GPU,
+                "num_predict": max_tokens,
             },
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0.2,
-        "max_tokens": max_tokens,
-        "stream": False,
-    }
+        }
+    else:
+        url = _chat_completions_url(base_url)
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": LOCAL_TEMPERATURE,
+            "max_tokens": max_tokens,
+            "stream": False,
+            "think": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
     response = requests.post(url, json=payload, timeout=timeout)
     if hasattr(response, "raise_for_status"):
         response.raise_for_status()
     data = response.json()
     if isinstance(data, dict):
+        message = data.get("message")
+        if isinstance(message, dict):
+            content = message.get("content")
+            if content is None:
+                content = data.get("response")
+            return str(content or "")
         choices = data.get("choices") or []
         if choices:
             first = choices[0] or {}
@@ -532,33 +845,33 @@ get_cached_summary = load_cached_summary
 save_summary = save_cached_summary
 
 
-def summarize_filing_products(
+def _summarize_with_llm_info(
     ticker: str,
     narrative_text: str,
     categories: dict[str, list[str]],
     *,
     accession_number: str,
-    filing_date: str | None = None,
-    form_type: str = "10-K",
-    cache_path: str | Path | None = None,
-    llm_info: dict | None = None,
-    timeout: float = GENERATE_TIMEOUT,
+    filing_date: str | None,
+    form_type: str,
+    cache_path: str | Path | None,
+    llm_info: dict,
+    timeout: float,
 ) -> dict:
-    """Summarize narrative with local LLM and persist JSON cache (no raise)."""
     ticker = str(ticker or "").strip().upper()
     if not narrative_text or not str(narrative_text).strip():
         return {"ok": False, "error": "empty_filing_text",
                 "message": "ไม่สามารถดึงข้อความรายงานประจำปีได้"}
-    info = llm_info if llm_info is not None else detect_local_llm()
-    if not info:
-        return {"ok": False, "error": "offline", "message": OFFLINE_MESSAGE}
     prompt = build_product_summary_prompt(
         ticker, str(narrative_text), categories, form_type=form_type
     )
     try:
         raw_response = call_local_llm(
-            prompt, info.get("base_url", ""), info.get("model", ""),
+            prompt,
+            llm_info.get("base_url", ""),
+            llm_info.get("model", ""),
             timeout=timeout,
+            max_tokens=int(llm_info.get("max_tokens") or LOCAL_MAX_TOKENS),
+            provider=llm_info.get("provider", "lmstudio"),
         )
     except Exception as exc:
         return {
@@ -577,11 +890,75 @@ def summarize_filing_products(
         ticker, accession_number, summaries,
         filing_date=filing_date,
         form_type=form_type,
-        model=info.get("model"),
+        model=llm_info.get("model"),
         categories=categories,
         path=cache_path,
     )
-    return {"ok": True, "record": record, "model": info.get("model")}
+    return {"ok": True, "record": record, "model": llm_info.get("model"),
+            "provider": llm_info.get("provider")}
+
+
+def summarize_filing_products(
+    ticker: str,
+    narrative_text: str,
+    categories: dict[str, list[str]],
+    *,
+    accession_number: str,
+    filing_date: str | None = None,
+    form_type: str = "10-K",
+    cache_path: str | Path | None = None,
+    llm_info: dict | None = None,
+    timeout: float = GENERATE_TIMEOUT,
+    preferred_model: str | None = None,
+) -> dict:
+    """Summarize narrative with local LLM and persist JSON cache (no raise).
+
+    If ``llm_info`` is omitted, starts a headless local server/model and always
+    performs explicit unload/stop + gc.collect cleanup in ``finally``.
+    """
+    if llm_info is not None:
+        provider = str(llm_info.get("provider") or "lmstudio").lower()
+        session = {
+            "provider": provider,
+            "base_url": llm_info.get("base_url"),
+            "ollama_base_url": llm_info.get("base_url"),
+            "model": llm_info.get("model"),
+            "lms_attempted": provider != "ollama",
+            "lms_started_by_app": False,
+            "ollama_started": False,
+            "ollama_process": None,
+        }
+        try:
+            return _summarize_with_llm_info(
+                ticker, narrative_text, categories,
+                accession_number=accession_number,
+                filing_date=filing_date,
+                form_type=form_type,
+                cache_path=cache_path,
+                llm_info=llm_info,
+                timeout=timeout,
+            )
+        finally:
+            _cleanup_headless_session(session)
+    session: dict[str, Any] = {}
+    try:
+        session = _prepare_headless_session(preferred_model=preferred_model)
+        if not session.get("ready"):
+            return {"ok": False, "error": "offline", "message": OFFLINE_MESSAGE}
+        return _summarize_with_llm_info(
+            ticker, narrative_text, categories,
+            accession_number=accession_number,
+            filing_date=filing_date,
+            form_type=form_type,
+            cache_path=cache_path,
+            llm_info=session,
+            timeout=timeout,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": "headless_failed",
+                "message": f"สรุปรายละเอียดสินค้าไม่สำเร็จ: {exc}"}
+    finally:
+        _cleanup_headless_session(session)
 
 
 def generate_product_description(
@@ -591,8 +968,10 @@ def generate_product_description(
     filing: dict | None = None,
     llm_info: dict | None = None,
     timeout: float = GENERATE_TIMEOUT,
+    force: bool = True,
+    preferred_model: str | None = None,
 ) -> dict:
-    """Fetch latest annual filing, summarize and cache product descriptions."""
+    """Fetch latest annual filing, summarize headless and cache descriptions."""
     ticker = str(ticker or "").strip().upper()
     categories = get_revenue_segment_categories(ticker, conn=conn)
     if not any(categories.values()):
@@ -600,27 +979,180 @@ def generate_product_description(
             "ok": False, "error": "no_categories",
             "message": "ไม่พบรายชื่อ Product / Service หรือ Business Segments ในฐานข้อมูล",
         }
+    if not force and filing is None:
+        meta = filing_text.get_latest_annual_filing_metadata(ticker, conn=conn)
+        accession = str((meta or {}).get("accession_number") or "")
+        if accession:
+            cached = load_cached_summary(ticker, accession, path=cache_path)
+            if cached is not None:
+                return {"ok": True, "record": cached, "cached": True,
+                        "model": cached.get("model")}
+    if llm_info is not None:
+        try:
+            filing_data = filing if filing is not None else filing_text.fetch_latest_annual_filing(
+                ticker, conn=conn
+            )
+        except Exception as exc:
+            return {"ok": False, "error": "filing_fetch_failed",
+                    "message": f"ไม่สามารถดึงรายงานประจำปีได้: {exc}"}
+        return summarize_filing_products(
+            ticker,
+            filing_data.get("narrative_text") or filing_data.get("text") or "",
+            categories,
+            accession_number=str(filing_data.get("accession_number") or ""),
+            filing_date=filing_data.get("filing_date"),
+            form_type=filing_data.get("form_type") or "10-K",
+            cache_path=cache_path,
+            llm_info=llm_info,
+            timeout=timeout,
+        )
+    session: dict[str, Any] = {}
     try:
-        filing_data = filing if filing is not None else filing_text.fetch_latest_annual_filing(
-            ticker, conn=conn
+        session = _prepare_headless_session(preferred_model=preferred_model)
+        if not session.get("ready"):
+            return {"ok": False, "error": "offline", "message": OFFLINE_MESSAGE}
+        try:
+            filing_data = filing if filing is not None else filing_text.fetch_latest_annual_filing(
+                ticker, conn=conn
+            )
+        except Exception as exc:
+            return {"ok": False, "error": "filing_fetch_failed",
+                    "message": f"ไม่สามารถดึงรายงานประจำปีได้: {exc}"}
+        return _summarize_with_llm_info(
+            ticker,
+            filing_data.get("narrative_text") or filing_data.get("text") or "",
+            categories,
+            accession_number=str(filing_data.get("accession_number") or ""),
+            filing_date=filing_data.get("filing_date"),
+            form_type=filing_data.get("form_type") or "10-K",
+            cache_path=cache_path,
+            llm_info=session,
+            timeout=timeout,
         )
     except Exception as exc:
-        return {
-            "ok": False, "error": "filing_fetch_failed",
-            "message": f"ไม่สามารถดึงรายงานประจำปีได้: {exc}",
-        }
-    return summarize_filing_products(
-        ticker,
-        filing_data.get("narrative_text") or filing_data.get("text") or "",
-        categories,
-        accession_number=str(filing_data.get("accession_number") or ""),
-        filing_date=filing_data.get("filing_date"),
-        form_type=filing_data.get("form_type") or "10-K",
-        cache_path=cache_path,
-        llm_info=llm_info,
-        timeout=timeout,
-    )
+        return {"ok": False, "error": "headless_failed",
+                "message": f"สรุปรายละเอียดสินค้าไม่สำเร็จ: {exc}"}
+    finally:
+        _cleanup_headless_session(session)
 
 
 generate_and_cache_product_summary = generate_product_description
 summarize_products = generate_product_description
+
+
+def summarize_tickers_batch(
+    tickers: list[str] | tuple[str, ...],
+    conn: sqlite3.Connection | None = None,
+    cache_path: str | Path | None = None,
+    timeout: float = GENERATE_TIMEOUT,
+    force: bool = False,
+    preferred_model: str | None = None,
+) -> dict:
+    """Load model once, summarize uncached tickers sequentially, cleanup once.
+
+    Only tickers whose latest 10-K/20-F accession_number is missing from the
+    JSON cache are processed; already-cached filings are skipped.
+    """
+    result: dict[str, Any] = {
+        "ok": True,
+        "processed": [],
+        "skipped": [],
+        "no_metadata": [],
+        "results": {},
+        "errors": [],
+    }
+    normalized_tickers: list[str] = []
+    for raw in tickers or []:
+        ticker = str(raw or "").strip().upper()
+        if ticker and ticker not in normalized_tickers:
+            normalized_tickers.append(ticker)
+    if not normalized_tickers:
+        return result
+    owns = False
+    local_conn = conn
+    try:
+        if local_conn is None:
+            local_conn, owns = _connect(None)
+        pending: list[tuple[str, dict]] = []
+        for ticker in normalized_tickers:
+            meta = filing_text.get_latest_annual_filing_metadata(
+                ticker, conn=local_conn
+            )
+            if not meta or not meta.get("accession_number"):
+                result["no_metadata"].append(ticker)
+                continue
+            accession = str(meta.get("accession_number"))
+            cached = load_cached_summary(ticker, accession, path=cache_path)
+            if cached is not None and not force:
+                result["skipped"].append(ticker)
+                continue
+            pending.append((ticker, meta))
+        if not pending:
+            return result
+        session: dict[str, Any] = {}
+        try:
+            session = _prepare_headless_session(preferred_model=preferred_model)
+            if not session.get("ready"):
+                result["ok"] = False
+                result["error"] = "offline"
+                result["message"] = OFFLINE_MESSAGE
+                return result
+            for ticker, meta in pending:
+                try:
+                    categories = get_revenue_segment_categories(
+                        ticker, conn=local_conn
+                    )
+                    if not any(categories.values()):
+                        result["results"][ticker] = {
+                            "ok": False, "error": "no_categories",
+                        }
+                        result["errors"].append(f"{ticker}: no categories")
+                        continue
+                    filing_data = filing_text.fetch_latest_annual_filing(
+                        ticker, conn=local_conn
+                    )
+                    accession = str(
+                        filing_data.get("accession_number")
+                        or meta.get("accession_number") or ""
+                    )
+                    item_result = _summarize_with_llm_info(
+                        ticker,
+                        filing_data.get("narrative_text")
+                        or filing_data.get("text") or "",
+                        categories,
+                        accession_number=accession,
+                        filing_date=(
+                            filing_data.get("filing_date")
+                            or meta.get("filed_date")
+                        ),
+                        form_type=(
+                            filing_data.get("form_type")
+                            or meta.get("form_type") or "10-K"
+                        ),
+                        cache_path=cache_path,
+                        llm_info=session,
+                        timeout=timeout,
+                    )
+                    result["results"][ticker] = item_result
+                    if item_result.get("ok"):
+                        result["processed"].append(ticker)
+                    else:
+                        result["errors"].append(
+                            f"{ticker}: {item_result.get('message') or item_result.get('error')}"
+                        )
+                except Exception as exc:
+                    result["results"][ticker] = {
+                        "ok": False, "error": "batch_item_failed",
+                        "message": str(exc),
+                    }
+                    result["errors"].append(f"{ticker}: {exc}")
+            return result
+        finally:
+            _cleanup_headless_session(session)
+    except Exception as exc:
+        result["ok"] = False
+        result["errors"].append(str(exc))
+        return result
+    finally:
+        if owns and local_conn is not None:
+            local_conn.close()
