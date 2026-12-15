@@ -3870,6 +3870,178 @@ def backfill_market_dividends(tickers: Iterable[str] | None = None) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _filing_period_keys(filing) -> list[str]:
+    """Extract comparable filing period keys from an edgartools filing."""
+    keys: list[str] = []
+    for attribute in ("period_of_report", "period_end_date", "period_end",
+                      "report_date"):
+        value = getattr(filing, attribute, None)
+        if callable(value):
+            try:
+                value = value()
+            except Exception:
+                value = None
+        if value is None:
+            continue
+        parsed = _as_date(value)
+        if parsed is not None:
+            keys.append("end:" + parsed.isoformat())
+            break
+    for fiscal_year_attr, fiscal_period_attr in (
+        ("fiscal_year", "fiscal_period"),
+    ):
+        fy = getattr(filing, fiscal_year_attr, None)
+        fp = getattr(filing, fiscal_period_attr, None)
+        if callable(fy):
+            try:
+                fy = fy()
+            except Exception:
+                fy = None
+        if callable(fp):
+            try:
+                fp = fp()
+            except Exception:
+                fp = None
+        if fy is not None and fp:
+            keys.append(f"fp:{fy}:{str(fp).upper()}")
+    return keys
+
+
+def check_new_filing_periods(
+    db_path: str | Path | None = None,
+    tickers: Sequence[str] | None = None,
+    latest_per_form: int = 5,
+) -> dict:
+    """Scan companies for SEC filing periods not yet stored in sec_filings.
+
+    Returns tickers_with_updates (only tickers having a new period/accession)
+    and tickers_without_updates so callers can refresh only changed tickers.
+    """
+    _ensure_identity()
+    path = Path(db_path) if db_path is not None else Path(DEFAULT_DB_PATH)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        if tickers is None:
+            try:
+                rows = conn.execute(
+                    "SELECT ticker FROM companies ORDER BY ticker"
+                ).fetchall()
+            except Exception:
+                rows = []
+            tickers = [str(row[0]) for row in rows if row[0]]
+        else:
+            tickers = [str(ticker).upper() for ticker in tickers if str(ticker).strip()]
+        existing_accessions: dict[str, set[str]] = {}
+        existing_periods: dict[str, set[str]] = {}
+        try:
+            filing_columns = {
+                str(row[1]) for row in conn.execute("PRAGMA table_info(sec_filings)")
+            }
+            selected = ["ticker", "accession_number"]
+            for optional in ("period_end_date", "fiscal_year", "fiscal_period"):
+                if optional in filing_columns:
+                    selected.append(optional)
+            for raw in conn.execute(
+                f"SELECT {', '.join(selected)} FROM sec_filings"
+            ).fetchall():
+                ticker_key = str(raw["ticker"] or "").upper()
+                accession = str(raw["accession_number"] or "").strip()
+                if accession:
+                    existing_accessions.setdefault(ticker_key, set()).add(accession)
+                if "period_end_date" in filing_columns:
+                    end_value = raw["period_end_date"]
+                    end_date = _as_date(end_value) if end_value is not None else None
+                    if end_date is not None:
+                        existing_periods.setdefault(ticker_key, set()).add(
+                            "end:" + end_date.isoformat()
+                        )
+                if ("fiscal_year" in filing_columns
+                        and "fiscal_period" in filing_columns):
+                    fy = raw["fiscal_year"]
+                    fp = raw["fiscal_period"]
+                    if fy is not None and fp:
+                        existing_periods.setdefault(ticker_key, set()).add(
+                            f"fp:{fy}:{str(fp).upper()}"
+                        )
+        except Exception:
+            existing_accessions = {}
+            existing_periods = {}
+    finally:
+        conn.close()
+
+    updates: list[dict] = []
+    tickers_with_updates: list[str] = []
+    tickers_without_updates: list[str] = []
+    errors: list[str] = []
+    checked = 0
+    seen_accessions: set[str] = set()
+    for ticker in tickers:
+        ticker_has_update = False
+        try:
+            company = EdgarCompany(ticker)
+        except Exception as exc:
+            errors.append(f"{ticker}: {type(exc).__name__}")
+            tickers_without_updates.append(ticker)
+            continue
+        known_accessions = existing_accessions.get(ticker, set())
+        known_periods = existing_periods.get(ticker, set())
+        for form in ("10-K", "10-Q", "20-F", "6-K"):
+            try:
+                filings = list(company.get_filings(form=form))[:latest_per_form]
+            except Exception as exc:
+                errors.append(f"{ticker} {form}: {type(exc).__name__}")
+                continue
+            for filing in filings:
+                accession = str(
+                    getattr(filing, "accession_no", None)
+                    or getattr(filing, "accession_number", None)
+                    or ""
+                ).strip()
+                period_keys = _filing_period_keys(filing)
+                checked += 1
+                is_new = False
+                if period_keys:
+                    if any(key not in known_periods for key in period_keys):
+                        is_new = True
+                elif accession and accession not in known_accessions:
+                    is_new = True
+                if not is_new and not period_keys and not accession:
+                    continue
+                if is_new:
+                    ticker_has_update = True
+                    unique_key = f"{ticker}:{accession}:{form}:{'|'.join(period_keys)}"
+                    if unique_key not in seen_accessions:
+                        seen_accessions.add(unique_key)
+                        updates.append({
+                            "ticker": ticker,
+                            "form": str(getattr(filing, "form", None) or form),
+                            "filing_date": str(
+                                getattr(filing, "filing_date", None) or ""
+                            ),
+                            "accession": accession,
+                            "period_keys": period_keys,
+                        })
+            try:
+                time.sleep(SEC_DOC_DELAY_SECONDS)
+            except Exception:
+                pass
+        if ticker_has_update:
+            tickers_with_updates.append(ticker)
+        else:
+            tickers_without_updates.append(ticker)
+    return {
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "tickers": list(tickers),
+        "checked": checked,
+        "updates": updates,
+        "tickers_with_updates": tickers_with_updates,
+        "tickers_without_updates": tickers_without_updates,
+        "has_updates": bool(updates),
+        "errors": errors,
+    }
+
+
 def check_sec_updates(
     db_path: str | Path | None = None,
     tickers: Sequence[str] | None = None,

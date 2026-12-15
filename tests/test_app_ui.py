@@ -40,6 +40,7 @@ os.environ.setdefault("STOCK_APP_SKIP_PRICE_CHART", "1")
 os.environ.setdefault("STOCK_APP_SKIP_YAHOO_SNAPSHOT", "1")
 os.environ.setdefault("STOCK_APP_SKIP_PRICE_HISTORY", "1")
 os.environ.setdefault("STOCK_APP_SKIP_NEWS", "1")
+os.environ.setdefault("STOCK_APP_SKIP_MACRO_REFRESH", "1")
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -3579,9 +3580,12 @@ def main() -> int:
               at.selectbox[0].value == "3M"
               and list(at.multiselect[0].value) == ["EMA 20", "EMA 50", "EMA 200"],
               f"{at.selectbox[0].value}/{list(at.multiselect[0].value)}")
-        check("render Market Overview: มี ranking table", len(at.dataframe) >= 1)
-        check("Market Overview: มีปุ่ม Refresh Macro",
-              any("Refresh Macro" in item.label for item in at.button),
+        check("Market Overview: ไม่มี ranking table (ย้ายไป Stock Analysis empty state)",
+              len(at.dataframe) == 0, str(len(at.dataframe)))
+        check("Market Overview: ไม่มีปุ่ม Refresh Macro / Check Updates (auto-refresh แทน)",
+              not any("Refresh Macro" in item.label for item in at.button)
+              and not any("Check Updates" in item.label or "เช็กงบใหม่จาก SEC" in item.label
+                          for item in at.button),
               str([item.label for item in at.button]))
         check("sidebar: เมนู 3 หน้าตามลำดับ",
               list(at.sidebar.radio[0].options) ==
@@ -3594,7 +3598,7 @@ def main() -> int:
               at.selectbox[0].value == "เลือกหุ้น", str(at.selectbox[0].value))
         app_source = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
         check("แถบควบคุมบนสุด: columns vertical_alignment=bottom",
-              'st.columns([2, 2, 1, 1], vertical_alignment="bottom")' in app_source)
+              'st.columns([2, 2, 1], vertical_alignment="bottom")' in app_source)
         check("หัวบริษัท: Logo 60px rounded + ชื่อ 1.9-2.1rem bold + compact metadata strip",
               "width:60px;height:60px" in app_source
               and "border-radius:14px" in app_source
@@ -3638,13 +3642,34 @@ def main() -> int:
               any("กรุณาเลือกหุ้นจากรายการด้านบน" in item.value for item in at.info),
               str([item.value for item in at.info]))
         refresh_button = next((item for item in at.button if item.label == "Refresh SEC"), None)
-        check("Stock Analysis เริ่มต้น: Refresh SEC enabled + confirm all checkbox",
+        check("Stock Analysis เริ่มต้น: Refresh SEC enabled ใต้ Ticker ใน DB + ไม่มี confirm checkbox",
               refresh_button is not None
               and not bool(getattr(refresh_button, "disabled", False))
-              and any("ยืนยัน Refresh ทุก ticker ใน companies" in str(getattr(item, "label", ""))
-                      for item in at.checkbox),
+              and not any("ยืนยัน Refresh ทุก ticker ใน companies" in str(getattr(item, "label", ""))
+                          for item in at.checkbox)
+              and app_source.index('top_columns[0].selectbox(')
+                  < app_source.index('top_columns[0].button(')
+              and "top_columns[3].button" not in app_source
+              and app_source.index('top_columns[0].button(')
+                  < app_source.index('top_columns[2].button('),
               str((getattr(refresh_button, "disabled", None),
                    [getattr(item, "label", "") for item in at.checkbox])))
+        check("Stock Analysis เริ่มต้น: ranking Top 10 อยู่ใต้ข้อความ empty-state",
+              "Stock Ranking — Top 10" in " ".join(
+                  str(getattr(item, "value", "")) for item in at.subheader)
+              and len(at.dataframe) >= 1
+              and any("กรุณาเลือกหุ้นจากรายการด้านบน" in str(item.value)
+                      for item in at.info),
+              str(([getattr(item, "value", "") for item in at.subheader],
+                   [item.value[:80] for item in at.info])))
+        _empty_src_idx = app_source.index(
+            "กรุณาเลือกหุ้นจากรายการด้านบน หรือพิมพ์ Ticker ใหม่แล้วกด"
+        )
+        check("Stock Analysis source: ranking call immediately below empty-state st.info",
+              app_source.index("render_stock_ranking_top10()", _empty_src_idx)
+              - _empty_src_idx < 400
+              and "render_stock_ranking_top10()" in app_source[_empty_src_idx:_empty_src_idx + 450],
+              app_source[_empty_src_idx:_empty_src_idx + 450])
         calls = []
         original_sec_pipeline = app.pipeline_registry_sec
         original_market_pipeline = app.pipeline_market_daily
@@ -3678,25 +3703,29 @@ def main() -> int:
               ],
               str(all_calls))
         app_source_refresh = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
-        check("Refresh unified: single button, no separate Yahoo/Market buttons",
+        check("Refresh unified: single stock refresh button + no separate Yahoo/Market buttons",
               "Refresh SEC" in app_source_refresh
               and "Refresh Yahoo" not in app_source_refresh
               and "Refresh Market" not in app_source_refresh
               and "def refresh_all_tickers" in app_source_refresh
-              and "elif add_clicked or refresh_clicked:" in app_source_refresh,
+              and "elif add_clicked:" in app_source_refresh
+              and "อัปเดตข้อมูลหุ้นนี้ (Refresh SEC)" in app_source_refresh,
               "refresh button wiring")
         render_refresh_source = app_source_refresh[
             app_source_refresh.index("def render_stock_analysis"):
         ]
-        check("Refresh: no SEC/Market network calls outside button block",
-              render_refresh_source.index("if refresh_clicked and not selected and not new_ticker:")
-              < render_refresh_source.index("elif add_clicked or refresh_clicked:")
-              < render_refresh_source.index("ingest_ticker(")
-              and render_refresh_source.count("ingest_ticker(") == 1,
-              "refresh block order")
+        check("Refresh: all-DB smart scan uses new-filing filter; single-stock force refresh separate",
+              "smart_refresh_all_new_filings(" in render_refresh_source
+              and "ingest_ticker(target, force_refresh=False)" in render_refresh_source
+              and "ingest_ticker(ticker, force_refresh=True)" in render_refresh_source
+              and "check_sec_updates(" not in app_source_refresh,
+              "refresh block wiring")
 
         at.selectbox[0].set_value("AVGO").run()
         check("เลือก AVGO แล้วแสดงผลครบ", len(at.exception) == 0, str(list(at.exception)))
+        check("Selected stock view: มีปุ่ม refresh เฉพาะหุ้นนี้",
+              any(item.label == "อัปเดตข้อมูลหุ้นนี้ (Refresh SEC)" for item in at.button),
+              str([item.label for item in at.button]))
         avgo_markdown_early = " ".join(str(item.value) for item in at.markdown)
         avgo_caption_early = " ".join(str(item.value) for item in at.caption)
         avgo_metric_labels = [item.label for item in at.metric]
@@ -5503,6 +5532,137 @@ def main() -> int:
           and "Other Countries (Unallocated)" not in geo_ui_map_locations
           and any("Other Countries (Unallocated)" in text for text in geo_ui_cap),
           str((geo_ui_table_map, geo_ui_bar_names, geo_ui_map_locations, geo_ui_cap)))
+
+    macro_state = {}
+    macro_calls = []
+    with (
+        mock.patch.dict(os.environ, {"STOCK_APP_SKIP_MACRO_REFRESH": "0"}),
+        mock.patch.object(
+            app, "backfill_macro_history",
+            side_effect=lambda *a, **k: (
+                macro_calls.append((a, k))
+                or {"rows": 5, "missing": [], "errors": []}
+            ),
+        ),
+        mock.patch.object(app.st, "spinner", side_effect=lambda *a, **k: mock.MagicMock()),
+        mock.patch.object(app.st, "cache_data", mock.MagicMock()),
+    ):
+        macro_first = app.auto_refresh_macro_indicators_once(macro_state)
+        macro_second = app.auto_refresh_macro_indicators_once(macro_state)
+    check("Macro auto-refresh: once per session (no manual Refresh Macro button)",
+          len(macro_calls) == 1
+          and macro_first is not None
+          and macro_second is None
+          and bool(macro_state.get("macro_auto_refreshed_once"))
+          and "Refresh Macro" not in app_source
+          and "อัปเดตข้อมูล Macro (Refresh Macro)" not in app_source,
+          str((macro_calls, macro_state)))
+    check("Macro auto-refresh: called on app entry + Market Overview; Check Updates removed",
+          "auto_refresh_macro_indicators_once()" in app_source[
+              app_source.index("def main("):app_source.index("if __name__")
+          ]
+          and "auto_refresh_macro_indicators_once()" in app_source[
+              app_source.index("def render_market_overview("):
+              app_source.index("def render_market_overview(") + 500
+          ]
+          and "เช็กงบใหม่จาก SEC (Check Updates)" not in app_source
+          and "check_sec_updates(" not in app_source,
+          "auto macro / check update wiring")
+    # Smart all-DB Refresh SEC: scan new filing periods and refresh changed only.
+    with tempfile.TemporaryDirectory() as tmp:
+        scan_db = Path(tmp) / "scan.db"
+        ingestor.init_db(scan_db)
+        scan_conn = ingestor.get_connection(scan_db)
+        try:
+            scan_conn.execute(
+                "INSERT INTO companies(ticker, cik, company_name, security_type, reporting_currency)"
+                " VALUES ('AAA','0000000001','Alpha','US','USD'),"
+                " ('BBB','0000000002','Beta','US','USD')"
+            )
+            scan_conn.execute(
+                "INSERT INTO sec_filings(ticker, accession_number, form_type,"
+                " filed_date, period_end_date, source_url, parse_status)"
+                " VALUES ('AAA','acc-aaa-old','10-Q','2025-10-01','2025-09-30','u','parsed'),"
+                " ('BBB','acc-bbb-old','10-Q','2025-10-01','2025-09-30','u','parsed')"
+            )
+            scan_conn.commit()
+        finally:
+            scan_conn.close()
+        class ScanFiling:
+            def __init__(self, accession, form, period_end):
+                self.accession_no = accession
+                self.form = form
+                self.filing_date = "2026-12-01"
+                self.period_of_report = period_end
+        class ScanCompany:
+            def __init__(self, ticker):
+                self.ticker = ticker
+            def get_filings(self, form=None):
+                if self.ticker == "AAA":
+                    return [
+                        ScanFiling("acc-aaa-old", form, "2025-09-30"),
+                        ScanFiling("acc-aaa-new", form, "2025-12-31"),
+                    ]
+                return [ScanFiling("acc-bbb-old", form, "2025-09-30")]
+        orig_scan_company = ingestor.EdgarCompany
+        orig_scan_sleep = ingestor.time.sleep
+        ingestor.EdgarCompany = lambda ticker: ScanCompany(ticker)
+        ingestor.time.sleep = lambda _seconds: None
+        try:
+            scan_result = ingestor.check_new_filing_periods(
+                db_path=scan_db, latest_per_form=5
+            )
+        finally:
+            ingestor.EdgarCompany = orig_scan_company
+            ingestor.time.sleep = orig_scan_sleep
+        check("Refresh SEC smart scan: all companies, update only tickers with new filing periods",
+              scan_result["tickers"] == ["AAA", "BBB"]
+              and scan_result["tickers_with_updates"] == ["AAA"]
+              and scan_result["tickers_without_updates"] == ["BBB"]
+              and all(item["ticker"] == "AAA" for item in scan_result["updates"])
+              and any("2025-12-31" in item.get("period_keys", []) or
+                      "end:2025-12-31" in item.get("period_keys", [])
+                      for item in scan_result["updates"]),
+              str(scan_result))
+        smart_refresh_calls = []
+        fake_scan_payload = {
+            "checked_at": "2026-12-15T00:00:00Z",
+            "tickers": ["AAA", "BBB"], "checked": 4, "updates": [
+                {"ticker": "AAA", "form": "10-Q", "filing_date": "2026-12-01",
+                 "accession": "acc-aaa-new", "period_keys": ["end:2025-12-31"]},
+            ],
+            "tickers_with_updates": ["AAA"],
+            "tickers_without_updates": ["BBB"],
+            "has_updates": True, "errors": [],
+        }
+        with (
+            mock.patch.object(app.ingestor, "check_new_filing_periods",
+                              return_value=fake_scan_payload),
+            mock.patch.object(
+                app, "refresh_all_tickers",
+                side_effect=lambda tickers, progress_callback=None: (
+                    smart_refresh_calls.append(list(tickers))
+                    or {"tickers": len(tickers), "results": [],
+                        "errors": [], "product_summary": None}
+                ),
+            ),
+        ):
+            smart_result = app.smart_refresh_all_new_filings()
+        check("Refresh SEC smart refresh: updates changed ticker only, skips unchanged",
+              smart_refresh_calls == [["AAA"]]
+              and smart_result.get("updated") == ["AAA"]
+              and smart_result.get("skipped") == ["BBB"]
+              and smart_result.get("tickers") == 2,
+              str((smart_refresh_calls, smart_result)))
+    check("Single-stock refresh button label defined in selected-stock view",
+          "อัปเดตข้อมูลหุ้นนี้ (Refresh SEC)" in app_source
+          and app_source.index("if not selected:") < app_source.index(
+              "อัปเดตข้อมูลหุ้นนี้ (Refresh SEC)"
+          )
+          and "ingest_ticker(ticker, force_refresh=True)" in app_source[
+              app_source.index("อัปเดตข้อมูลหุ้นนี้ (Refresh SEC)"):
+          ],
+          "single-stock refresh wiring")
 
     print("\n=== RESULT ===")
     if failures:

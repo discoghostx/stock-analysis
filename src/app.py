@@ -108,7 +108,6 @@ from src.database import (  # noqa: E402
 )
 from src.ingestor import (  # noqa: E402
     backfill_macro_history,
-    check_sec_updates,
     pipeline_market_daily,
     pipeline_registry_sec,
 )
@@ -1690,6 +1689,43 @@ def refresh_all_tickers(
     }
 
 
+def smart_refresh_all_new_filings(
+    progress_callback=None, db_path=None
+) -> dict:
+    """Scan all companies for new SEC filing periods and refresh changed only."""
+    scan = ingestor.check_new_filing_periods(db_path=db_path)
+    new_tickers = list(scan.get("tickers_with_updates") or [])
+    skipped = list(scan.get("tickers_without_updates") or [])
+    errors = list(scan.get("errors") or [])
+    if not new_tickers:
+        try:
+            st.cache_data.clear()
+        except Exception:
+            pass
+        return {
+            "tickers": len(scan.get("tickers") or []),
+            "updated": [],
+            "skipped": skipped,
+            "results": [],
+            "errors": errors,
+            "scan": scan,
+            "product_summary": {
+                "ok": True, "processed": [], "skipped": skipped, "errors": [],
+            },
+        }
+    result = refresh_all_tickers(new_tickers, progress_callback=progress_callback)
+    result["scan"] = scan
+    result["tickers"] = len(scan.get("tickers") or [])
+    result["updated"] = new_tickers
+    result["updated_count"] = len(new_tickers)
+    result["skipped"] = skipped
+    result["errors"] = errors + list(result.get("errors") or [])
+    return result
+
+
+smart_refresh_all_tickers = smart_refresh_all_new_filings
+
+
 # ---------------------------------------------------------------------------
 # Page 1 — Market Overview
 # ---------------------------------------------------------------------------
@@ -1961,47 +1997,44 @@ def render_macro_history() -> None:
             )
 
 
-def render_market_overview() -> None:
-    st.title("Market Overview")
-    st.caption("ค่า macro/market ล่าสุดจากตาราง macro_rates (yfinance/FRED)")
+MACRO_AUTO_REFRESH_FLAG = "macro_auto_refreshed_once"
 
-    if st.button("อัปเดตข้อมูล Macro (Refresh Macro)", key="refresh_macro"):
-        with st.spinner("กำลังดึงข้อมูล Macro ย้อนหลัง 1 ปี..."):
+
+def auto_refresh_macro_indicators_once(state=None) -> dict | None:
+    """Refresh macro_rates automatically once per user session (on app open)."""
+    target_state = st.session_state if state is None else state
+    try:
+        if target_state.get(MACRO_AUTO_REFRESH_FLAG):
+            return None
+        target_state[MACRO_AUTO_REFRESH_FLAG] = True
+    except Exception:
+        return None
+    if os.environ.get("STOCK_APP_SKIP_MACRO_REFRESH") == "1":
+        return None
+    stats: dict
+    try:
+        with st.spinner("กำลังอัปเดตข้อมูล Macro อัตโนมัติ..."):
             stats = backfill_macro_history()
+    except Exception as exc:
+        stats = {
+            "rows": 0, "missing": [],
+            "errors": [f"{type(exc).__name__}: {exc}"],
+        }
+    try:
         st.cache_data.clear()
-        if stats.get("errors"):
-            st.error("อัปเดต Macro ไม่สำเร็จ: " + " · ".join(stats["errors"][:2]))
-        else:
-            st.success(f"อัปเดต Macro แล้ว {stats.get('rows', 0):,} แถว")
-            if stats.get("missing"):
-                st.caption("ไม่พบข้อมูล: " + ", ".join(stats["missing"]))
+    except Exception:
+        pass
+    return stats
 
-    latest = load_latest_macro()
-    render_macro_cards(latest)
-    render_sentiment_gauges(latest)
-    render_macro_history()
 
-    if st.button("เช็กงบใหม่จาก SEC (Check Updates)", key="check_sec_updates"):
-        with st.spinner("กำลังตรวจ metadata เอกสารล่าสุดจาก SEC..."):
-            st.session_state["sec_updates"] = check_sec_updates(DEFAULT_DB_PATH)
-    update_payload = st.session_state.get("sec_updates")
-    if update_payload:
-        updates = update_payload.get("updates") or []
-        if updates:
-            st.warning("พบเอกสารใหม่:")
-            for item in updates:
-                st.write(f"• {item['ticker']} — {item['form']} ({item['filing_date']})")
-        else:
-            st.success("งบการเงินทุกบริษัทเป็นปัจจุบันแล้ว")
-        if update_payload.get("errors"):
-            st.caption("ตรวจไม่สำเร็จบางรายการ: " + " · ".join(update_payload["errors"][:3]))
-
+def render_stock_ranking_top10() -> None:
     st.subheader("Stock Ranking — Top 10")
     criterion = st.selectbox(
         "เรียงลำดับตาม",
         options=list(RANKING_LABELS),
         format_func=lambda key: RANKING_LABELS[key],
         index=0,
+        key="ranking_top10_criterion",
     )
     rows = cached_rank(criterion)
     if not rows:
@@ -2009,6 +2042,17 @@ def render_market_overview() -> None:
         return
     st.dataframe(ranking_frame(rows[:10], criterion), hide_index=True)
     st.caption("แสดง 10 อันดับแรก — ดูอันดับทั้งหมดได้ที่เมนู **Stock Ranking**")
+
+
+def render_market_overview() -> None:
+    st.title("Market Overview")
+    st.caption("ค่า macro/market ล่าสุดจากตาราง macro_rates (yfinance/FRED)")
+    auto_refresh_macro_indicators_once()
+
+    latest = load_latest_macro()
+    render_macro_cards(latest)
+    render_sentiment_gauges(latest)
+    render_macro_history()
 
 
 RANKING_SORT_FIELDS = {
@@ -8530,7 +8574,7 @@ def render_stock_analysis() -> None:
     else:
         default_index = 0
 
-    top_columns = st.columns([2, 2, 1, 1], vertical_alignment="bottom")
+    top_columns = st.columns([2, 2, 1], vertical_alignment="bottom")
     selected_raw = top_columns[0].selectbox(
         "Ticker ใน DB", select_options, index=default_index, key="ticker_select"
     )
@@ -8540,72 +8584,64 @@ def render_stock_analysis() -> None:
     else:
         st.session_state.pop("ui_ticker", None)
 
-    new_ticker = top_columns[1].text_input("หรือพิมพ์ Ticker ใหม่ (เช่น AAPL)", value="").strip().upper()
-
-    add_clicked = top_columns[2].button("เพิ่ม / โหลด", type="primary", use_container_width=True)
-    refresh_clicked = top_columns[3].button(
-        "Refresh SEC", use_container_width=True,
-        help="อัปเดต SEC filings + canonical + ราคาตลาด + ประวัติปันผล Yahoo 10 ปี",
+    refresh_clicked = top_columns[0].button(
+        "Refresh SEC", key="refresh_sec_all_tickers",
+        use_container_width=True,
+        help="ตรวจ SEC EDGAR หา filing period ใหม่ของทุก ticker ใน companies "
+             "แล้วอัปเดตเฉพาะ ticker ที่มีเอกสารใหม่ (ข้าม ticker ที่ไม่มี filing ใหม่)",
     )
 
-    refresh_all_confirmed = False
-    if not selected and not new_ticker:
-        refresh_all_confirmed = st.checkbox(
-            "ยืนยัน Refresh ทุก ticker ใน companies (SEC + Yahoo) — อาจใช้เวลาหลายนาที",
-            key="confirm_refresh_all",
-        )
+    new_ticker = top_columns[1].text_input("หรือพิมพ์ Ticker ใหม่ (เช่น AAPL)", value="").strip().upper()
+    add_clicked = top_columns[2].button("เพิ่ม / โหลด", type="primary", use_container_width=True)
 
     if st.session_state.get("ui_message"):
         st.success(st.session_state.pop("ui_message"))
 
-    if refresh_clicked and not selected and not new_ticker:
-        if not refresh_all_confirmed:
-            st.warning(
-                "กรุณาติ๊กยืนยัน Refresh ทุก ticker ใน companies ก่อนกด Refresh SEC "
-                "(SEC + Yahoo จะทำงานกับทุก ticker)"
-            )
-        else:
-            all_tickers = [item["ticker"] for item in companies]
-            if not all_tickers:
-                st.error("ไม่พบ ticker ใน companies")
-            else:
-                with st.status(
-                    f"กำลัง Refresh ทั้งหมด {len(all_tickers)} ticker "
-                    "(SEC + Yahoo Market/Dividends)...",
-                    expanded=True,
-                ) as status:
-                    def _progress(index: int, total: int, ticker: str) -> None:
-                        st.write(f"[{index}/{total}] {ticker}: SEC + Market/Dividends")
-
-                    all_result = refresh_all_tickers(
-                        all_tickers, progress_callback=_progress
-                    )
-                    status.update(
-                        label=f"Refresh ทั้งหมด {all_result['tickers']} ticker เสร็จแล้ว",
-                        state="complete",
-                        expanded=False,
-                    )
-                if all_result["errors"]:
-                    st.warning(
-                        "Refresh all errors: "
-                        + "; ".join(all_result["errors"][:5])
-                    )
-                st.session_state["ui_message"] = (
-                    f"Refresh all: {all_result['tickers']} tickers · "
-                    f"errors={len(all_result['errors'])} · SEC + Yahoo Market/Dividends"
+    if refresh_clicked:
+        with st.status(
+            "กำลังตรวจสอบ filing ใหม่จาก SEC สำหรับทุก ticker ใน companies...",
+            expanded=True,
+        ) as status:
+            def _progress(index: int, total: int, ticker: str) -> None:
+                st.write(
+                    f"[{index}/{total}] {ticker}: พบ filing ใหม่ — "
+                    "กำลังอัปเดต SEC + Market/Dividends"
                 )
-                st.rerun()
-    elif add_clicked or refresh_clicked:
+
+            smart_result = smart_refresh_all_new_filings(
+                progress_callback=_progress
+            )
+            updated_tickers = list(smart_result.get("updated") or [])
+            skipped_tickers = list(smart_result.get("skipped") or [])
+            status.update(
+                label=(
+                    f"ตรวจสอบ SEC เสร็จแล้ว — อัปเดต {len(updated_tickers)} ticker · "
+                    f"ข้าม {len(skipped_tickers)} ticker"
+                ),
+                state="complete",
+                expanded=False,
+            )
+        if smart_result.get("errors"):
+            st.warning(
+                "Refresh SEC errors: "
+                + "; ".join(str(item) for item in smart_result["errors"][:5])
+            )
+        st.session_state["ui_message"] = (
+            f"Refresh SEC: ตรวจ {smart_result.get('tickers', 0)} ticker · "
+            f"พบใหม่ {len(updated_tickers)} ({', '.join(updated_tickers) or '-'}) · "
+            f"ข้าม {len(skipped_tickers)} ticker"
+        )
+        st.rerun()
+    elif add_clicked:
         target = new_ticker or selected
         if not target:
             st.error("กรุณาเลือกหรือพิมพ์ ticker")
         else:
-            force = bool(refresh_clicked)
             with st.status(
                 "กำลังดึงงบการเงินย้อนหลัง 10 ปีและข้อมูลตลาด...", expanded=True
             ) as status:
-                st.write(f"Ticker: {target} · force_refresh={force}")
-                stats, market = ingest_ticker(target, force_refresh=force)
+                st.write(f"Ticker: {target} · force_refresh=False")
+                stats, market = ingest_ticker(target, force_refresh=False)
                 status.update(
                     label=f"ดึงข้อมูล {target} เสร็จแล้ว",
                     state="complete",
@@ -8619,14 +8655,6 @@ def render_stock_analysis() -> None:
                 f"market rows={market.get('rows')} · "
                 f"dividend rows={market.get('dividend_rows', 0)}"
             )
-            if force and st.session_state.get("sec_updates"):
-                payload = st.session_state["sec_updates"]
-                payload["updates"] = [
-                    item for item in payload.get("updates", [])
-                    if item.get("ticker") != target
-                ]
-                payload["has_updates"] = bool(payload["updates"])
-                st.session_state["sec_updates"] = payload
             st.session_state["ui_ticker"] = target
             st.session_state["pending_ticker"] = target
             st.rerun()
@@ -8636,6 +8664,7 @@ def render_stock_analysis() -> None:
             "กรุณาเลือกหุ้นจากรายการด้านบน หรือพิมพ์ Ticker ใหม่แล้วกด "
             "เพิ่ม / โหลด เพื่อเริ่มการวิเคราะห์"
         )
+        render_stock_ranking_top10()
         return
 
     ticker = selected
@@ -8643,6 +8672,34 @@ def render_stock_analysis() -> None:
     if badges is None:
         st.error("ไม่พบข้อมูลบริษัทใน DB")
         return
+
+    single_refresh_clicked = st.button(
+        "อัปเดตข้อมูลหุ้นนี้ (Refresh SEC)",
+        key=f"single_refresh_sec_{ticker}",
+        help="บังคับดึงและ parse ข้อมูล SEC ใหม่เฉพาะหุ้นที่กำลังดูอยู่",
+        use_container_width=False,
+    )
+    if single_refresh_clicked:
+        with st.status(
+            f"กำลัง Refresh SEC เฉพาะ {ticker}...", expanded=True
+        ) as status:
+            stats, market = ingest_ticker(ticker, force_refresh=True)
+            status.update(
+                label=f"Refresh SEC {ticker} เสร็จแล้ว",
+                state="complete",
+                expanded=False,
+            )
+        if stats.get("errors"):
+            st.warning(f"{ticker}: {stats['errors'][:2]}")
+        st.session_state["ui_message"] = (
+            f"Single refresh {ticker}: {stats.get('gate')} · "
+            f"filings={stats.get('filings')} · canonical={stats.get('canonical_rows')} · "
+            f"metrics={stats.get('metrics')} · market rows={market.get('rows')} · "
+            f"dividend rows={market.get('dividend_rows', 0)}"
+        )
+        st.session_state["ui_ticker"] = ticker
+        st.session_state["pending_ticker"] = ticker
+        st.rerun()
 
     (tab_overview, tab_financials, tab_revenue, tab_valuation,
      tab_news, tab_ai, tab_export_pdf) = st.tabs(
@@ -8761,20 +8818,6 @@ def render_stock_analysis() -> None:
                     "เนื่องจาก 6-K รายไตรมาสไม่มีข้อมูล EPS/กระแสเงินสด"
                 )
 
-            update_payload = st.session_state.get("sec_updates") or {}
-            ticker_updates = [
-                item for item in update_payload.get("updates", [])
-                if item.get("ticker") == ticker
-            ]
-            if ticker_updates:
-                details = " · ".join(
-                    f"{item['form']} {item['filing_date']}" for item in ticker_updates
-                )
-                st.warning(
-                    f"พบเอกสารใหม่บน SEC สำหรับ {ticker}: {details} — "
-                    "กด Refresh SEC เพื่ออัปเดตงบการเงิน"
-                )
-
             snapshot = get_market_snapshot_for_display(ticker)
             render_market_snapshot(snapshot)
             render_price_chart(ticker)
@@ -8854,6 +8897,7 @@ def render_stock_analysis() -> None:
 def main() -> None:
     st.set_page_config(page_title="Stock Analysis Platform", layout="wide")
     init_db()
+    auto_refresh_macro_indicators_once()
     st.sidebar.title("Stock Analysis")
     page = st.sidebar.radio(
         "Navigation", ["Market Overview", "Stock Analysis", "Stock Ranking"]
