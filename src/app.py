@@ -1998,16 +1998,64 @@ def render_macro_history() -> None:
             )
 
 
-MARKET_TICKER_SPECS = (
-    ("S&P Futures", "ES=F", "GSPC"),
-    ("Dow Futures", "YM=F", None),
-    ("Nasdaq Futures", "NQ=F", "IXIC"),
-    ("Russell 2000 Futures", "RTY=F", None),
-    ("10-Yr Bond", "^TNX", "DGS10"),
-    ("VIX", "^VIX", "VIX"),
-    ("Gold", "GC=F", "GOLD"),
-    ("Bitcoin", "BTC-USD", "BTC"),
-    ("AAA Corporate Yield", "AAA", "AAA"),
+MARKET_TICKER_GROUPS = (
+    {
+        "key": "US",
+        "title": "US Markets",
+        "specs": (
+            ("S&P Futures", "ES=F", "GSPC"),
+            ("Dow Futures", "YM=F", None),
+            ("Nasdaq Futures", "NQ=F", "IXIC"),
+            ("Russell 2000 Futures", "RTY=F", None),
+            ("10-Yr Bond", "^TNX", "DGS10"),
+            ("VIX", "^VIX", "VIX"),
+            ("Bitcoin", "BTC-USD", "BTC"),
+            ("AAA Corporate Yield", "AAA", "AAA"),
+        ),
+    },
+    {
+        "key": "EU",
+        "title": "Europe Markets (EU)",
+        "specs": (
+            ("FTSE 100", "^FTSE", None),
+            ("CAC 40", "^FCHI", None),
+            ("DAX", "^GDAXI", None),
+            ("Euronext 100", "^N100", None),
+            ("EURO STOXX 50", "^STOXX50E", None),
+            ("EUR/USD", "EURUSD=X", None),
+            ("GBP/USD", "GBPUSD=X", None),
+        ),
+    },
+    {
+        "key": "ASIA",
+        "title": "Asia Markets (ASIA)",
+        "specs": (
+            ("Nikkei 225", "^N225", None),
+            ("Hang Seng", "^HSI", None),
+            ("Shanghai Composite", "000001.SS", None),
+            ("KOSPI", "^KS11", None),
+            ("TAIEX", "^TWII", None),
+            ("SET Index", "^SET.BK", None),
+            ("USD/JPY", "JPY=X", None),
+        ),
+    },
+    {
+        "key": "COMMODITIES",
+        "title": "Commodities",
+        "specs": (
+            ("Crude Oil WTI", "CL=F", None),
+            ("Brent Crude Oil", "BZ=F", None),
+            ("Gold", "GC=F", "GOLD"),
+            ("Silver", "SI=F", None),
+            ("Copper", "HG=F", None),
+            ("Natural Gas", "NG=F", None),
+            ("Platinum", "PL=F", None),
+        ),
+    },
+)
+MARKET_TICKER_GROUPS_ALIAS = MARKET_TICKER_GROUPS
+MARKET_TICKER_SPECS = tuple(
+    spec for group in MARKET_TICKER_GROUPS for spec in group["specs"]
 )
 MARKET_TICKER_CACHE_TTL_SECONDS = 3600
 MARKET_TICKER_COLORS = {
@@ -2242,55 +2290,92 @@ def _build_aaa_market_ticker_item(latest_macro: dict | None = None) -> dict:
     }
 
 
-def _build_market_ticker_strip_items(allow_network: bool = True) -> list[dict]:
-    result_items: list[dict] = []
+def _build_market_ticker_groups(allow_network: bool = True) -> list[dict]:
     latest_macro: dict | None = None
-    for name, symbol, macro_code in MARKET_TICKER_SPECS:
-        if symbol == "AAA" or name == "AAA Corporate Yield":
-            if latest_macro is None:
-                try:
-                    latest_macro = load_latest_macro()
-                except Exception:
-                    latest_macro = {}
-            item = _build_aaa_market_ticker_item(latest_macro or {})
-        else:
-            item = None
-            if allow_network:
-                try:
-                    item = _fetch_market_ticker_from_yfinance(symbol)
-                except Exception:
-                    item = None
-            if item is None or item.get("latest") is None:
+    result_groups: list[dict] = []
+    for group in MARKET_TICKER_GROUPS:
+        items: list[dict] = []
+        for name, symbol, macro_code in group["specs"]:
+            if symbol == "AAA" or name == "AAA Corporate Yield":
                 if latest_macro is None:
                     try:
                         latest_macro = load_latest_macro()
                     except Exception:
                         latest_macro = {}
-                item = _fallback_market_ticker_item(name, symbol, macro_code, latest_macro or {})
-        item["name"] = name
-        item["symbol"] = symbol
-        result_items.append(item)
-    return result_items
+                item = _build_aaa_market_ticker_item(latest_macro or {})
+            else:
+                item = None
+                if allow_network:
+                    try:
+                        item = _fetch_market_ticker_from_yfinance(symbol)
+                    except Exception:
+                        item = None
+                if item is None or item.get("latest") is None:
+                    if latest_macro is None:
+                        try:
+                            latest_macro = load_latest_macro()
+                        except Exception:
+                            latest_macro = {}
+                    item = _fallback_market_ticker_item(name, symbol, macro_code, latest_macro or {})
+                    if item.get("latest") is None:
+                        item["series"] = []
+                        item["flat_baseline"] = True
+            item["name"] = name
+            item["symbol"] = symbol
+            items.append(item)
+        result_groups.append({
+            "key": group["key"],
+            "title": group["title"],
+            "items": items,
+        })
+    return result_groups
+
+
+def _build_market_ticker_strip_items(allow_network: bool = True) -> list[dict]:
+    groups = _build_market_ticker_groups(allow_network=allow_network)
+    return [item for group in groups for item in group["items"]]
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def _load_market_ticker_strip_cached(allow_network: bool = True) -> list[dict]:
-    return _build_market_ticker_strip_items(allow_network=allow_network)
+def _load_market_ticker_groups_cached(allow_network: bool = True) -> list[dict]:
+    return _build_market_ticker_groups(allow_network=allow_network)
+
+
+_load_market_ticker_strip_cached = _load_market_ticker_groups_cached
+
+
+def load_market_ticker_groups(allow_network: bool | None = None) -> list[dict]:
+    """Load all 4 stacked market groups with 1-hour TTL cache + fallbacks."""
+    if allow_network is None:
+        allow_network = os.environ.get("STOCK_APP_SKIP_MARKET_TICKER_STRIP") != "1"
+    cached = _load_market_ticker_groups_cached(bool(allow_network))
+    return [
+        {
+            "key": group["key"],
+            "title": group["title"],
+            "items": [dict(item) for item in group["items"]],
+        }
+        for group in cached
+    ]
 
 
 def load_market_ticker_strip(allow_network: bool | None = None) -> list[dict]:
-    """Load 8 market ticker cards with 1-hour TTL cache + SQLite fallback."""
-    if allow_network is None:
-        allow_network = os.environ.get("STOCK_APP_SKIP_MARKET_TICKER_STRIP") != "1"
-    cached = _load_market_ticker_strip_cached(bool(allow_network))
-    return [dict(item) for item in cached]
+    """Backward-compatible flat list of all market ticker items across groups."""
+    groups = load_market_ticker_groups(allow_network=allow_network)
+    return [dict(item) for group in groups for item in group["items"]]
 
 
-setattr(load_market_ticker_strip, "clear", _load_market_ticker_strip_cached.clear)
+setattr(load_market_ticker_groups, "clear", _load_market_ticker_groups_cached.clear)
+setattr(load_market_ticker_strip, "clear", _load_market_ticker_groups_cached.clear)
 
 
 def _market_ticker_decimals(symbol: str, name: str = "") -> int:
-    return 4 if symbol == "^TNX" or name == "10-Yr Bond" else 2
+    fx_symbols = {"EURUSD=X", "GBPUSD=X", "JPY=X"}
+    fx_names = {"EUR/USD", "GBP/USD", "USD/JPY"}
+    if (symbol == "^TNX" or name == "10-Yr Bond"
+            or symbol in fx_symbols or name in fx_names):
+        return 4
+    return 2
 
 
 def _build_market_sparkline_svg(item: dict, index: int,
@@ -2405,54 +2490,118 @@ def _build_market_sparkline_svg(item: dict, index: int,
     )
 
 
-def build_market_ticker_strip_html(items: list[dict]) -> str:
-    card_html: list[str] = []
-    for index, item in enumerate(items):
-        name = str(item.get("name") or item.get("symbol") or "Market")
-        symbol = str(item.get("symbol") or "")
-        decimals = _market_ticker_decimals(symbol, name)
-        latest = _coerce_float(item.get("latest"))
-        change = _coerce_float(item.get("change"))
-        change_pct = _coerce_float(item.get("change_pct"))
-        is_percent = (
-            bool(item.get("is_percent"))
-            or symbol == "AAA" or name == "AAA Corporate Yield"
-        )
-        if latest is None:
-            price_text = "--"
-        elif is_percent:
-            price_text = f"{latest:.2f}%"
+def _normalize_market_ticker_groups(data) -> list[dict]:
+    if data is None:
+        groups = load_market_ticker_groups()
+        return [
+            {"key": g["key"], "title": g["title"], "items": list(g["items"])}
+            for g in groups
+        ]
+    if isinstance(data, dict):
+        data = [data]
+    if not data:
+        return []
+    first = data[0]
+    if isinstance(first, dict) and isinstance(first.get("items"), list):
+        return [
+            {
+                "key": str(group.get("key") or ""),
+                "title": str(group.get("title") or group.get("key") or "Market"),
+                "items": list(group.get("items") or []),
+            }
+            for group in data if isinstance(group, dict)
+        ]
+    flat_items = [item for item in data if isinstance(item, dict)]
+    by_symbol = {
+        str(item.get("symbol") or "").strip().upper(): item for item in flat_items
+    }
+    by_name = {
+        str(item.get("name") or "").strip(): item for item in flat_items
+    }
+    normalized_groups: list[dict] = []
+    for group in MARKET_TICKER_GROUPS:
+        items: list[dict] = []
+        for name, symbol, macro_code in group["specs"]:
+            item = by_symbol.get(symbol.upper()) or by_name.get(name)
+            if item is None:
+                item = _fallback_market_ticker_item(name, symbol, macro_code, {})
+                item["series"] = []
+                item["name"] = name
+                item["symbol"] = symbol
+            items.append(item)
+        normalized_groups.append({
+            "key": group["key"], "title": group["title"], "items": items,
+        })
+    return normalized_groups
+
+
+def _build_market_ticker_card_html(item: dict, index: int) -> str:
+    name = str(item.get("name") or item.get("symbol") or "Market")
+    symbol = str(item.get("symbol") or "")
+    decimals = _market_ticker_decimals(symbol, name)
+    latest = _coerce_float(item.get("latest"))
+    change = _coerce_float(item.get("change"))
+    change_pct = _coerce_float(item.get("change_pct"))
+    is_percent = (
+        bool(item.get("is_percent"))
+        or symbol == "AAA" or name == "AAA Corporate Yield"
+    )
+    if latest is None:
+        price_text = "--"
+    elif is_percent:
+        price_text = f"{latest:.2f}%"
+    else:
+        price_text = f"{latest:,.{decimals}f}"
+    if change is None:
+        delta_text = "--"
+        delta_class = "flat"
+    elif is_percent:
+        if change_pct is not None:
+            delta_text = f"{change:+.2f}% ({change_pct:+.2f}%)"
         else:
-            price_text = f"{latest:,.{decimals}f}"
-        if change is None:
-            delta_text = "--"
-            delta_class = "flat"
-        elif is_percent:
-            if change_pct is not None:
-                delta_text = f"{change:+.2f}% ({change_pct:+.2f}%)"
-            else:
-                delta_text = f"{change:+.2f}%"
-            delta_class = "up" if change >= 0 else "down"
+            delta_text = f"{change:+.2f}%"
+        delta_class = "up" if change >= 0 else "down"
+    else:
+        signed_change = f"{change:+,.{decimals}f}"
+        if change_pct is not None:
+            delta_text = f"{signed_change} {change_pct:+.2f}%"
         else:
-            signed_change = f"{change:+,.{decimals}f}"
-            if change_pct is not None:
-                delta_text = f"{signed_change} {change_pct:+.2f}%"
-            else:
-                delta_text = signed_change
-            delta_class = "up" if change >= 0 else "down"
-        svg = _build_market_sparkline_svg(item, index)
-        card_html.append(
-            f'<div class="market-ticker-card" data-symbol="{html.escape(symbol)}">'
-            '<div class="market-ticker-left">'
-            f'<div class="market-ticker-name">{html.escape(name)}</div>'
-            f'<div class="market-ticker-price">{html.escape(price_text)}</div>'
-            f'<div class="market-ticker-delta {delta_class}">'
-            f'{html.escape(delta_text)}</div>'
-            '</div>'
-            '<div class="market-ticker-sparkline">'
-            f'{svg}'
-            '</div>'
-            '</div>'
+            delta_text = signed_change
+        delta_class = "up" if change >= 0 else "down"
+    svg = _build_market_sparkline_svg(item, index)
+    return (
+        f'<div class="market-ticker-card" data-symbol="{html.escape(symbol)}">'
+        '<div class="market-ticker-left">'
+        f'<div class="market-ticker-name">{html.escape(name)}</div>'
+        f'<div class="market-ticker-price">{html.escape(price_text)}</div>'
+        f'<div class="market-ticker-delta {delta_class}">'
+        f'{html.escape(delta_text)}</div>'
+        '</div>'
+        '<div class="market-ticker-sparkline">'
+        f'{svg}'
+        '</div>'
+        '</div>'
+    )
+
+
+def build_market_ticker_strip_html(data=None) -> str:
+    groups = _normalize_market_ticker_groups(data)
+    section_html: list[str] = []
+    global_index = 0
+    for group in groups:
+        cards: list[str] = []
+        for item in group.get("items") or []:
+            cards.append(_build_market_ticker_card_html(item, global_index))
+            global_index += 1
+        title = str(group.get("title") or group.get("key") or "Market")
+        key = str(group.get("key") or title)
+        section_html.append(
+            f'<section class="market-group-section" '
+            f'data-market-group="{html.escape(key)}">'
+            f'<div class="market-group-header">{html.escape(title)}</div>'
+            '<div class="market-ticker-strip">'
+            + "".join(cards)
+            + '</div></section>'
         )
     styles = f"""
     <style>
@@ -2463,6 +2612,19 @@ def build_market_ticker_strip_html(items: list[dict]) -> str:
         border-radius: 12px;
         background: {MARKET_TICKER_COLORS["bg"]};
         border: 1px solid rgba(148, 163, 184, 0.16);
+    }}
+    .market-group-section + .market-group-section {{ margin-top: 14px; }}
+    .market-group-header {{
+        color: #e6edf3;
+        font-size: 0.95rem;
+        font-weight: 800;
+        letter-spacing: 0.02em;
+        padding: 8px 12px;
+        margin-bottom: 8px;
+        border-radius: 8px;
+        background: {MARKET_TICKER_COLORS["card"]};
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        border-left: 4px solid {MARKET_TICKER_COLORS["name"]};
     }}
     .market-ticker-strip {{
         display: grid;
@@ -2523,14 +2685,16 @@ def build_market_ticker_strip_html(items: list[dict]) -> str:
     }}
     </style>
     """
-    return styles + '<div class="market-ticker-strip-wrap">' + \
-        '<div class="market-ticker-strip">' + "".join(card_html) + "</div></div>"
+    return (
+        styles + '<div class="market-ticker-strip-wrap">'
+        + "".join(section_html) + "</div>"
+    )
 
 
-def render_market_ticker_strip(items: list[dict] | None = None) -> None:
-    if items is None:
-        items = load_market_ticker_strip()
-    st.markdown(build_market_ticker_strip_html(items), unsafe_allow_html=True)
+def render_market_ticker_strip(data=None) -> None:
+    if data is None:
+        data = load_market_ticker_groups()
+    st.markdown(build_market_ticker_strip_html(data), unsafe_allow_html=True)
 
 
 FINVIZ_HEATMAP_SCALE = [

@@ -3593,16 +3593,24 @@ def main() -> int:
         at.run()
         check("render Market Overview: ไม่มี exception", len(at.exception) == 0, str(list(at.exception)))
         _market_overview_md = " ".join(str(item.value) for item in at.markdown)
-        check("Market Overview: unified ticker strip 9 การ์ด + AAA + inline SVG sparklines",
+        check("Market Overview: 4 stacked ticker groups 29 cards + inline SVG sparklines",
               len(at.metric) == 0
               and "market-ticker-strip" in _market_overview_md
-              and _market_overview_md.count('class="market-ticker-card"') == 9
-              and _market_overview_md.count("<svg") >= 9
-              and _market_overview_md.count("<clipPath") >= 18
+              and _market_overview_md.count('class="market-ticker-card"') == 29
+              and _market_overview_md.count("<svg") >= 29
+              and _market_overview_md.count("<clipPath") >= 58
+              and all(title in _market_overview_md for title in (
+                  "US Markets", "Europe Markets (EU)",
+                  "Asia Markets (ASIA)", "Commodities"))
               and all(name in _market_overview_md for name in (
                   "S&amp;P Futures", "Dow Futures", "Nasdaq Futures",
-                  "Russell 2000 Futures", "10-Yr Bond", "VIX", "Gold", "Bitcoin",
-                  "AAA Corporate Yield"))
+                  "Russell 2000 Futures", "10-Yr Bond", "VIX", "Bitcoin",
+                  "AAA Corporate Yield", "FTSE 100", "CAC 40", "DAX",
+                  "Euronext 100", "EURO STOXX 50", "EUR/USD", "GBP/USD",
+                  "Nikkei 225", "Hang Seng", "Shanghai Composite", "KOSPI",
+                  "TAIEX", "SET Index", "USD/JPY", "Crude Oil WTI",
+                  "Brent Crude Oil", "Gold", "Silver", "Copper",
+                  "Natural Gas", "Platinum"))
               and "aaa-yield-card" not in _market_overview_md
               and all(color in _market_overview_md for color in (
                   "#4da6ff", "#00c805", "#ff3b30", "#161a1e", "#0e1117")),
@@ -6043,33 +6051,49 @@ def main() -> int:
     market_deltas = _re.findall(
         r'market-ticker-delta (up|down)">([^<]+)<', market_strip_html
     )
-    check("Market ticker strip: 9 unified cards incl. AAA + SVG sparklines, grid minmax 185px",
-          len(app.MARKET_TICKER_SPECS) == 9
-          and market_strip_html.count('class="market-ticker-card"') == 9
-          and market_strip_html.count("<svg") == 9
-          and market_strip_html.count("<clipPath") == 18
-          and market_strip_html.count("linearGradient id=") >= 18
+    check("Market ticker strip: 4 stacked groups (8/7/7/7=29) cards + SVG sparklines",
+          len(app.MARKET_TICKER_GROUPS) == 4
+          and [group["title"] for group in app.MARKET_TICKER_GROUPS] == [
+              "US Markets", "Europe Markets (EU)",
+              "Asia Markets (ASIA)", "Commodities"]
+          and [len(group["specs"]) for group in app.MARKET_TICKER_GROUPS] == [8, 7, 7, 7]
+          and len(app.MARKET_TICKER_SPECS) == 29
+          and market_strip_html.count('class="market-ticker-card"') == 29
+          and market_strip_html.count("<svg") == 29
+          and market_strip_html.count("<clipPath") == 58
+          and market_strip_html.count("linearGradient id=") >= 58
           and 'stroke-dasharray="2 3"' in market_strip_html
-          and market_strip_html.count("<circle") == 9
+          and market_strip_html.count("<circle") == 29
           and 'stroke="#00c805"' in market_strip_html
           and 'stroke="#ff3b30"' in market_strip_html
           and "repeat(auto-fit, minmax(185px, 1fr))" in market_strip_html
+          and market_strip_html.count("class=\"market-group-section\"") == 4
+          and market_strip_html.index("US Markets")
+              < market_strip_html.index("Europe Markets (EU)")
+              < market_strip_html.index("Asia Markets (ASIA)")
+              < market_strip_html.index("Commodities")
           and "AAA Corporate Yield" in market_strip_html
           and "6.00%" in market_strip_html
+          and "selectbox" not in market_strip_html
           and all(color in market_strip_html for color in (
               "#4da6ff", "#00c805", "#ff3b30", "#161a1e", "#0e1117", "#ffffff")),
           str((len(app.MARKET_TICKER_SPECS),
                market_strip_html.count('class="market-ticker-card"'),
                market_strip_html.count("<svg"),
                market_strip_html.count("<clipPath"))))
-    check("Market ticker strip: signed green/red deltas + AAA %/delta + 4-decimal 10Y",
-          len(market_deltas) == 9
+    check("Market ticker strip: signed green/red deltas + AAA %/delta + 4-decimal 10Y/FX",
+          len(market_deltas) == 29
           and all(kind == "up" for kind, _text in market_deltas)
           and any(text == "+43.75 +0.88%" for _kind, text in market_deltas)
           and any(text == "+0.05% (+0.84%)" for _kind, text in market_deltas)
           and "5,043.75" in market_strip_html
-          and "5,043.7500" not in market_strip_html,
-          str(market_deltas[:9]))
+          and "5,043.7500" not in market_strip_html
+          and app._market_ticker_decimals("EURUSD=X", "EUR/USD") == 4
+          and app._market_ticker_decimals("GBPUSD=X", "GBP/USD") == 4
+          and app._market_ticker_decimals("JPY=X", "USD/JPY") == 4
+          and app._market_ticker_decimals("^FTSE", "FTSE 100") == 2
+          and app._market_ticker_decimals("CL=F", "Crude Oil WTI") == 2,
+          str(market_deltas[:29]))
     ten_year_item = {
         "name": "10-Yr Bond", "symbol": "^TNX",
         "latest": 4.3300, "previous_close": 4.2000,
@@ -6090,6 +6114,22 @@ def main() -> int:
           and 'market-ticker-delta down">-3.00 -3.00%' in down_html
           and 'fill="#ff3b30"' in down_html,
           str((ten_year_html[:400], down_html[:400])))
+    fx_item = {
+        "name": "EUR/USD", "symbol": "EURUSD=X",
+        "latest": 1.0850, "previous_close": 1.0800,
+        "change": 0.0050, "change_pct": 0.0050 / 1.0800 * 100.0,
+        "series": [1.0800, 1.0825, 1.0835, 1.0850],
+    }
+    fx_html = app.build_market_ticker_strip_html([fx_item])
+    check("Market ticker strip: FX pairs 4 decimals (EUR/USD GBP/USD USD/JPY) + 2-decimal indices",
+          "1.0850" in fx_html
+          and "+0.0050 +0.46%" in fx_html
+          and "1.085000" not in fx_html
+          and app._market_ticker_decimals("EURUSD=X", "EUR/USD") == 4
+          and app._market_ticker_decimals("GBPUSD=X", "GBP/USD") == 4
+          and app._market_ticker_decimals("JPY=X", "USD/JPY") == 4
+          and app._market_ticker_decimals("^FCHI", "CAC 40") == 2,
+          fx_html[:400])
     app._load_market_ticker_strip_cached.clear()
     macro_fallback_values = {
         "GSPC": {"value": 5000.0}, "IXIC": {"value": 18000.0},
@@ -6112,17 +6152,21 @@ def main() -> int:
     fallback_html = app.build_market_ticker_strip_html(fallback_items)
     fallback_by_name = {item["name"]: item for item in fallback_items}
     check("Market ticker strip: graceful SQLite macro_rates fallback when yfinance empty/fails",
-          len(fallback_items) == 9
+          len(fallback_items) == 29
           and fallback_by_name["S&P Futures"]["source"] == "sqlite_macro"
           and abs(float(fallback_by_name["S&P Futures"]["latest"]) - 5000.0) < 1e-9
           and abs(float(fallback_by_name["10-Yr Bond"]["latest"]) - 4.25) < 1e-9
           and fallback_by_name["AAA Corporate Yield"]["source"] == "sqlite_macro"
           and abs(float(fallback_by_name["AAA Corporate Yield"]["latest"]) - 6.0) < 1e-9
+          and fallback_by_name["Gold"]["source"] == "sqlite_macro"
+          and abs(float(fallback_by_name["Gold"]["latest"]) - 2000.0) < 1e-9
           and "6.00%" in fallback_html
           and fallback_by_name["Dow Futures"]["latest"] is None
+          and fallback_by_name["FTSE 100"]["latest"] is None
           and fallback_by_name["Dow Futures"]["source"] == "unavailable"
-          and fallback_html.count('class="market-ticker-card"') == 9
-          and fallback_html.count("<svg") == 9
+          and fallback_html.count('class="market-ticker-card"') == 29
+          and fallback_html.count("<svg") == 29
+          and fallback_html.count("class=\"market-group-section\"") == 4
           and 'market-ticker-delta flat">--<' in fallback_html,
           str((len(fallback_items), {k: v.get("source") for k, v in fallback_by_name.items()})))
     _market_strip_src = app_source[
