@@ -3801,7 +3801,8 @@ def main() -> int:
         ]
         check("Refresh: all-DB smart scan uses new-filing filter; single-stock force refresh separate",
               "smart_refresh_all_new_filings(" in app_source_refresh
-              and "ingest_ticker(target, force_refresh=False)" in render_refresh_source
+              and "perform_add_or_load_ticker(target)" in render_refresh_source
+              and "ingest_ticker(normalized, force_refresh=False)" in app_source_refresh
               and "ingest_ticker(ticker, force_refresh=True)" in render_refresh_source
               and "check_sec_updates(" not in app_source_refresh,
               "refresh block wiring")
@@ -6414,6 +6415,114 @@ def main() -> int:
           and "unknown" not in normalized_pdf_order
           and set(normalized_pdf_order) == set(base_pdf_order),
           str((moved_pdf_order, visible_after_move, normalized_pdf_order)))
+
+    flow_state = {}
+    flow_events = []
+    fake_load_companies_obj = mock.MagicMock()
+    fake_load_companies_obj.clear.side_effect = lambda: flow_events.append("load_companies_clear")
+    fake_cache_data = mock.MagicMock()
+    fake_cache_data.clear.side_effect = lambda: flow_events.append("cache_data_clear")
+    fake_ai_cache = mock.MagicMock()
+    fake_ai_cache.clear.side_effect = lambda: flow_events.append("ai_cache_clear")
+    def _fake_flow_ingest(target, force_refresh=False):
+        flow_events.append(("ingest", target, force_refresh))
+        return (
+            {"gate": "NEW", "filings": 2, "canonical_rows": 12,
+             "metrics": 4, "errors": []},
+            {"rows": 1, "dividend_rows": 1, "errors": []},
+        )
+    def _fake_flow_autosync(target, state=None):
+        flow_events.append(("yahoo_display", target, state is flow_state))
+        return {"price": 123.45}
+    with (
+        mock.patch.object(app, "ingest_ticker", side_effect=_fake_flow_ingest),
+        mock.patch.object(app, "load_companies", fake_load_companies_obj),
+        mock.patch.object(app.st, "cache_data", fake_cache_data),
+        mock.patch.object(app, "cached_ai_preview_context", fake_ai_cache),
+        mock.patch.object(app, "auto_sync_yahoo_market_data",
+                          side_effect=_fake_flow_autosync),
+    ):
+        flow_stats, flow_market, flow_snapshot = app.perform_add_or_load_ticker(
+            " newt ", state=flow_state
+        )
+    flow_ingest_index = next(
+        idx for idx, event in enumerate(flow_events)
+        if isinstance(event, tuple) and event[0] == "ingest"
+    )
+    flow_clear_index = flow_events.index("cache_data_clear")
+    flow_yahoo_index = next(
+        idx for idx, event in enumerate(flow_events)
+        if isinstance(event, tuple) and event[0] == "yahoo_display"
+    )
+    check("Add/Load ticker: ingest -> cache invalidate -> Yahoo display -> state activate",
+          flow_events[flow_ingest_index] == ("ingest", "NEWT", False)
+          and flow_clear_index > flow_ingest_index
+          and "load_companies_clear" in flow_events
+          and flow_yahoo_index > flow_clear_index
+          and flow_snapshot == {"price": 123.45}
+          and flow_stats.get("gate") == "NEW"
+          and flow_market.get("rows") == 1
+          and flow_state.get("ticker_select") == "NEWT"
+          and flow_state.get("ui_ticker") == "NEWT"
+          and flow_state.get("pending_ticker") == "NEWT"
+          and flow_state.get("stock_analysis_active_tab") == "Overview"
+          and flow_state.get("stock_view_force_overview") is True
+          and flow_events.count("cache_data_clear") >= 2
+          and flow_events.count("load_companies_clear") >= 2,
+          str((flow_events, flow_state)))
+    activate_state = {}
+    activated = app.activate_loaded_ticker("newt", state=activate_state)
+    check("Add/Load ticker: activate_loaded_ticker selects ticker + forces Overview tab",
+          activated == "NEWT"
+          and activate_state.get("ticker_select") == "NEWT"
+          and activate_state.get("ui_ticker") == "NEWT"
+          and activate_state.get("pending_ticker") == "NEWT"
+          and activate_state.get("stock_analysis_active_tab") == "Overview"
+          and activate_state.get("stock_view_force_overview") is True,
+          str(activate_state))
+    _render_stock_src = app_source[
+        app_source.index("def render_stock_analysis"):
+    ]
+    check("Add/Load handler: perform helper + rerun + tabs default/key Overview reset",
+          "perform_add_or_load_ticker(target)" in _render_stock_src
+          and "st.rerun()" in _render_stock_src[
+              _render_stock_src.index("perform_add_or_load_ticker(target)"):
+          ]
+          and "STOCK_ANALYSIS_TAB_LABELS" in _render_stock_src
+          and 'default="Overview"' in _render_stock_src
+          and "key=STOCK_ACTIVE_TAB_KEY" in _render_stock_src
+          and 'on_change="rerun"' in _render_stock_src
+          and 'st.session_state.pop("stock_view_force_overview", False)' in _render_stock_src,
+          _render_stock_src[:600])
+    app.load_companies.clear()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_db = Path(tmp) / "new_ticker_cache.db"
+            ingestor.init_db(tmp_db)
+            with mock.patch.object(
+                app, "get_connection",
+                side_effect=lambda *a, **k: ingestor.get_connection(tmp_db),
+            ):
+                before_tickers = [row["ticker"] for row in app.load_companies()]
+                conn = ingestor.get_connection(tmp_db)
+                try:
+                    conn.execute(
+                        "INSERT INTO companies(ticker, cik, company_name, security_type,"
+                        " reporting_currency, is_active) VALUES"
+                        " ('FRST','0000000001','First Test','US','USD',1)"
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                stale_tickers = [row["ticker"] for row in app.load_companies()]
+                app.load_companies.clear()
+                fresh_tickers = [row["ticker"] for row in app.load_companies()]
+        check("Ticker list cache: stale load_companies stays empty until clear(), then exposes new ticker",
+              before_tickers == [] and stale_tickers == []
+              and fresh_tickers == ["FRST"],
+              str((before_tickers, stale_tickers, fresh_tickers)))
+    finally:
+        app.load_companies.clear()
 
     print("\n=== RESULT ===")
     if failures:

@@ -1622,6 +1622,64 @@ def ingest_ticker(ticker: str, force_refresh: bool = False) -> tuple[dict, dict]
     return stats, market
 
 
+STOCK_ANALYSIS_TAB_LABELS = [
+    "Overview", "งบการเงิน", "เจาะลึกรายได้และมาร์จิ้น",
+    "Valuation Engine", "ข่าว", "AI Analysis", "📄 Export PDF",
+]
+STOCK_ACTIVE_TAB_KEY = "stock_analysis_active_tab"
+
+
+def invalidate_ticker_caches() -> None:
+    """Clear cached company/ticker list + dependent data right after writes."""
+    try:
+        load_companies.clear()
+    except Exception:
+        pass
+    try:
+        st.cache_data.clear()
+    except Exception:
+        pass
+    try:
+        cached_ai_preview_context.clear()
+    except Exception:
+        pass
+
+
+def activate_loaded_ticker(ticker: str, state=None) -> str:
+    """Set newly loaded ticker active in selector + reset stock tab to Overview."""
+    normalized = str(ticker or "").strip().upper()
+    target_state = st.session_state if state is None else state
+    target_state["ticker_select"] = normalized
+    target_state["ui_ticker"] = normalized
+    target_state["pending_ticker"] = normalized
+    target_state[STOCK_ACTIVE_TAB_KEY] = "Overview"
+    target_state["stock_view_force_overview"] = True
+    return normalized
+
+
+def perform_add_or_load_ticker(target: str, state=None) -> tuple[dict, dict, dict | None]:
+    """Ingest new/selected ticker, refresh caches/Yahoo display metrics, activate UI."""
+    normalized = str(target or "").strip().upper()
+    if not normalized:
+        raise ValueError("ticker is required")
+    target_state = st.session_state if state is None else state
+    stats, market = ingest_ticker(normalized, force_refresh=False)
+    invalidate_ticker_caches()
+    try:
+        target_state.pop(f"yahoo_auto_synced_{normalized}", None)
+        target_state.pop(f"yahoo_snapshot_{normalized}", None)
+    except Exception:
+        pass
+    yahoo_snapshot = None
+    try:
+        yahoo_snapshot = auto_sync_yahoo_market_data(normalized, state=target_state)
+    except Exception:
+        yahoo_snapshot = None
+    invalidate_ticker_caches()
+    activate_loaded_ticker(normalized, state=target_state)
+    return stats, market, yahoo_snapshot
+
+
 def refresh_all_tickers(
     tickers: list[str], progress_callback=None
 ) -> dict:
@@ -10008,7 +10066,7 @@ def render_stock_analysis() -> None:
                 "กำลังดึงงบการเงินย้อนหลัง 10 ปีและข้อมูลตลาด...", expanded=True
             ) as status:
                 st.write(f"Ticker: {target} · force_refresh=False")
-                stats, market = ingest_ticker(target, force_refresh=False)
+                stats, market, yahoo_snapshot = perform_add_or_load_ticker(target)
                 status.update(
                     label=f"ดึงข้อมูล {target} เสร็จแล้ว",
                     state="complete",
@@ -10021,6 +10079,7 @@ def render_stock_analysis() -> None:
                 f"canonical={stats.get('canonical_rows')} · metrics={stats.get('metrics')} · "
                 f"market rows={market.get('rows')} · "
                 f"dividend rows={market.get('dividend_rows', 0)}"
+                + (f" · yahoo display={'OK' if yahoo_snapshot else 'fallback'}")
             )
             st.session_state["ui_ticker"] = target
             st.session_state["pending_ticker"] = target
@@ -10068,10 +10127,14 @@ def render_stock_analysis() -> None:
         st.session_state["pending_ticker"] = ticker
         st.rerun()
 
+    if st.session_state.pop("stock_view_force_overview", False):
+        st.session_state[STOCK_ACTIVE_TAB_KEY] = "Overview"
     (tab_overview, tab_financials, tab_revenue, tab_valuation,
      tab_news, tab_ai, tab_export_pdf) = st.tabs(
-        ["Overview", "งบการเงิน", "เจาะลึกรายได้และมาร์จิ้น",
-         "Valuation Engine", "ข่าว", "AI Analysis", "📄 Export PDF"]
+        STOCK_ANALYSIS_TAB_LABELS,
+        default="Overview",
+        key=STOCK_ACTIVE_TAB_KEY,
+        on_change="rerun",
     )
 
     with tab_overview:
