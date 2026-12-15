@@ -28,7 +28,7 @@ import tempfile
 import time
 import types
 from unittest import mock
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -40,7 +40,6 @@ os.environ.setdefault("STOCK_APP_SKIP_PRICE_CHART", "1")
 os.environ.setdefault("STOCK_APP_SKIP_YAHOO_SNAPSHOT", "1")
 os.environ.setdefault("STOCK_APP_SKIP_PRICE_HISTORY", "1")
 os.environ.setdefault("STOCK_APP_SKIP_NEWS", "1")
-os.environ.setdefault("STOCK_APP_SKIP_MACRO_REFRESH", "1")
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -3572,6 +3571,7 @@ def main() -> int:
                   and hydrated_after.get("change_pct") == 1.28,
                   str(row_check))
 
+        os.environ["STOCK_APP_SKIP_MACRO_REFRESH"] = "1"
         at = AppTest.from_file(str(ROOT / "src" / "app.py"), default_timeout=90)
         at.run()
         check("render Market Overview: ไม่มี exception", len(at.exception) == 0, str(list(at.exception)))
@@ -5307,6 +5307,8 @@ def main() -> int:
               not any(item.label == "Refresh SEC" for item in at.button),
               str([item.label for item in at.button]))
 
+    os.environ.pop("STOCK_APP_SKIP_MACRO_REFRESH", None)
+
     sec6_md, sec6_caption, sec6_info, sec6_frames = [], [], [], []
     sec6_metrics = []
     fake_cols = mock.MagicMock()
@@ -5569,30 +5571,161 @@ def main() -> int:
           and any("Other Countries (Unallocated)" in text for text in geo_ui_cap),
           str((geo_ui_table_map, geo_ui_bar_names, geo_ui_map_locations, geo_ui_cap)))
 
-    macro_state = {}
     macro_calls = []
-    with (
-        mock.patch.dict(os.environ, {"STOCK_APP_SKIP_MACRO_REFRESH": "0"}),
-        mock.patch.object(
-            app, "backfill_macro_history",
-            side_effect=lambda *a, **k: (
-                macro_calls.append((a, k))
-                or {"rows": 5, "missing": [], "errors": []}
-            ),
-        ),
-        mock.patch.object(app.st, "spinner", side_effect=lambda *a, **k: mock.MagicMock()),
-        mock.patch.object(app.st, "cache_data", mock.MagicMock()),
-    ):
-        macro_first = app.auto_refresh_macro_indicators_once(macro_state)
-        macro_second = app.auto_refresh_macro_indicators_once(macro_state)
-    check("Macro auto-refresh: once per session (no manual Refresh Macro button)",
-          len(macro_calls) == 1
-          and macro_first is not None
-          and macro_second is None
-          and bool(macro_state.get("macro_auto_refreshed_once"))
-          and "Refresh Macro" not in app_source
-          and "อัปเดตข้อมูล Macro (Refresh Macro)" not in app_source,
-          str((macro_calls, macro_state)))
+    macro_now = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
+    with tempfile.TemporaryDirectory() as tmp:
+        macro_db = Path(tmp) / "macro_ttl.db"
+        ingestor.init_db(macro_db)
+
+        def _set_macro_row(fetched_at, value=4.25):
+            conn = ingestor.get_connection(macro_db)
+            try:
+                conn.execute("DELETE FROM macro_rates")
+                conn.execute(
+                    "INSERT INTO macro_rates(series_code, observation_date, value,"
+                    " unit, source, fetched_at) VALUES"
+                    " ('DGS10','2026-12-14',?,'percent','FRED',?)",
+                    (value, fetched_at),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        def _fake_macro_backfill(*args, **kwargs):
+            macro_calls.append((args, kwargs))
+            conn = ingestor.get_connection(macro_db)
+            try:
+                conn.execute(
+                    "INSERT OR REPLACE INTO macro_rates(series_code, observation_date,"
+                    " value, unit, source, fetched_at) VALUES"
+                    " ('DGS10','2026-12-15',4.5,'percent','FRED',?)",
+                    (macro_now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            return {"rows": 5, "missing": [], "errors": []}
+
+        # (a1) Empty macro_rates triggers refresh on load and records session marker.
+        _set_macro_row(macro_now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+        conn = ingestor.get_connection(macro_db)
+        conn.execute("DELETE FROM macro_rates")
+        conn.commit(); conn.close()
+        macro_state = {}
+        with (
+            mock.patch.dict(os.environ, {"STOCK_APP_SKIP_MACRO_REFRESH": "0"}),
+            mock.patch.object(app, "backfill_macro_history", side_effect=_fake_macro_backfill),
+            mock.patch.object(app.st, "spinner", side_effect=lambda *a, **k: mock.MagicMock()),
+            mock.patch.object(app.st, "cache_data", mock.MagicMock()),
+        ):
+            macro_first = app.auto_refresh_macro_indicators_once(
+                macro_state, db_path=macro_db, now=macro_now
+            )
+            macro_second = app.auto_refresh_macro_indicators_once(
+                macro_state, db_path=macro_db, now=macro_now
+            )
+        conn = ingestor.get_connection(macro_db)
+        latest_after_empty = app.get_latest_macro_updated_at(macro_db)
+        cached_row = conn.execute(
+            "SELECT value, fetched_at FROM macro_rates WHERE series_code='DGS10'"
+        ).fetchone()
+        conn.close()
+        check("Macro TTL: empty macro_rates triggers refresh; session marker set once",
+              len(macro_calls) == 1
+              and macro_first is not None and macro_first.get("refreshed") is True
+              and macro_second is None
+              and bool(macro_state.get("macro_auto_refreshed_once"))
+              and latest_after_empty == macro_now
+              and cached_row is not None and abs(float(cached_row["value"]) - 4.5) < 1e-9
+              and "Refresh Macro" not in app_source
+              and "อัปเดตข้อมูล Macro (Refresh Macro)" not in app_source,
+              str((macro_calls, macro_state, latest_after_empty)))
+
+        # (a2) >= 1-hour-old fetched_at triggers refresh.
+        old_stamp = (macro_now - timedelta(seconds=3600)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        _set_macro_row(old_stamp, value=4.2)
+        macro_calls.clear()
+        old_state = {}
+        with (
+            mock.patch.dict(os.environ, {"STOCK_APP_SKIP_MACRO_REFRESH": "0"}),
+            mock.patch.object(app, "backfill_macro_history", side_effect=_fake_macro_backfill),
+            mock.patch.object(app.st, "spinner", side_effect=lambda *a, **k: mock.MagicMock()),
+            mock.patch.object(app.st, "cache_data", mock.MagicMock()),
+        ):
+            old_result = app.auto_refresh_macro_indicators_once(
+                old_state, db_path=macro_db, now=macro_now
+            )
+        latest_after_old = app.get_latest_macro_updated_at(macro_db)
+        check("Macro TTL: >=1h-old macro_rates triggers Yahoo/FRED refresh + UTC timestamp",
+              len(macro_calls) == 1
+              and old_result is not None and old_result.get("refreshed") is True
+              and old_result.get("fallback") is False
+              and latest_after_old == macro_now
+              and bool(old_state.get("macro_auto_refreshed_once")),
+              str((macro_calls, old_result, latest_after_old)))
+
+        # (b) < 1-hour-old macro_rates skips network across fresh sessions.
+        fresh_stamp = (macro_now - timedelta(seconds=3599)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        _set_macro_row(fresh_stamp, value=4.2)
+        macro_calls.clear()
+        fresh_results = []
+        with (
+            mock.patch.dict(os.environ, {"STOCK_APP_SKIP_MACRO_REFRESH": "0"}),
+            mock.patch.object(app, "backfill_macro_history",
+                              side_effect=AssertionError("network should not be called")),
+            mock.patch.object(app.st, "spinner", side_effect=lambda *a, **k: mock.MagicMock()),
+            mock.patch.object(app.st, "cache_data", mock.MagicMock()),
+        ):
+            fresh_results.append(app.auto_refresh_macro_indicators_once(
+                {}, db_path=macro_db, now=macro_now
+            ))
+            fresh_results.append(app.auto_refresh_macro_indicators_once(
+                {}, db_path=macro_db, now=macro_now
+            ))
+        conn = ingestor.get_connection(macro_db)
+        fresh_row = conn.execute(
+            "SELECT value, fetched_at FROM macro_rates WHERE series_code='DGS10'"
+        ).fetchone()
+        conn.close()
+        check("Macro TTL: <1h-old macro_rates skips Yahoo/FRED across fresh sessions; serves SQLite",
+              len(macro_calls) == 0
+              and all(item is not None and item.get("skipped") is True
+                      and item.get("refreshed") is False
+                      and item.get("reason") == "fresh_sqlite_cache"
+                      for item in fresh_results)
+              and fresh_row is not None
+              and abs(float(fresh_row["value"]) - 4.2) < 1e-9
+              and fresh_row["fetched_at"] == fresh_stamp,
+              str((macro_calls, fresh_results, dict(fresh_row) if fresh_row else None)))
+
+        # (c) API errors/timeouts fall back cleanly to existing SQLite rows.
+        _set_macro_row(old_stamp, value=4.2)
+        macro_calls.clear()
+        error_state = {}
+        with (
+            mock.patch.dict(os.environ, {"STOCK_APP_SKIP_MACRO_REFRESH": "0"}),
+            mock.patch.object(app, "backfill_macro_history",
+                              side_effect=TimeoutError("FRED timeout")),
+            mock.patch.object(app.st, "spinner", side_effect=lambda *a, **k: mock.MagicMock()),
+            mock.patch.object(app.st, "cache_data", mock.MagicMock()),
+        ):
+            error_result = app.auto_refresh_macro_indicators_once(
+                error_state, db_path=macro_db, now=macro_now
+            )
+        conn = ingestor.get_connection(macro_db)
+        fallback_row = conn.execute(
+            "SELECT value, fetched_at FROM macro_rates WHERE series_code='DGS10'"
+        ).fetchone()
+        conn.close()
+        check("Macro TTL: API error/timeout falls back to cached SQLite without crashing",
+              error_result is not None
+              and error_result.get("fallback") is True
+              and error_result.get("refreshed") is False
+              and any("TimeoutError" in str(err) for err in error_result.get("errors", []))
+              and fallback_row is not None
+              and abs(float(fallback_row["value"]) - 4.2) < 1e-9
+              and fallback_row["fetched_at"] == old_stamp,
+              str((error_result, dict(fallback_row) if fallback_row else None)))
     check("Macro auto-refresh: called on app entry + Market Overview; Check Updates removed",
           "auto_refresh_macro_indicators_once()" in app_source[
               app_source.index("def main("):app_source.index("if __name__")

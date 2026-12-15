@@ -1998,10 +1998,89 @@ def render_macro_history() -> None:
 
 
 MACRO_AUTO_REFRESH_FLAG = "macro_auto_refreshed_once"
+MACRO_REFRESH_TTL_SECONDS = 3600  # 1-hour persistent SQLite-backed TTL
 
 
-def auto_refresh_macro_indicators_once(state=None) -> dict | None:
-    """Refresh macro_rates automatically once per user session (on app open)."""
+def parse_macro_timestamp(value) -> datetime | None:
+    """Parse macro_rates.fetched_at into an aware UTC datetime."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            try:
+                parsed = datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def get_latest_macro_updated_at(db_path=None) -> datetime | None:
+    """Return MAX(macro_rates.fetched_at) from SQLite (None if empty/error)."""
+    conn = None
+    try:
+        conn = get_connection(db_path) if db_path is not None else get_connection()
+        row = conn.execute(
+            "SELECT MAX(fetched_at) AS latest FROM macro_rates"
+        ).fetchone()
+        if row is None:
+            return None
+        value = row["latest"] if isinstance(row, sqlite3.Row) else row[0]
+        return parse_macro_timestamp(value)
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _stamp_macro_rates_updated_at(db_path=None, now_utc: datetime | None = None) -> None:
+    """Persist the successful refresh timestamp (UTC) onto macro_rates rows."""
+    conn = None
+    try:
+        conn = get_connection(db_path) if db_path is not None else get_connection()
+        stamp = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        conn.execute(
+            "UPDATE macro_rates SET fetched_at = ?",
+            (stamp.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),),
+        )
+        conn.commit()
+    except Exception:
+        try:
+            if conn is not None:
+                conn.rollback()
+        except Exception:
+            pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def auto_refresh_macro_indicators_once(
+    state=None, db_path=None, now: datetime | None = None
+) -> dict | None:
+    """TTL-gated auto Macro refresh: refresh if empty or fetched_at >= 1h old.
+
+    Fresh SQLite macro_rates (< 1 hour) are reused immediately without any
+    Yahoo/FRED network call, even in a brand-new session/tab/app restart.
+    Failed refreshes return cached SQLite rows without raising.
+    """
     target_state = st.session_state if state is None else state
     try:
         if target_state.get(MACRO_AUTO_REFRESH_FLAG):
@@ -2011,15 +2090,67 @@ def auto_refresh_macro_indicators_once(state=None) -> dict | None:
         return None
     if os.environ.get("STOCK_APP_SKIP_MACRO_REFRESH") == "1":
         return None
+    now_utc = now or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    now_utc = now_utc.astimezone(timezone.utc)
+    latest = get_latest_macro_updated_at(db_path=db_path)
+    age_seconds = (now_utc - latest).total_seconds() if latest is not None else None
+    if (
+        latest is not None
+        and age_seconds is not None
+        and age_seconds < MACRO_REFRESH_TTL_SECONDS
+    ):
+        return {
+            "pipeline": "macro_backfill",
+            "rows": 0,
+            "ohlc_rows": 0,
+            "missing": [],
+            "errors": [],
+            "refreshed": False,
+            "skipped": True,
+            "reason": "fresh_sqlite_cache",
+            "fallback": False,
+            "latest_updated_at": latest.isoformat(),
+            "age_seconds": age_seconds,
+        }
     stats: dict
     try:
         with st.spinner("กำลังอัปเดตข้อมูล Macro อัตโนมัติ..."):
-            stats = backfill_macro_history()
+            if db_path is None:
+                stats = dict(backfill_macro_history() or {})
+            else:
+                stats = dict(backfill_macro_history(db_path=db_path) or {})
     except Exception as exc:
         stats = {
-            "rows": 0, "missing": [],
-            "errors": [f"{type(exc).__name__}: {exc}"],
+            "pipeline": "macro_backfill",
+            "rows": 0, "ohlc_rows": 0, "missing": [],
+            "errors": [f"{type(exc).__name__}: {exc}"[:300]],
+            "refreshed": False,
+            "skipped": False,
+            "reason": "refresh_failed_fallback_sqlite",
+            "fallback": True,
         }
+        try:
+            st.cache_data.clear()
+        except Exception:
+            pass
+        return stats
+    stats.setdefault("pipeline", "macro_backfill")
+    stats["skipped"] = False
+    if stats.get("errors"):
+        stats["refreshed"] = False
+        stats["fallback"] = True
+        stats["reason"] = "refresh_failed_fallback_sqlite"
+    elif int(stats.get("rows") or 0) > 0:
+        _stamp_macro_rates_updated_at(db_path=db_path, now_utc=now_utc)
+        stats["refreshed"] = True
+        stats["fallback"] = False
+        stats["latest_updated_at"] = now_utc.isoformat()
+    else:
+        stats["refreshed"] = False
+        stats["fallback"] = bool(stats.get("missing"))
+        stats["reason"] = "refresh_no_rows_fallback_sqlite"
     try:
         st.cache_data.clear()
     except Exception:
