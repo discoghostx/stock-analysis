@@ -447,6 +447,10 @@ def load_ticker_badges(ticker: str) -> dict | None:
             "sic_description": sic_description,
             "fiscal_year_end": company["fiscal_year_end"],
             "sec_sync_status": company["sec_sync_status"],
+            "last_sec_sync_at": (
+                company["last_sec_sync_at"]
+                if "last_sec_sync_at" in company.keys() else None
+            ),
             "quality_flags": flags,
         }
     finally:
@@ -3061,6 +3065,25 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
         return
     # ------------------------------------------- Zone 2: multiples/quality
     st.markdown("### ภาพรวมหุ้น (Overview) — Valuation Multiples & Quality Ratios")
+
+    def _fill_metric_columns(columns, cards, card_definitions=None):
+        """Fill a 5-column grid row uniformly; trailing slots stay empty."""
+        card_definitions = card_definitions or {}
+        for index, column in enumerate(columns):
+            if index >= len(cards):
+                column.empty()
+                continue
+            card = cards[index]
+            label = card[0]
+            text = card[1]
+            custom_help = card[2] if len(card) > 2 else None
+            caption_text = card[3] if len(card) > 3 else None
+            if custom_help is None:
+                custom_help = card_definitions.get(label, {}).get("formula", "")
+            column.metric(label, text, help=custom_help)
+            if caption_text:
+                column.caption(caption_text)
+
     definitions = get_ratio_definitions(valuation.get("capital_model"))
     quality_score_value = valuation.get("quality_score_pct")
     valuation_score_value = valuation.get("valuation_score_pct")
@@ -3094,37 +3117,42 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
         ("Enterprise Value", format_enterprise_value(valuation.get("enterprise_value"))),
     ]
     for row_start in range(0, len(sec_cards), 5):
-        for column, (label, text) in zip(
-            st.columns(5), sec_cards[row_start:row_start + 5]
-        ):
-            column.metric(
-                label, text,
-                help=definitions.get(label, {}).get("formula", ""),
-            )
+        sec_row_columns = st.columns(5, gap="small")
+        _fill_metric_columns(
+            sec_row_columns, sec_cards[row_start:row_start + 5], definitions
+        )
 
     yahoo_dividend = load_yahoo_dividend_snapshot(ticker) or {}
     st.markdown("**[Yahoo · Display-only]**")
-    yahoo_dividend_columns = st.columns(3)
-    yahoo_dividend_columns[0].metric(
-        "Dividend Yield (Yahoo)",
-        format_metric(yahoo_dividend.get("yahoo_dividend_yield_pct"), "percent"),
-    )
     five_year_yield = yahoo_dividend.get("yahoo_five_year_avg_yield_pct")
-    if five_year_yield is not None:
-        yahoo_dividend_columns[0].caption(
-            f"5Y Avg Yield: {format_metric(five_year_yield, 'percent')} · "
-            "Yahoo · Display-only"
-        )
-    else:
-        yahoo_dividend_columns[0].caption("5Y Avg Yield: N/A · Yahoo · Display-only")
-    yahoo_dividend_columns[1].metric(
-        "Dividend Rate (Yahoo)",
-        format_metric(yahoo_dividend.get("yahoo_dividend_rate"), "price"),
+    five_year_caption = (
+        f"5Y Avg Yield: {format_metric(five_year_yield, 'percent')} · "
+        "Yahoo · Display-only"
+        if five_year_yield is not None
+        else "5Y Avg Yield: N/A · Yahoo · Display-only"
     )
-    yahoo_dividend_columns[2].metric(
-        "Ex-Dividend Date (Yahoo)",
-        str(yahoo_dividend.get("yahoo_ex_dividend_date") or "N/A"),
-    )
+    yahoo_dividend_cards = [
+        (
+            "Dividend Yield (Yahoo)",
+            format_metric(yahoo_dividend.get("yahoo_dividend_yield_pct"), "percent"),
+            None,
+            five_year_caption,
+        ),
+        (
+            "Dividend Rate (Yahoo)",
+            format_metric(yahoo_dividend.get("yahoo_dividend_rate"), "price"),
+            None,
+            None,
+        ),
+        (
+            "Ex-Dividend Date (Yahoo)",
+            str(yahoo_dividend.get("yahoo_ex_dividend_date") or "N/A"),
+            None,
+            None,
+        ),
+    ]
+    yahoo_dividend_columns = st.columns(5, gap="small")
+    _fill_metric_columns(yahoo_dividend_columns, yahoo_dividend_cards)
 
     model = valuation.get("capital_model")
     if valuation.get("is_bdc") or is_bdc_company(ticker):
@@ -3132,40 +3160,41 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
     model_cards = model_metric_cards(valuation)
     if model_cards:
         for row_start in range(0, len(model_cards), 5):
-            for column, (label, text) in zip(
-                st.columns(5), model_cards[row_start:row_start + 5]
-            ):
-                column.metric(
-                label, text,
-                help=definitions.get(label, {}).get("formula", ""),
+            model_row_columns = st.columns(5, gap="small")
+            _fill_metric_columns(
+                model_row_columns, model_cards[row_start:row_start + 5], definitions
             )
     if model == "unclassified":
         st.warning("Unclassified: ระงับการให้คะแนนอัตโนมัติ — แสดงเฉพาะตัวเลขดิบจาก SEC")
     elif valuation.get("dcf_value") is None:
         st.info(f"DCF ถูกปิดสำหรับโมเดล {format_capital_model(model)} ตามเกณฑ์ Capital Model")
 
-    extra_columns = st.columns(2)
+    extra_columns = st.columns(5, gap="small")
     ccc = valuation.get("ccc_days")
-    extra_columns[0].metric(
-        "Cash Conversion Cycle (วัน)",
-        f"{ccc:,.2f}" if ccc is not None else "N/A",
-        help=definitions.get("Cash Conversion Cycle (วัน)", {}).get("formula", "") + " | " + (
-            f"DSO {valuation.get('dso_days'):,.2f} ± "
-            if valuation.get("dso_days") is not None else "DSO N/A · "
-        ) + (
-            f"DIO {valuation.get('dio_days'):,.2f} · "
-            if valuation.get("dio_days") is not None else "DIO N/A · "
-        ) + (
-            f"DPO {valuation.get('dpo_days'):,.2f}"
-            if valuation.get("dpo_days") is not None else "DPO N/A"
-        ),
+    ccc_help = definitions.get("Cash Conversion Cycle (วัน)", {}).get("formula", "") + " | " + (
+        f"DSO {valuation.get('dso_days'):,.2f} ± "
+        if valuation.get("dso_days") is not None else "DSO N/A · "
+    ) + (
+        f"DIO {valuation.get('dio_days'):,.2f} · "
+        if valuation.get("dio_days") is not None else "DIO N/A · "
+    ) + (
+        f"DPO {valuation.get('dpo_days'):,.2f}"
+        if valuation.get("dpo_days") is not None else "DPO N/A"
     )
     sbc_pct = valuation.get("sbc_pct_revenue")
-    extra_columns[1].metric(
-        "SBC % of Revenue",
-        f"{sbc_pct:,.2f}%" if sbc_pct is not None else "N/A",
-        help=definitions.get("SBC % of Revenue", {}).get("formula", ""),
-    )
+    extra_cards = [
+        (
+            "Cash Conversion Cycle (วัน)",
+            f"{ccc:,.2f}" if ccc is not None else "N/A",
+            ccc_help,
+        ),
+        (
+            "SBC % of Revenue",
+            f"{sbc_pct:,.2f}%" if sbc_pct is not None else "N/A",
+            definitions.get("SBC % of Revenue", {}).get("formula", ""),
+        ),
+    ]
+    _fill_metric_columns(extra_columns, extra_cards)
 
 
     with st.expander("ที่มาและสูตรการคำนวณตัวชี้วัด (Formula & SEC Source)"):
@@ -5372,7 +5401,6 @@ def render_market_snapshot(snapshot: dict | None) -> None:
     snapshot = snapshot or {}
     sector = snapshot.get("sector") or "N/A"
     industry = snapshot.get("industry") or "N/A"
-    st.caption(f"{sector} · {industry}")
 
     columns = st.columns(4)
     price = snapshot.get("price")
@@ -5456,22 +5484,112 @@ def render_earnings_dates(snapshot: dict | None) -> None:
     st.info(format_earnings_line(snapshot))
 
 
+def format_sec_sync_timestamp(value) -> str:
+    """Format DB SEC sync timestamp strictly as dd mm yy HH:MM (N/A fallback)."""
+    if value is None:
+        return "N/A"
+    text = str(value).strip()
+    if not text:
+        return "N/A"
+    parsed: datetime | None = None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        for fmt in (
+            "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%d %H:%M", "%Y-%m-%d",
+        ):
+            try:
+                parsed = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+    if parsed is None:
+        return "N/A"
+    return parsed.strftime("%d %m %y %H:%M")
+
+
+def format_sec_sync_caption(badges: dict | None) -> str:
+    badges = badges or {}
+    sync_text = format_sec_sync_timestamp(badges.get("last_sec_sync_at"))
+    fye = badges.get("fiscal_year_end") or "N/A"
+    return f"อัปเดต SEC ล่าสุด: {sync_text} · ปิดงบปี (FYE): {fye}"
+
+
 def render_company_identity(ticker: str, company_name: str) -> None:
+    badge_info = load_ticker_badges(ticker) or {}
+    snapshot = load_market_snapshot_from_sqlite(ticker) or {}
+    sector = str(snapshot.get("sector") or badge_info.get("sic_description") or "").strip()
+    industry = str(snapshot.get("industry") or "").strip()
+    industry_line = (
+        f"{sector} · {industry}"
+        if sector and industry and sector != industry
+        else (sector or industry)
+    )
+    security_type = badge_info.get("security_type") or "N/A"
+    reporting_currency = badge_info.get("reporting_currency") or "N/A"
+    adr_ratio = badge_info.get("adr_ratio")
+    try:
+        adr_text = f"{float(adr_ratio):g}" if adr_ratio is not None else "N/A"
+    except (TypeError, ValueError):
+        adr_text = "N/A"
+    capital_model = (
+        badge_info.get("capital_model_label")
+        or format_capital_model(badge_info.get("capital_model"), ticker=ticker)
+    )
+    metadata_parts = []
+    if industry_line:
+        metadata_parts.append(
+            '<span style="font-size:0.86rem;font-weight:600;opacity:0.86;'
+            f'white-space:nowrap;">{html.escape(industry_line)}</span>'
+        )
+    for text in (
+        f"Security Type: {security_type}",
+        f"Reporting Currency: {reporting_currency}",
+        f"ADR Ratio: {adr_text}",
+        f"Capital Model: {capital_model}",
+    ):
+        metadata_parts.append(
+            '<span style="display:inline-flex;align-items:center;'
+            "padding:2px 8px;border-radius:999px;"
+            "border:1px solid rgba(128,128,128,0.28);"
+            "background:rgba(128,128,128,0.08);"
+            "font-size:0.84rem;line-height:1.25;opacity:0.9;"
+            f'white-space:nowrap;">{html.escape(str(text))}</span>'
+        )
+    metadata_html = (
+        '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;'
+        'margin-top:5px;line-height:1.3;">'
+        + "".join(metadata_parts)
+        + "</div>"
+    )
     logo = logo_bytes(ticker)
-    logo_html = ""
     if logo:
         encoded = base64.b64encode(logo).decode("ascii")
         logo_html = (
             '<img src="data:image/png;base64,'
             f'{encoded}" alt="logo" '
-            'style="width:48px;height:48px;object-fit:contain;border-radius:10px;" />'
+            'style="width:100%;height:100%;object-fit:contain;'
+            'border-radius:10px;display:block;" />'
+        )
+    else:
+        logo_html = (
+            '<span style="font-size:1.05rem;font-weight:700;opacity:0.8;">'
+            f'{html.escape(ticker[:2])}</span>'
         )
     st.markdown(
-        '<div style="display:flex;align-items:center;gap:12px;">'
-        f'{logo_html}'
-        '<div style="font-size:1.65rem;font-weight:600;line-height:1.2;">'
+        '<div style="display:flex;align-items:center;gap:14px;margin:0.05rem 0 0.15rem 0;">'
+        '<div style="width:60px;height:60px;flex:0 0 60px;box-sizing:border-box;'
+        'padding:4px;border-radius:14px;overflow:hidden;display:flex;'
+        'align-items:center;justify-content:center;'
+        'border:1px solid rgba(128,128,128,0.28);background:rgba(255,255,255,0.04);">'
+        f'{logo_html}</div>'
+        '<div style="min-width:0;">'
+        '<div style="font-size:2rem;font-weight:700;line-height:1.15;'
+        'letter-spacing:-0.02em;">'
         f'{html.escape(company_name)} ({html.escape(ticker)})</div>'
-        '</div>',
+        f'{metadata_html}'
+        '</div></div>',
         unsafe_allow_html=True,
     )
 
@@ -6895,7 +7013,7 @@ def render_stock_analysis() -> None:
                 letter-spacing: -0.01em;
             }
             .st-key-overview_compact [data-testid="stCaptionContainer"] {
-                margin-top: -0.12rem;
+                margin-top: 0.05rem;
                 margin-bottom: 0.05rem;
             }
             .st-key-overview_compact [data-testid="stMetric"] {
@@ -6909,36 +7027,44 @@ def render_stock_analysis() -> None:
                 margin-bottom: 0.05rem;
             }
             .st-key-overview_multiples_compact [data-testid="stVerticalBlock"] {
-                gap: 0.28rem;
+                gap: 0.42rem;
             }
             .st-key-overview_multiples_compact [data-testid="stHorizontalBlock"] {
-                gap: 0.6rem;
+                gap: 0.65rem;
+                align-items: stretch;
             }
             .st-key-overview_multiples_compact [data-testid="stMarkdownContainer"] h3 {
-                font-size: 1.08rem;
-                line-height: 1.22;
-                margin: 0.1rem 0 0.05rem 0;
+                font-size: 1.15rem;
+                line-height: 1.4;
+                margin: 0.4rem 0 0.35rem 0;
+                padding: 0.05rem 0 0.1rem 0;
                 letter-spacing: -0.01em;
+                overflow: visible;
             }
             .st-key-overview_multiples_compact [data-testid="stAlert"] {
-                margin-top: -0.05rem;
-                margin-bottom: -0.05rem;
-                padding: 0.35rem 0.55rem;
+                margin-top: 0.05rem;
+                margin-bottom: 0.05rem;
+                padding: 0.4rem 0.6rem;
                 min-height: 0;
             }
             .st-key-overview_multiples_compact [data-testid="stAlert"] p {
                 margin: 0;
-                font-size: 0.86rem;
-                line-height: 1.25;
+                font-size: 0.88rem;
+                line-height: 1.35;
             }
             .st-key-overview_multiples_compact [data-testid="stMetric"] {
-                padding: 0.25rem 0.4rem;
+                padding: 0.35rem 0.45rem;
+                min-height: 4.2rem;
+                box-sizing: border-box;
+                border: 1px solid rgba(128,128,128,0.22);
+                border-radius: 8px;
+                background: rgba(128,128,128,0.04);
             }
             .st-key-overview_multiples_compact [data-testid="stMarkdownContainer"] p {
-                margin-bottom: 0.15rem;
+                margin-bottom: 0.18rem;
             }
             .st-key-overview_multiples_compact [data-testid="stExpander"] {
-                margin-top: 0.1rem;
+                margin-top: 0.15rem;
             }
             </style>
             """,
@@ -6946,17 +7072,6 @@ def render_stock_analysis() -> None:
         )
         with st.container(key="overview_compact"):
             render_company_identity(ticker, badges["company_name"])
-            badge_columns = st.columns(
-                [1.1, 1.4, 1.0, 1.3, 4.0], gap="small"
-            )
-            badge_columns[0].metric("Security Type", badges["security_type"])
-            badge_columns[1].metric("Reporting Currency", badges["reporting_currency"])
-            badge_columns[2].metric("ADR Ratio", f"{badges['adr_ratio']:g}")
-            badge_columns[3].metric(
-                "Capital Model",
-                badges.get("capital_model_label")
-                or format_capital_model(badges["capital_model"], ticker=badges["ticker"]),
-            )
 
             other_flags = [
                 flag for flag in badges["quality_flags"]
@@ -6964,11 +7079,7 @@ def render_stock_analysis() -> None:
             ]
             if other_flags:
                 st.warning("Quality flags: " + " · ".join(other_flags))
-            else:
-                st.caption(
-                    f"SEC sync: {badges['sec_sync_status']} · "
-                    f"FYE: {badges['fiscal_year_end'] or 'N/A'}"
-                )
+            st.caption(format_sec_sync_caption(badges))
             if "FY_PROXY_TTM" in badges["quality_flags"]:
                 period, _form = _audited_label(ticker)
                 st.caption(

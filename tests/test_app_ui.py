@@ -1425,10 +1425,38 @@ def main() -> int:
         app_source = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
         check("แถบควบคุมบนสุด: columns vertical_alignment=bottom",
               'st.columns([2, 2, 1, 1], vertical_alignment="bottom")' in app_source)
-        check("หัวบริษัท: Logo + ชื่อใช้ flex gap 12",
-              "display:flex;align-items:center;gap:12px;" in app_source)
-        check("แถวข้อมูล 4 ช่องใช้สัดส่วน [1.1, 1.4, 1.0, 1.3, 4.0]",
-              '[1.1, 1.4, 1.0, 1.3, 4.0], gap="small"' in app_source)
+        check("หัวบริษัท: Logo 60px rounded + ชื่อ 1.9-2.1rem bold + compact metadata strip",
+              "width:60px;height:60px" in app_source
+              and "border-radius:14px" in app_source
+              and "font-size:2rem;font-weight:700" in app_source
+              and "Security Type: {security_type}" in app_source
+              and "Reporting Currency: {reporting_currency}" in app_source
+              and "ADR Ratio: {adr_text}" in app_source
+              and "Capital Model: {capital_model}" in app_source
+              and "font-size:0.84rem;line-height:1.25" in app_source
+              and "font-size:0.86rem;font-weight:600" in app_source,
+              "company header styles missing")
+        check("Overview: oversized badge st.metric cards removed",
+              'badge_columns = st.columns(' not in app_source
+              and 'badge_columns[0].metric("Security Type"' not in app_source
+              and 'badge_columns[1].metric("Reporting Currency"' not in app_source
+              and 'badge_columns[2].metric("ADR Ratio"' not in app_source
+              and 'badge_columns[3].metric(' not in app_source,
+              "old badge cards still present")
+        check("SEC sync timestamp helper: dd mm yy HH:MM + N/A fallback",
+              app.format_sec_sync_timestamp("2026-12-15T11:28:00.000Z") == "15 12 26 11:28"
+              and app.format_sec_sync_timestamp(None) == "N/A"
+              and app.format_sec_sync_timestamp("") == "N/A"
+              and app.format_sec_sync_timestamp("not-a-date") == "N/A"
+              and app.format_sec_sync_caption({
+                  "last_sec_sync_at": "2026-12-15T11:28:00.000Z",
+                  "fiscal_year_end": "11-01",
+              }) == "อัปเดต SEC ล่าสุด: 15 12 26 11:28 · ปิดงบปี (FYE): 11-01"
+              and "อัปเดต SEC ล่าสุด: N/A · ปิดงบปี (FYE): 11-01"
+              == app.format_sec_sync_caption({
+                  "last_sec_sync_at": None, "fiscal_year_end": "11-01",
+              }),
+              "sec sync format helper")
         check("Stock Analysis เริ่มต้น: มีตัวเลือกหุ้นทั้งหมดใน DB",
               {"เลือกหุ้น", "AVGO", "TSM", "GFS", "JPM"} <= set(at.selectbox[0].options),
               str(list(at.selectbox[0].options)))
@@ -1499,6 +1527,27 @@ def main() -> int:
 
         at.selectbox[0].set_value("AVGO").run()
         check("เลือก AVGO แล้วแสดงผลครบ", len(at.exception) == 0, str(list(at.exception)))
+        avgo_markdown_early = " ".join(str(item.value) for item in at.markdown)
+        avgo_caption_early = " ".join(str(item.value) for item in at.caption)
+        avgo_metric_labels = [item.label for item in at.metric]
+        check("Overview: enlarged company header + compact inline metadata strip",
+              "font-size:2rem;font-weight:700" in avgo_markdown_early
+              and "width:60px;height:60px" in avgo_markdown_early
+              and "Security Type: US" in avgo_markdown_early
+              and "Reporting Currency: USD" in avgo_markdown_early
+              and "ADR Ratio: 1" in avgo_markdown_early
+              and "Capital Model:" in avgo_markdown_early
+              and "Technology · Semiconductors" in avgo_markdown_early
+              and not ({"Security Type", "Reporting Currency", "ADR Ratio"}
+                       & set(avgo_metric_labels)),
+              str(avgo_metric_labels[:12]))
+        check("Overview: SEC sync caption uses dd mm yy HH:MM",
+              "อัปเดต SEC ล่าสุด:" in avgo_caption_early
+              and "SEC sync: complete" not in avgo_caption_early
+              and "ปิดงบปี (FYE): 11-01" in avgo_caption_early
+              and "อัปเดต SEC ล่าสุด: 14 12 26 11:27 · ปิดงบปี (FYE): 11-01"
+              in avgo_caption_early,
+              str([item.value for item in at.caption][:8]))
         all_tab_labels = [tab.label for tab in at.tabs]
         financial_submenus = [
             "งบกำไรขาดทุน", "งบดุล", "งบกระแสเงินสด",
@@ -2603,9 +2652,37 @@ def main() -> int:
               and '.st-key-overview_compact [data-testid="stHorizontalBlock"] { gap:' in app_source
               and '.st-key-overview_compact [data-testid="stMarkdownContainer"] h3' in app_source
               and '.st-key-overview_multiples_compact [data-testid="stAlert"]' in app_source
-              and 'font-size: 1.08rem' in app_source
+              and 'font-size: 1.15rem' in app_source
+              and 'margin: 0.4rem 0 0.35rem 0' in app_source
+              and 'line-height: 1.4' in app_source
               and 'st.markdown("### ข้อมูลตลาดล่าสุด (Yahoo Finance)")' in app_source,
               "overview compact CSS missing")
+        multiples_source = app_source[
+            app_source.index("def render_multiples_overview("):
+            app_source.index("def _fair_value_compare(")
+        ]
+        check("Overview ratios: uniform 5-column grid for SEC / Yahoo / model / efficiency rows",
+              "def _fill_metric_columns(columns, cards" in multiples_source
+              and "column.empty()" in multiples_source
+              and "sec_row_columns = st.columns(5, gap=\"small\")" in multiples_source
+              and "yahoo_dividend_columns = st.columns(5, gap=\"small\")" in multiples_source
+              and "model_row_columns = st.columns(5, gap=\"small\")" in multiples_source
+              and "extra_columns = st.columns(5, gap=\"small\")" in multiples_source
+              and "st.columns(3" not in multiples_source
+              and "extra_columns = st.columns(2" not in multiples_source,
+              "5-column grid missing")
+        multiples_css_source = app_source[
+            app_source.index(".st-key-overview_multiples_compact [data-testid=\"stVerticalBlock\"]"):
+            app_source.index(".st-key-overview_multiples_compact [data-testid=\"stExpander\"]")
+        ]
+        check("Overview ratios: header breathing room (no clipping) + uniform card styling",
+              "line-height: 1.4" in multiples_css_source
+              and "margin: 0.4rem 0 0.35rem 0" in multiples_css_source
+              and "margin-top: -" not in multiples_css_source
+              and "margin-bottom: -" not in multiples_css_source
+              and "min-height: 4.2rem" in multiples_css_source
+              and "border-radius: 8px" in multiples_css_source,
+              "multiples CSS clipping risk")
         app_source = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
         check("กราฟราคาไม่ซ้ำซ้อน: render_price_chart ถูกเรียกครั้งเดียว",
               app_source.count("render_price_chart(ticker)") == 1,
