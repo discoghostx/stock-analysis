@@ -465,6 +465,8 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
     ("CF", "capex"): (
         "PaymentsToAcquirePropertyPlantAndEquipment",
         "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
+        "AdditionsToPropertyPlantAndEquipment",
+        "PurchaseOfPropertyPlantAndEquipmentIntangibleAssetsOtherThanGoodwillInvestmentPropertyAndOtherNoncurrentAssets",
         "PaymentsToAcquireProductiveAssets",
         "CapitalExpendituresOfFPL",
         "IndependentPowerInvestments",
@@ -477,6 +479,7 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
     ),
     ("CF", "interest_paid"): (
         "InterestPaidNet", "InterestPaid",
+        "InterestPaidClassifiedAsOperatingActivities",
         "InterestPaidClassifiedAsFinancingActivities",
     ),
     ("CF", "beginning_cash"): (

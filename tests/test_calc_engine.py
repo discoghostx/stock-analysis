@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import sqlite3 as _sqlite3
 import sys
+from datetime import date
 from pathlib import Path
 os.environ.setdefault("STOCK_APP_SKIP_PRICE_HISTORY", "1")
 
@@ -26,7 +27,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.ingestor import _compute_technical_indicators  # noqa: E402
+from src.ingestor import (  # noqa: E402
+    TAG_PRIORITY,
+    _compute_technical_indicators,
+    _facts_from_dataframe,
+)
 from src.calc_engine import (  # noqa: E402
     ValuationParams,
     DCF_GROWTH_FLOOR,
@@ -47,6 +52,9 @@ from src.calc_engine import (  # noqa: E402
     build_price_zones,
     calculate_dcf_fair_value,
     dcf_relative_growth,
+    resolve_buy_zone_anchor,
+    _dcf_audit_breakdown,
+    _normalized_adjusted_fcff,
     calculate_sector_fair_value,
     historical_median_multiples,
     build_geographic_map_data,
@@ -1569,6 +1577,144 @@ def main() -> int:
 
     check("Ranking: ไม่รู้จัก criterion → ValueError",
           _raises(lambda: rank_stocks("not_a_criterion")))
+
+    ifrs_tag_rows = []
+    for concept, value in (
+        ("ifrs-full:CashFlowsFromUsedInOperatingActivities", 500_000_000.0),
+        ("ifrs-full:AdditionsToPropertyPlantAndEquipment", 80_000_000.0),
+        ("ifrs-full:InterestPaidClassifiedAsOperatingActivities", 12_000_000.0),
+        ("ifrs-full:InterestExpense", 45_000_000.0),
+        ("ifrs-full:IncomeTaxExpenseContinuingOperations", 60_000_000.0),
+    ):
+        statement = "IncomeStatement" if concept.endswith(("InterestExpense", "IncomeTaxExpenseContinuingOperations")) else "CashFlowStatement"
+        ifrs_tag_rows.append({
+            "concept": concept, "numeric_value": value, "is_dimensioned": False,
+            "statement_type": statement, "currency": "EUR",
+            "period_end": "2025-12-31", "period_instant": None,
+            "period_start": "2025-01-01", "fiscal_year": 2025,
+            "fiscal_period": "FY", "unit_ref": "EUR",
+        })
+    ifrs_facts = _facts_from_dataframe(
+        pd.DataFrame(ifrs_tag_rows), "EUR", "20-F", "000IFRS", date(2026, 3, 1), 1, "NOK"
+    )
+    ifrs_line_items = {(fact.line_item, fact.statement_type) for fact in ifrs_facts}
+    check("IFRS 20-F tags map to OCF / CapEx / interest / tax canonical inputs",
+          ("ocf", "CF") in ifrs_line_items
+          and ("capex", "CF") in ifrs_line_items
+          and ("interest_paid", "CF") in ifrs_line_items
+          and ("interest_expense", "IS") in ifrs_line_items
+          and ("income_tax_expense", "IS") in ifrs_line_items
+          and "AdditionsToPropertyPlantAndEquipment" in TAG_PRIORITY[("CF", "capex")]
+          and "InterestPaidClassifiedAsOperatingActivities"
+              in TAG_PRIORITY[("CF", "interest_paid")]
+          and "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"
+              in TAG_PRIORITY[("CF", "capex")],
+          str(sorted(ifrs_line_items)))
+    fcff_mem = _sqlite3.connect(":memory:")
+    fcff_mem.row_factory = _sqlite3.Row
+    fcff_mem.executescript("""
+        CREATE TABLE canonical_financials (
+            ticker TEXT, statement_type TEXT, line_item TEXT,
+            period_type TEXT, period_start_date TEXT, period_end_date TEXT,
+            fiscal_year INTEGER, fiscal_period TEXT, value_usd REAL,
+            source_tag TEXT, source_taxonomy TEXT, fx_to_usd REAL,
+            filed_date TEXT
+        );
+    """)
+    fcff_mem.executemany(
+        "INSERT INTO canonical_financials VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            ("NOKX", "CF", "ocf", "Y", "2025-01-01", "2025-12-31", 2025, "FY", 100.0, "CashFlowsFromUsedInOperatingActivities", "ifrs-full", 1.0, "2026-03-01"),
+            ("NOKX", "CF", "capex", "Y", "2025-01-01", "2025-12-31", 2025, "FY", 30.0, "AdditionsToPropertyPlantAndEquipment", "ifrs-full", 1.0, "2026-03-01"),
+            ("NOKX", "CF", "ocf", "Y", "2024-01-01", "2024-12-31", 2024, "FY", 90.0, "CashFlowsFromUsedInOperatingActivities", "ifrs-full", 1.0, "2025-03-01"),
+            ("NOKX", "CF", "capex", "Y", "2024-01-01", "2024-12-31", 2024, "FY", 20.0, "AdditionsToPropertyPlantAndEquipment", "ifrs-full", 1.0, "2025-03-01"),
+            ("NOKX", "IS", "interest_expense", "Y", "2024-01-01", "2024-12-31", 2024, "FY", 10.0, "InterestExpense", "ifrs-full", 1.0, "2025-03-01"),
+            ("NOKX", "CF", "ocf", "Y", "2023-01-01", "2023-12-31", 2023, "FY", 80.0, "CashFlowsFromUsedInOperatingActivities", "ifrs-full", 1.0, "2024-03-01"),
+            ("NOKX", "CF", "capex", "Y", "2023-01-01", "2023-12-31", 2023, "FY", 10.0, "AdditionsToPropertyPlantAndEquipment", "ifrs-full", 1.0, "2024-03-01"),
+            ("NOKX", "IS", "interest_expense", "Y", "2023-01-01", "2023-12-31", 2023, "FY", 5.0, "InterestExpense", "ifrs-full", 1.0, "2024-03-01"),
+        ],
+    )
+    nok_norm = _normalized_adjusted_fcff(
+        fcff_mem, "NOKX", {"tax_interest": 0.20, "tax_sbc": 0.0}, 3
+    )
+    fcff_mem.close()
+    check("Normalized 3Y FCFF: missing interest proxy falls back to OCF - CapEx per period",
+          nok_norm.get("value") is not None
+          and nok_norm.get("years") == 3
+          and 2025 in (nok_norm.get("fallback_years") or [])
+          and "fcff_ocf_minus_capex_fallback" in (nok_norm.get("flags") or [])
+          and abs(nok_norm["value"] - ((70.0 + (90.0 + 10.0 * 0.8 - 20.0) + (80.0 + 5.0 * 0.8 - 10.0)) / 3.0)) < 1e-6,
+          str(nok_norm))
+    two_year_mem = _sqlite3.connect(":memory:")
+    two_year_mem.row_factory = _sqlite3.Row
+    two_year_mem.executescript("""
+        CREATE TABLE canonical_financials (
+            ticker TEXT, statement_type TEXT, line_item TEXT,
+            period_type TEXT, period_start_date TEXT, period_end_date TEXT,
+            fiscal_year INTEGER, fiscal_period TEXT, value_usd REAL,
+            source_tag TEXT, source_taxonomy TEXT, fx_to_usd REAL,
+            filed_date TEXT
+        );
+    """)
+    two_year_mem.executemany(
+        "INSERT INTO canonical_financials VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            ("NOK2", "CF", "ocf", "Y", "2025-01-01", "2025-12-31", 2025, "FY", 100.0, "CashFlowsFromUsedInOperatingActivities", "ifrs-full", 1.0, "2026-03-01"),
+            ("NOK2", "CF", "ocf", "Y", "2024-01-01", "2024-12-31", 2024, "FY", 90.0, "CashFlowsFromUsedInOperatingActivities", "ifrs-full", 1.0, "2025-03-01"),
+            ("NOK2", "CF", "capex", "Y", "2024-01-01", "2024-12-31", 2024, "FY", 20.0, "AdditionsToPropertyPlantAndEquipment", "ifrs-full", 1.0, "2025-03-01"),
+            ("NOK2", "IS", "interest_expense", "Y", "2024-01-01", "2024-12-31", 2024, "FY", 10.0, "InterestExpense", "ifrs-full", 1.0, "2025-03-01"),
+            ("NOK2", "CF", "ocf", "Y", "2023-01-01", "2023-12-31", 2023, "FY", 80.0, "CashFlowsFromUsedInOperatingActivities", "ifrs-full", 1.0, "2024-03-01"),
+            ("NOK2", "CF", "capex", "Y", "2023-01-01", "2023-12-31", 2023, "FY", 10.0, "AdditionsToPropertyPlantAndEquipment", "ifrs-full", 1.0, "2024-03-01"),
+        ],
+    )
+    nok_two = _normalized_adjusted_fcff(
+        two_year_mem, "NOK2", {"tax_interest": 0.20, "tax_sbc": 0.0}, 3
+    )
+    two_year_mem.close()
+    check("Normalized 3Y FCFF: averages available valid annual periods (minimum 2)",
+          nok_two.get("value") is not None
+          and nok_two.get("years") == 2
+          and abs(nok_two["value"] - ((90.0 + 10.0 * 0.8 - 20.0) + 70.0) / 2.0) < 1e-6,
+          str(nok_two))
+    partial_audit = _dcf_audit_breakdown(
+        None, shares=100.0, growth=0.10, terminal_growth=0.025,
+        discount=0.085, net_cash=500_000_000_000.0,
+        details={
+            "wacc": 0.085, "ke": 0.09, "kd": 0.04,
+            "tax_wacc": 0.21, "tax_interest": 0.21,
+            "net_cash": 500_000_000_000.0,
+            "flags": ["fcff_missing"],
+        },
+    )
+    check("DCF Audit Breakdown: WACC / K_e / K_d / tax / Net Cash still populated when FCFF is N/A",
+          partial_audit.get("base_fcf") is None
+          and partial_audit.get("wacc") == 0.085
+          and partial_audit.get("ke") == 0.09
+          and partial_audit.get("kd") == 0.04
+          and partial_audit.get("tax_wacc") == 0.21
+          and partial_audit.get("tax_interest") == 0.21
+          and partial_audit.get("net_cash") == 500_000_000_000.0
+          and partial_audit.get("reason") == "FCFF_MISSING",
+          str(partial_audit))
+    fallback_anchor = resolve_buy_zone_anchor(None, 120.0, 100.0)
+    dcf_anchor = resolve_buy_zone_anchor(130.0, 120.0, 100.0)
+    fallback_zones = build_price_zones(
+        None,
+        {"ticker": "TEST", "capital_model": "asset_heavy",
+         "price": 100.0, "primary_intrinsic_value": None},
+        base_fair_value=fallback_anchor["value"],
+        base_source=fallback_anchor["source"],
+    )
+    check("Buy Zone fallback: DCF N/A → Sector/Relative + Graham average + badge",
+          fallback_anchor.get("fallback")
+          and fallback_anchor.get("badge") == "อ้างอิง Relative/Graham Fair Value"
+          and close(fallback_anchor.get("value"), 110.0)
+          and not dcf_anchor.get("fallback")
+          and close(dcf_anchor.get("value"), 130.0)
+          and fallback_zones.get("base_source") == "อ้างอิง Relative/Graham Fair Value"
+          and close(fallback_zones.get("base_fair_value"), 110.0)
+          and fallback_zones.get("status") in ("BUY", "FAIR", "EXPENSIVE"),
+          str((fallback_anchor, dcf_anchor, fallback_zones)))
 
     print("\n=== RESULT ===")
     if failures:

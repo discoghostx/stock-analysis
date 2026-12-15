@@ -972,19 +972,74 @@ def _adjusted_fcff_parts(conn, ticker: str, mode: str, tax: dict,
     }
 
 
+def _plain_fcf_fallback_part(conn, ticker: str, year: int) -> dict | None:
+    """Fallback FCF = OCF - CapEx when a secondary FCFF field is missing."""
+    ocf = _flow_meta(conn, ticker, "CF", "ocf", year)
+    capex = _flow_meta(conn, ticker, "CF", "capex", year)
+    if (ocf is None or ocf.get("value_usd") is None
+            or capex is None or capex.get("value_usd") is None):
+        return None
+    ocf_value = _f(ocf.get("value_usd"))
+    capex_value = _f(capex.get("value_usd"))
+    if ocf_value is None or capex_value is None:
+        return None
+    fcff = ocf_value - capex_value
+    return {
+        "fcff": fcff,
+        "ocf": ocf_value,
+        "capex": capex_value,
+        "intangible_capex": 0.0,
+        "capex_total": capex_value,
+        "capex_scope": "ppe_only_proxy",
+        "sbc": 0.0,
+        "cash_interest_paid_ocf": 0.0,
+        "cash_interest_received_ocf": 0.0,
+        "interest_source": "normalized_3y_fcf_fallback",
+        "interest_source_tag": None,
+        "interest_income_source": "normalized_3y_fcf_fallback",
+        "interest_income_source_tag": None,
+        "fx_fcf": _f(ocf.get("fx_to_usd")),
+        "fx_balance": _f(capex.get("fx_to_usd")),
+        "fcf_method": ocf.get("method") or "annual",
+        "fallback_year": year,
+        "flags": [
+            "fcff_ocf_minus_capex_fallback",
+            "interest_paid_missing_secondary_adjustment",
+            "capex_scope_ppe_only_proxy",
+        ],
+    }
+
+
 def _normalized_adjusted_fcff(conn, ticker: str, tax: dict, years: int = 3) -> dict:
     annual = _annual_data(conn, ticker)
     parts = []
+    fallback_years: list[int] = []
     for year, _row in sorted(annual.items(), reverse=True)[:years]:
         item = _adjusted_fcff_parts(conn, ticker, "annual", tax, year)
+        if item is None or item.get("fcff") is None:
+            item = _plain_fcf_fallback_part(conn, ticker, year)
+            if item is not None:
+                fallback_years.append(int(year))
         if item is not None and item.get("fcff") is not None:
             parts.append(item)
-    if not parts:
-        return {"value": None, "parts": [], "years": 0, "flags": ["fcff_missing"]}
-    value = sum(item["fcff"] for item in parts) / len(parts)
     flags = [flag for item in parts for flag in item.get("flags", [])]
-    return {"value": value, "parts": parts, "years": len(parts),
-            "flags": list(dict.fromkeys(flags))}
+    if len(parts) < 2:
+        flags.append("normalized_fcff_min_years_not_met")
+        return {
+            "value": None,
+            "parts": parts,
+            "years": len(parts),
+            "fallback_years": fallback_years,
+            "flags": list(dict.fromkeys(flags or ["fcff_missing"])),
+        }
+    value = sum(item["fcff"] for item in parts) / len(parts)
+    return {
+        "value": value,
+        "parts": parts,
+        "years": len(parts),
+        "fallback_years": fallback_years,
+        "flags": list(dict.fromkeys(flags)),
+    }
 
 
 def _latest_bs_meta(conn, ticker: str, line_item: str, offset: int = 0) -> dict | None:
@@ -1209,7 +1264,23 @@ def _dcf_audit_breakdown(fcf, net_debt=None, shares=None, growth=None,
     if net_cash is None and net_debt is not None:
         net_cash = -net_debt
     if fcf is None:
-        return {}
+        partial = {
+            "base_fcf": None,
+            "net_cash": net_cash,
+            "net_debt": -net_cash if net_cash is not None else None,
+            "diluted_shares": shares,
+            "shares_0": shares,
+            "growth": growth,
+            "terminal_growth": terminal_growth,
+            "discount_rate": discount,
+            "wacc": discount,
+            "years": years,
+            "fair_value_per_share": None,
+            "reason": "FCFF_MISSING",
+        }
+        if details:
+            partial.update(details)
+        return partial
     if fcf <= 0 and allow_nonpositive:
         if (shares is None or shares <= 0 or net_cash is None
                 or discount is None or terminal_growth is None
@@ -1761,10 +1832,51 @@ def simulate_graham_scales(eps: float | None, aaa_yield: float | None,
     return rows
 
 
+def resolve_buy_zone_anchor(
+    dcf_fair_value: float | None,
+    sector_fair_value: float | None = None,
+    graham_fair_value: float | None = None,
+) -> dict:
+    """Choose Buy Zone anchor: DCF Base first, then Relative/Graham fallback."""
+    dcf = _f(dcf_fair_value)
+    if dcf is not None and dcf > 0:
+        return {
+            "value": dcf,
+            "source": "DCF Base Case",
+            "fallback": False,
+            "badge": None,
+        }
+    sector = _f(sector_fair_value)
+    graham = _f(graham_fair_value)
+    candidates = []
+    if sector is not None and sector > 0:
+        candidates.append(("Sector/Relative", sector))
+    if graham is not None and graham > 0:
+        candidates.append(("Graham", graham))
+    if not candidates:
+        return {
+            "value": None,
+            "source": "N/A",
+            "fallback": False,
+            "badge": None,
+            "components": [],
+        }
+    value = sum(item[1] for item in candidates) / len(candidates)
+    badge = "อ้างอิง Relative/Graham Fair Value"
+    return {
+        "value": value,
+        "source": badge,
+        "fallback": True,
+        "badge": badge,
+        "components": [item[0] for item in candidates],
+    }
+
+
 def build_price_zones(ticker: str | None = None,
                       valuation: StockValuation | dict | None = None,
                       db_path: str | Path | None = None,
-                      base_fair_value: float | None = None) -> dict:
+                      base_fair_value: float | None = None,
+                      base_source: str | None = None) -> dict:
     """Build simple 80%/110% buy-fair-expensive price zones.
 
     ``valuation`` may be a StockValuation or its dict form. For asset models
@@ -1784,11 +1896,12 @@ def build_price_zones(ticker: str | None = None,
     model = normalize_capital_model(data.get("capital_model"))
     assumptions = data.get("dcf_assumptions") or {}
     base_value = None
-    base_source = None
     if base_fair_value is not None:
         base_value = _f(base_fair_value)
-        base_source = ("DCF Base Case" if model in {"asset_light", "asset_heavy", "unclassified"}
-                       else (data.get("primary_valuation_model") or "Primary Group Model"))
+        base_source = base_source or (
+            "DCF Base Case" if model in {"asset_light", "asset_heavy", "unclassified"}
+            else (data.get("primary_valuation_model") or "Primary Group Model")
+        )
     elif model in {"asset_light", "asset_heavy", "unclassified"}:
         try:
             dcf = calculate_dcf_fair_value(ticker, db_path=db_path)

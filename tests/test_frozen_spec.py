@@ -74,10 +74,12 @@ def test_tag_mapping_interest_paid():
     assert TAG_PRIORITY[("CF", "interest_paid")] == (
         "InterestPaidNet",
         "InterestPaid",
+        "InterestPaidClassifiedAsOperatingActivities",
         "InterestPaidClassifiedAsFinancingActivities",
     )
     assert CONCEPT_INDEX[("CF", "InterestPaidNet")][0] == "interest_paid"
     assert CONCEPT_INDEX[("CF", "InterestPaid")][0] == "interest_paid"
+    assert CONCEPT_INDEX[("CF", "InterestPaidClassifiedAsOperatingActivities")][0] == "interest_paid"
     assert CONCEPT_INDEX[("CF", "InterestPaidClassifiedAsFinancingActivities")][0] == "interest_paid"
 
 

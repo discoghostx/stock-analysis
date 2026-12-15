@@ -49,6 +49,7 @@ from src.calc_engine import (
     build_geographic_map_data,
     classify_rpo_backlog_kpi,
     convert_operational_kpi_value,
+    resolve_buy_zone_anchor,
     load_kpi_fx_map,
     build_price_zones,
     calculate_dcf_fair_value,
@@ -3624,10 +3625,22 @@ def render_valuation(ticker: str) -> None:
             f"g = 8% · {_fair_value_compare(graham_base, price)}"
         )
 
-        primary_fair = dcf_fair.get("fair_value") if model in {
-            "asset_light", "asset_heavy", "unclassified"
-        } else sector_fair.get("fair_value")
-        zones = build_price_zones(ticker, valuation, base_fair_value=primary_fair)
+        anchor = resolve_buy_zone_anchor(
+            dcf_fair.get("fair_value"),
+            sector_fair.get("fair_value"),
+            graham_base,
+        )
+        primary_fair = anchor.get("value")
+        if anchor.get("fallback"):
+            st.caption(
+                "อ้างอิง Relative/Graham Fair Value — ใช้ Sector/Relative "
+                "หรือค่าเฉลี่ย Sector/Relative + Graham แทน DCF Base ที่ N/A"
+            )
+        zones = build_price_zones(
+            ticker, valuation,
+            base_fair_value=primary_fair,
+            base_source=anchor.get("source"),
+        )
         status = zones.get("status")
         if status == "BUY":
             st.success(zones.get("message"))

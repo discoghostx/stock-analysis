@@ -5313,6 +5313,109 @@ def main() -> int:
               in sec6_caption_text,
           str((sec6_md_text[-400:], sec6_caption_text[-300:], sec6_info)))
 
+    valuation_missing_fcff = {
+        "ticker": "TESTV", "price": 100.0, "capital_model": "asset_heavy",
+        "capital_model_label": "Asset Heavy", "graham_ttm_eps": 5.0,
+        "graham_aaa_yield": 4.5, "eps_cagr_3y": 0.10, "eps_cagr_5y": 0.10,
+        "analyst_growth_3y": 0.10,
+    }
+    dcf_missing_fcff = {
+        "fair_value": None, "source": "Adjusted FCFF (Normalized 3Y)",
+        "growth_pct": 10.0, "wacc_pct": 8.5, "warnings": [],
+        "scenarios": [
+            {"name": "Bear", "fair_value": None, "wacc_pct": 10.0},
+            {"name": "Base", "fair_value": None, "wacc_pct": 8.5},
+            {"name": "Bull", "fair_value": None, "wacc_pct": 7.0},
+        ],
+        "audit": {
+            "base_fcf": None, "net_cash": 500_000_000_000.0,
+            "wacc": 0.085, "ke": 0.09, "kd": 0.04,
+            "tax_wacc": 0.21, "tax_interest": 0.21, "tax_sbc": 0.0,
+            "shares_0": 100.0, "growth": 0.10, "terminal_growth": 0.025,
+            "flags": ["fcff_missing"], "tax_wacc_source": "normalized_etr_proxy",
+            "tax_interest_source": "normalized_etr_proxy",
+        },
+    }
+    sector_mock = {
+        "fair_value": 120.0, "primary_method": "EV/EBITDA", "methods": [],
+    }
+    graham_mock_rows = [{
+        "growth_pct": 8.0, "สเกล Growth (g)": "8%",
+        "Graham Intrinsic Value ($)": 100.0, "Margin of Safety (%)": 0.0,
+    }]
+    val_metrics, val_captions, val_infos, val_frames = [], [], [], []
+    val_session = mock.MagicMock()
+    val_session.get.side_effect = lambda key, default=None: default
+
+    def _fake_value_columns(spec, **kwargs):
+        count = spec if isinstance(spec, int) else len(spec)
+        columns = []
+        for _ in range(count):
+            column = mock.MagicMock()
+            column.metric.side_effect = lambda label, value, *a, **k: val_metrics.append((label, value))
+            column.caption.side_effect = lambda text, *a, **k: val_captions.append(str(text))
+            columns.append(column)
+        return columns
+
+    with (
+        mock.patch.object(app, "cached_default_valuation",
+                          return_value=valuation_missing_fcff),
+        mock.patch.object(app, "cached_dcf_fair_value",
+                          return_value=dcf_missing_fcff),
+        mock.patch.object(app, "cached_sector_fair_value",
+                          return_value=sector_mock),
+        mock.patch.object(app, "simulate_graham_scales",
+                          return_value=graham_mock_rows),
+        mock.patch.object(
+            app.st, "radio",
+            return_value="Adjusted FCFF — Normalized 3Y (แนะนำสำหรับธุรกิจลงทุนหนัก)"),
+        mock.patch.object(app.st, "session_state", val_session),
+        mock.patch.object(app.st, "subheader"),
+        mock.patch.object(app.st, "markdown"),
+        mock.patch.object(app.st, "divider"),
+        mock.patch.object(app.st, "warning"),
+        mock.patch.object(app.st, "error"),
+        mock.patch.object(app.st, "success"),
+        mock.patch.object(app.st, "info",
+                          side_effect=lambda *a, **k: val_infos.append(" ".join(str(x) for x in a))),
+        mock.patch.object(app.st, "caption",
+                          side_effect=lambda *a, **k: val_captions.append(" ".join(str(x) for x in a))),
+        mock.patch.object(app.st, "columns", side_effect=_fake_value_columns),
+        mock.patch.object(app.st, "container", side_effect=lambda *a, **k: mock.MagicMock()),
+        mock.patch.object(app.st, "expander", side_effect=lambda *a, **k: mock.MagicMock()),
+        mock.patch.object(app.st, "dataframe",
+                          side_effect=lambda frame, **k: val_frames.append(frame)),
+        mock.patch.object(app.st, "column_config", mock.MagicMock()),
+    ):
+        app.render_valuation("TESTV")
+    val_audit_frame = next(
+        (frame for frame in val_frames
+         if isinstance(frame, pd.DataFrame)
+         and list(frame.columns) == ["รายการ", "ค่า"]),
+        None,
+    )
+    val_audit_map = (
+        dict(zip(val_audit_frame["รายการ"].astype(str), val_audit_frame["ค่า"].astype(str)))
+        if val_audit_frame is not None else {}
+    )
+    val_metric_map = dict(val_metrics)
+    val_caption_text = " ".join(val_captions)
+    check("Audit Breakdown UI: WACC / K_e / K_d / tax / Net Cash shown when FCFF N/A",
+          val_audit_map.get("Adjusted FCFF ฐานคำนวณ") == "N/A"
+          and val_audit_map.get("WACC") == "8.50%"
+          and val_audit_map.get("K_e (Cost of Equity)") == "9.00%"
+          and val_audit_map.get("K_d (Cost of Debt)") == "4.00%"
+          and val_audit_map.get("T_WACC") == "21.00%"
+          and val_audit_map.get("T_i (Interest Tax)") == "21.00%"
+          and "500.00B" in str(val_audit_map.get("Net Cash (Cash − Debt รวม Lease)", "")),
+          str(val_audit_map))
+    check("Buy Zone UI fallback: DCF N/A → average Sector + Graham with badge and zones",
+          val_metric_map.get("1. DCF Fair Value (Base)") == "N/A"
+          and val_metric_map.get("🟢 โซนน่าซื้อ") == "< $88.00"
+          and "อ้างอิง Relative/Graham Fair Value" in val_caption_text
+          and "ไม่สามารถประเมินโซนราคาได้" not in " ".join(val_infos),
+          str((val_metric_map, val_caption_text[-400:], val_infos)))
+
     print("\n=== RESULT ===")
     if failures:
         print(f"FAILED — {len(failures)}/{checks} checks ล้มเหลว")
