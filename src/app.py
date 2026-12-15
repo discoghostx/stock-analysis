@@ -2285,6 +2285,16 @@ def render_net_income_bridge(ticker: str, view: str = "annual",
     st.dataframe(data["table"].reset_index(), hide_index=True)
 
 
+def render_dividends_buybacks_vs_fcf(ticker: str, chart_type: str) -> None:
+    """Dividends + Buybacks vs FCF sub-menu (moved from CF section)."""
+    annual_label = st.session_state.get("annual_range_label", "10 ปี")
+    years = ANNUAL_YEARS.get(annual_label, 10)
+    st.caption(
+        f"ช่วงเวลารายปี: {annual_label} (ซิงก์กับตัวเลือกช่วงเวลารายปีของงบการเงิน)"
+    )
+    render_payout_section(ticker, years, chart_type)
+
+
 SUPPLEMENTAL_NON_GAAP_ROWS = (
     ("operating_expenses_subtotal", "Operating Expenses Subtotal", "money"),
     ("non_operating_total", "Non-Operating Total", "money"),
@@ -2525,8 +2535,6 @@ def render_statement_pair(ticker: str, statement_type: str, title: str,
             render_net_income_bridge(ticker, view="quarterly", quarters=quarter_count)
         render_dual_charts(ticker, statement_type, "quarterly", None,
                            quarter_count, chart_type)
-    if statement_type == "CF":
-        render_payout_section(ticker, annual_years, chart_type)
     if statement_type == "IS":
         render_supplemental_non_gaap(ticker, view="annual", years=annual_years)
     st.divider()
@@ -6511,12 +6519,20 @@ def render_stock_analysis() -> None:
             index=1,
             key="chart_type_global",
         )
-        for statement_type, title in (
-            ("IS", "งบกำไรขาดทุน"),
-            ("BS", "งบดุล"),
-            ("CF", "งบกระแสเงินสด"),
-        ):
-            render_statement_pair(ticker, statement_type, title, chart_type)
+        fin_is_tab, fin_bs_tab, fin_cf_tab, fin_div_tab = st.tabs([
+            "งบกำไรขาดทุน",
+            "งบดุล",
+            "งบกระแสเงินสด",
+            "Dividends + Buybacks vs FCF",
+        ])
+        with fin_is_tab:
+            render_statement_pair(ticker, "IS", "งบกำไรขาดทุน", chart_type)
+        with fin_bs_tab:
+            render_statement_pair(ticker, "BS", "งบดุล", chart_type)
+        with fin_cf_tab:
+            render_statement_pair(ticker, "CF", "งบกระแสเงินสด", chart_type)
+        with fin_div_tab:
+            render_dividends_buybacks_vs_fcf(ticker, chart_type)
 
     with tab_revenue:
         render_compact_company_identity(ticker, badges["company_name"], badges["capital_model"])

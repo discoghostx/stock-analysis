@@ -1337,19 +1337,66 @@ def main() -> int:
         at.selectbox[0].set_value("AVGO").run()
         check("เลือก AVGO แล้วแสดงผลครบ", len(at.exception) == 0, str(list(at.exception)))
         all_tab_labels = [tab.label for tab in at.tabs]
-        check("render Stock Analysis: 6 tabs + AI sub-tabs + Export PDF",
-              all_tab_labels[:6] ==
+        financial_submenus = [
+            "งบกำไรขาดทุน", "งบดุล", "งบกระแสเงินสด",
+            "Dividends + Buybacks vs FCF",
+        ]
+        top_level_tabs = [
+            label for label in all_tab_labels if label not in financial_submenus
+        ]
+        check("render Stock Analysis: 6 tabs + 4 financial sub-menus + AI sub-tabs + Export PDF",
+              top_level_tabs[:6] ==
               ["Overview", "งบการเงิน", "เจาะลึกรายได้และมาร์จิ้น",
                "Valuation Engine", "ข่าว", "AI Analysis"]
               and "🖥️ Local AI" in all_tab_labels
               and "☁️ DeepSeek API" in all_tab_labels
               and "📄 Export PDF" in all_tab_labels,
               str(all_tab_labels))
+        check("งบการเงิน: 4 sub-menus exact order (IS, BS, CF, Dividends+Buybacks vs FCF)",
+              [label for label in all_tab_labels if label in financial_submenus]
+              == financial_submenus
+              and all_tab_labels.index("งบการเงิน")
+              < all_tab_labels.index("งบกำไรขาดทุน")
+              < all_tab_labels.index("งบดุล")
+              < all_tab_labels.index("งบกระแสเงินสด")
+              < all_tab_labels.index("Dividends + Buybacks vs FCF")
+              < all_tab_labels.index("เจาะลึกรายได้และมาร์จิ้น"),
+              str(all_tab_labels))
         app_source = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
         check("Tabs อยู่เหนือโลโก้หุ้น",
               app_source.index("tab_overview, tab_financials") <
               app_source.index("render_company_identity(ticker, badges[\"company_name\"])"),
               "tab declaration/logo order")
+        fin_section = app_source[
+            app_source.index("with tab_financials:"):
+            app_source.index("with tab_revenue:")
+        ]
+        pair_source = app_source[
+            app_source.index("def render_statement_pair("):
+            app_source.index("def format_enterprise_value(")
+        ]
+        check("งบการเงิน mapping: subtab content order + no duplicate/dropped components",
+              fin_section.index("st.tabs([")
+              < fin_section.index('with fin_is_tab:')
+              < fin_section.index('with fin_bs_tab:')
+              < fin_section.index('with fin_cf_tab:')
+              < fin_section.index('with fin_div_tab:')
+              and 'render_statement_pair(ticker, "IS", "งบกำไรขาดทุน", chart_type)'
+              in fin_section
+              and 'render_statement_pair(ticker, "BS", "งบดุล", chart_type)'
+              in fin_section
+              and 'render_statement_pair(ticker, "CF", "งบกระแสเงินสด", chart_type)'
+              in fin_section
+              and "render_dividends_buybacks_vs_fcf(ticker, chart_type)"
+              in fin_section
+              and app_source.count('render_statement_pair(ticker, "IS"') == 1
+              and app_source.count('render_statement_pair(ticker, "BS"') == 1
+              and app_source.count('render_statement_pair(ticker, "CF"') == 1
+              and app_source.count("render_payout_section(ticker, years") == 1
+              and "render_payout_section" not in pair_source
+              and 'render_net_income_bridge(ticker, view="annual"' in pair_source
+              and 'render_supplemental_non_gaap(ticker, view="annual"' in pair_source,
+              "financial sub-tab mapping")
         check("Overview: เนื้อหาถึงกราฟราคาในแท็บแรก",
               "ภาพรวมหุ้น (Overview)" in " ".join(
                   str(item.value) for item in at.markdown)
