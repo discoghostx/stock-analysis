@@ -2464,6 +2464,502 @@ def render_market_ticker_strip(items: list[dict] | None = None) -> None:
     st.markdown(build_market_ticker_strip_html(items), unsafe_allow_html=True)
 
 
+FINVIZ_HEATMAP_SCALE = [
+    [0.0, "#c92a2a"],
+    [0.5, "#262930"],
+    [1.0, "#00b805"],
+]
+MARKET_HEATMAP_TIMEFRAMES = ("1D", "5D", "1M", "YTD")
+
+
+def build_aaa_yield_card_html(latest: dict | None = None) -> str:
+    if latest is None:
+        try:
+            latest = load_latest_macro()
+        except Exception:
+            latest = {}
+    entry = latest.get("AAA") if isinstance(latest, dict) else None
+    value = _coerce_float(entry.get("value")) if entry else None
+    previous = None
+    if value is not None:
+        try:
+            history = load_macro_history("AAA")
+            if history is not None and not history.empty and "value" in history.columns:
+                values = [
+                    parsed for parsed in
+                    (_coerce_float(item) for item in history["value"].tolist())
+                    if parsed is not None
+                ]
+                if values:
+                    if value is None:
+                        value = values[-1]
+                    if len(values) > 1:
+                        previous = values[-2]
+        except Exception:
+            previous = None
+    if value is None:
+        value_text = "N/A"
+        delta_text = "N/A"
+        delta_class = "flat"
+    else:
+        value_text = f"{value:.2f}%"
+        if previous is not None:
+            change = value - previous
+            pct = change / previous * 100.0 if previous else 0.0
+            delta_text = f"{change:+.2f}% ({pct:+.2f}%)"
+            delta_class = "up" if change >= 0 else "down"
+        else:
+            delta_text = "--"
+            delta_class = "flat"
+    return f"""
+    <style>
+    .aaa-yield-card {{
+        margin-top: 10px;
+        padding: 12px 14px;
+        background: #161a1e;
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        border-radius: 10px;
+        max-width: 320px;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+    }}
+    .aaa-yield-name {{
+        color: #4da6ff;
+        font-size: 0.86rem;
+        font-weight: 700;
+    }}
+    .aaa-yield-value {{
+        color: #ffffff;
+        font-size: 1.35rem;
+        font-weight: 800;
+        line-height: 1.3;
+    }}
+    .aaa-yield-delta {{ font-size: 0.84rem; font-weight: 700; }}
+    .aaa-yield-delta.up {{ color: #00c805; }}
+    .aaa-yield-delta.down {{ color: #ff3b30; }}
+    .aaa-yield-delta.flat {{ color: #8b949e; }}
+    </style>
+    <div class="aaa-yield-card" data-series="AAA">
+        <div class="aaa-yield-name">AAA Corporate Yield</div>
+        <div class="aaa-yield-value">{html.escape(value_text)}</div>
+        <div class="aaa-yield-delta {delta_class}">{html.escape(delta_text)}</div>
+    </div>
+    """
+
+
+def render_aaa_corporate_yield_card(latest: dict | None = None) -> None:
+    st.markdown(build_aaa_yield_card_html(latest), unsafe_allow_html=True)
+
+
+def _fallback_market_heatmap_item(ticker: str) -> dict:
+    return {
+        "ticker": ticker,
+        "sector": "Other",
+        "industry": "General",
+        "market_cap": 1.0,
+        "price": None,
+        "returns": {"1D": 0.0, "5D": 0.0, "1M": 0.0, "YTD": 0.0},
+        "return_1d": 0.0,
+        "return_5d": 0.0,
+        "return_1m": 0.0,
+        "return_ytd": 0.0,
+    }
+
+
+def _extract_close_series_with_dates(history) -> tuple[list[float], list]:
+    if history is None or getattr(history, "empty", True):
+        return [], []
+    try:
+        columns = history.columns
+        series = None
+        if "Close" in columns:
+            series = history["Close"]
+        elif isinstance(columns, pd.MultiIndex):
+            for column in columns:
+                if any(str(part).lower() == "close" for part in column):
+                    series = history[column]
+                    break
+        elif "close" in [str(column).lower() for column in columns]:
+            close_col = next(column for column in columns if str(column).lower() == "close")
+            series = history[close_col]
+        if series is None:
+            return [], []
+        if isinstance(series, pd.DataFrame):
+            series = series.iloc[:, 0]
+        closes: list[float] = []
+        dates: list = []
+        for idx, raw in series.items():
+            parsed = _coerce_float(raw)
+            if parsed is None:
+                continue
+            day = None
+            try:
+                stamp = pd.Timestamp(idx)
+                if not pd.isna(stamp):
+                    day = stamp.date()
+            except Exception:
+                day = None
+            closes.append(parsed)
+            dates.append(day)
+        return closes, dates
+    except Exception:
+        return [], []
+
+
+def _pct_return_from_base(latest: float | None, base: float | None) -> float:
+    if latest is None or base is None or base == 0:
+        return 0.0
+    try:
+        return float((latest - base) / abs(base) * 100.0)
+    except Exception:
+        return 0.0
+
+
+def _compute_heatmap_returns(closes: list[float], dates: list, info: dict) -> dict:
+    latest = closes[-1] if closes else _coerce_float(
+        info.get("currentPrice") or info.get("regularMarketPrice")
+    )
+    if len(closes) < 2 or latest is None:
+        one_day = _coerce_float(info.get("regularMarketChangePercent"))
+        return {
+            "1D": float(one_day or 0.0),
+            "5D": 0.0, "1M": 0.0, "YTD": 0.0,
+        }
+    r1 = _pct_return_from_base(latest, closes[-2])
+    r5 = _pct_return_from_base(latest, closes[-6] if len(closes) >= 6 else closes[0])
+    r1m = _pct_return_from_base(latest, closes[-22] if len(closes) >= 22 else closes[0])
+    rytd = 0.0
+    valid = [(day, close) for day, close in zip(dates, closes) if day is not None]
+    if valid:
+        last_day, last_close = valid[-1]
+        prior_year = [(day, close) for day, close in valid if day.year < last_day.year]
+        base = prior_year[-1][1] if prior_year else valid[0][1]
+        rytd = _pct_return_from_base(last_close, base)
+    else:
+        rytd = _pct_return_from_base(latest, closes[0])
+    return {"1D": r1, "5D": r5, "1M": r1m, "YTD": rytd}
+
+
+def _fetch_market_heatmap_item(ticker: str) -> dict:
+    """Fetch strictly display-only yfinance data for one ticker."""
+    item = _fallback_market_heatmap_item(ticker)
+    ticker_obj = None
+    info: dict = {}
+    try:
+        ticker_obj = yf.Ticker(ticker)
+        try:
+            raw_info = ticker_obj.info
+            if isinstance(raw_info, dict):
+                info = raw_info
+        except Exception:
+            info = {}
+    except Exception:
+        return item
+    try:
+        sector = str(info.get("sector") or "").strip() or "Other"
+        industry = str(info.get("industry") or "").strip() or "General"
+        market_cap = _coerce_float(info.get("marketCap"))
+        if market_cap is None or market_cap <= 0:
+            market_cap = 1.0
+        history = None
+        for period, interval in (("1y", "1d"), ("6mo", "1d"), ("3mo", "1d")):
+            try:
+                candidate = ticker_obj.history(
+                    period=period, interval=interval, auto_adjust=False
+                )
+                if candidate is not None and not getattr(candidate, "empty", True):
+                    history = candidate
+                    break
+            except Exception:
+                history = None
+        if history is None or getattr(history, "empty", True):
+            try:
+                candidate = yf.download(
+                    ticker, period="1y", interval="1d",
+                    progress=False, auto_adjust=False, threads=False,
+                )
+                if candidate is not None and not getattr(candidate, "empty", True):
+                    history = candidate
+            except Exception:
+                history = None
+        closes, dates = _extract_close_series_with_dates(history)
+        price = _coerce_float(info.get("currentPrice"))
+        if price is None:
+            price = _coerce_float(info.get("regularMarketPrice"))
+        if price is None and closes:
+            price = closes[-1]
+        returns = _compute_heatmap_returns(closes, dates, info)
+        item.update({
+            "sector": sector,
+            "industry": industry,
+            "market_cap": float(market_cap),
+            "price": price,
+            "returns": returns,
+            "return_1d": returns["1D"],
+            "return_5d": returns["5D"],
+            "return_1m": returns["1M"],
+            "return_ytd": returns["YTD"],
+        })
+        return item
+    except Exception:
+        return item
+
+
+def _load_stored_company_tickers() -> list[str]:
+    conn = None
+    try:
+        conn = get_connection()
+        rows = conn.execute(
+            "SELECT ticker FROM companies ORDER BY ticker"
+        ).fetchall()
+        result: list[str] = []
+        for row in rows:
+            value = row["ticker"] if isinstance(row, sqlite3.Row) else row[0]
+            ticker = str(value or "").strip().upper()
+            if ticker:
+                result.append(ticker)
+        return result
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _build_market_heatmap_items(
+    tickers: tuple[str, ...], allow_network: bool = True
+) -> list[dict]:
+    items: list[dict] = []
+    for ticker in tickers:
+        if allow_network:
+            try:
+                item = _fetch_market_heatmap_item(ticker)
+            except Exception:
+                item = _fallback_market_heatmap_item(ticker)
+        else:
+            item = _fallback_market_heatmap_item(ticker)
+        items.append(item)
+    return items
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _load_market_heatmap_data_cached(
+    tickers: tuple[str, ...], allow_network: bool = True
+) -> list[dict]:
+    return _build_market_heatmap_items(tickers, allow_network=allow_network)
+
+
+def load_market_heatmap_data(
+    tickers=None, allow_network: bool | None = None
+) -> list[dict]:
+    """Load display-only heatmap data with 1-hour TTL cache + fallbacks."""
+    if tickers is None:
+        normalized_tickers = tuple(_load_stored_company_tickers())
+    else:
+        normalized_tickers = tuple(
+            str(ticker).strip().upper() for ticker in tickers if str(ticker).strip()
+        )
+    if allow_network is None:
+        allow_network = os.environ.get("STOCK_APP_SKIP_MARKET_HEATMAP") != "1"
+    cached = _load_market_heatmap_data_cached(
+        normalized_tickers, bool(allow_network)
+    )
+    return [dict(item) for item in cached]
+
+
+setattr(load_market_heatmap_data, "clear", _load_market_heatmap_data_cached.clear)
+
+
+def _heatmap_row_cap(row: dict) -> float:
+    for key in ("market_cap", "marketCap", "market_cap_usd", "cap"):
+        value = _coerce_float(row.get(key))
+        if value is not None and value > 0:
+            return value
+    return 1.0
+
+
+def _heatmap_row_return(row: dict, timeframe: str) -> float:
+    returns = row.get("returns")
+    if isinstance(returns, dict):
+        for key in (timeframe, timeframe.upper(), timeframe.lower()):
+            if key in returns:
+                parsed = _coerce_float(returns.get(key))
+                if parsed is not None:
+                    return parsed
+    lower = timeframe.lower()
+    for key in (f"return_{lower}", f"change_{lower}", f"change_pct_{lower}",
+                f"{lower}_return", f"return_{timeframe}"):
+        parsed = _coerce_float(row.get(key))
+        if parsed is not None:
+            return parsed
+    parsed = _coerce_float(row.get(timeframe))
+    return parsed if parsed is not None else 0.0
+
+
+def _format_heatmap_market_cap(value: float) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "--"
+    if number >= 1e12:
+        return f"${number / 1e12:,.2f}T"
+    if number >= 1e9:
+        return f"${number / 1e9:,.2f}B"
+    if number >= 1e6:
+        return f"${number / 1e6:,.2f}M"
+    return f"${number:,.0f}"
+
+
+def build_market_heatmap_figure(rows: list[dict], timeframe: str = "1D"):
+    """Build Finviz-style dark Plotly Treemap: Sector -> Industry -> Ticker."""
+    if timeframe not in MARKET_HEATMAP_TIMEFRAMES:
+        timeframe = "1D"
+    if not rows:
+        return None
+    grouped: dict[str, dict[str, list[dict]]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        ticker = str(row.get("ticker") or row.get("Ticker") or "").strip().upper()
+        if not ticker:
+            continue
+        sector = str(row.get("sector") or row.get("Sector") or "").strip() or "Other"
+        industry = str(
+            row.get("industry") or row.get("Industry") or ""
+        ).strip() or "General"
+        grouped.setdefault(sector, {}).setdefault(industry, []).append(row)
+    if not grouped:
+        return None
+    labels: list[str] = []
+    ids: list[str] = []
+    parents: list[str] = []
+    values: list[float] = []
+    colors: list[float] = []
+    texts: list[str] = []
+    customdata: list[list[str]] = []
+    for sector in sorted(grouped):
+        sector_id = f"SECTOR::{sector}"
+        industry_map = grouped[sector]
+        sector_cap = 0.0
+        prepared: dict[str, list[tuple[str, float, float, str, str, str]]] = {}
+        for industry in sorted(industry_map):
+            leaves = []
+            for row in sorted(industry_map[industry],
+                              key=lambda r: str(r.get("ticker") or r.get("Ticker") or "")):
+                ticker = str(row.get("ticker") or row.get("Ticker") or "").strip().upper()
+                cap = _heatmap_row_cap(row)
+                pct = _heatmap_row_return(row, timeframe)
+                price = _coerce_float(row.get("price") or row.get("Price"))
+                price_text = f"${price:,.2f}" if price is not None else "--"
+                pct_text = f"{pct:+.2f}%"
+                cap_text = _format_heatmap_market_cap(cap)
+                leaves.append((ticker, cap, pct, price_text, pct_text, cap_text))
+                sector_cap += cap
+            prepared[industry] = leaves
+        labels.append(sector)
+        ids.append(sector_id)
+        parents.append("")
+        values.append(sector_cap)
+        colors.append(0.0)
+        texts.append(f"<b>{html.escape(sector)}</b>")
+        customdata.append([sector, sector, "", "", "", _format_heatmap_market_cap(sector_cap)])
+        for industry in sorted(prepared):
+            industry_id = f"INDUSTRY::{sector}::{industry}"
+            leaves = prepared[industry]
+            industry_cap = sum(leaf[1] for leaf in leaves)
+            labels.append(industry)
+            ids.append(industry_id)
+            parents.append(sector_id)
+            values.append(industry_cap)
+            colors.append(0.0)
+            texts.append(f"<b>{html.escape(industry)}</b>")
+            customdata.append([
+                industry, sector, industry, "", "",
+                _format_heatmap_market_cap(industry_cap),
+            ])
+            for ticker, cap, pct, price_text, pct_text, cap_text in leaves:
+                labels.append(ticker)
+                ids.append(f"TICKER::{sector}::{industry}::{ticker}")
+                parents.append(industry_id)
+                values.append(cap)
+                colors.append(pct)
+                texts.append(f"<b>{html.escape(ticker)}</b><br>{pct_text}")
+                customdata.append([
+                    ticker, sector, industry, price_text, pct_text, cap_text,
+                ])
+    figure = go.Figure(go.Treemap(
+        type="treemap",
+        labels=labels,
+        ids=ids,
+        parents=parents,
+        values=values,
+        text=texts,
+        textinfo="text",
+        texttemplate="%{text}",
+        textposition="middle center",
+        textfont=dict(color="#ffffff", size=13),
+        marker=dict(
+            colors=colors,
+            colorscale=FINVIZ_HEATMAP_SCALE,
+            cmin=-5.0,
+            cmax=5.0,
+            line=dict(color="#0e1117", width=1),
+            showscale=True,
+            colorbar=dict(
+                title="% Change",
+                tickfont=dict(color="#cbd5e1"),
+                title_font=dict(color="#cbd5e1"),
+                outlinewidth=0,
+            ),
+        ),
+        customdata=customdata,
+        hovertemplate=(
+            "<b>%{customdata[0]}</b><br>"
+            "Sector: %{customdata[1]}<br>"
+            "Industry: %{customdata[2]}<br>"
+            "Price: %{customdata[3]}<br>"
+            "% Change: %{customdata[4]}<br>"
+            "Market Cap: %{customdata[5]}<extra></extra>"
+        ),
+        tiling=dict(pad=2),
+        branchvalues="total",
+        root_color="#0e1117",
+        pathbar=dict(
+            visible=True, side="top", thickness=18,
+            textfont=dict(color="#cbd5e1", size=12),
+        ),
+    ))
+    figure.update_layout(
+        paper_bgcolor="#0e1117",
+        plot_bgcolor="#0e1117",
+        font=dict(color="#e6edf3"),
+        margin=dict(t=6, l=4, r=4, b=4),
+        height=560,
+    )
+    return figure
+
+
+def render_market_heatmap() -> None:
+    st.subheader("Portfolio & Watchlist Heatmap")
+    timeframe = st.radio(
+        "Timeframe",
+        options=list(MARKET_HEATMAP_TIMEFRAMES),
+        index=0,
+        horizontal=True,
+        key="market_heatmap_timeframe",
+    )
+    rows = load_market_heatmap_data()
+    figure = build_market_heatmap_figure(rows, timeframe)
+    if figure is None:
+        st.info("ยังไม่มีข้อมูลหุ้นสำหรับ Heatmap")
+        return
+    st.plotly_chart(
+        figure, use_container_width=True, config={"displayModeBar": False}
+    )
+
+
 MACRO_AUTO_REFRESH_FLAG = "macro_auto_refreshed_once"
 MACRO_REFRESH_TTL_SECONDS = 3600  # 1-hour persistent SQLite-backed TTL
 
@@ -2794,6 +3290,10 @@ def render_market_overview() -> None:
     st.caption("ภาพรวมตลาดล่าสุด · Yahoo Finance ticker strip (cache 1 ชั่วโมง)")
     auto_refresh_macro_indicators_once()
     render_market_ticker_strip()
+    latest = load_latest_macro()
+    render_aaa_corporate_yield_card(latest)
+    render_sentiment_gauges(latest)
+    render_market_heatmap()
 
 
 RANKING_SORT_FIELDS = {

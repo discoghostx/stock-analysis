@@ -3573,6 +3573,7 @@ def main() -> int:
 
         os.environ["STOCK_APP_SKIP_MACRO_REFRESH"] = "1"
         os.environ["STOCK_APP_SKIP_MARKET_TICKER_STRIP"] = "1"
+        os.environ["STOCK_APP_SKIP_MARKET_HEATMAP"] = "1"
         at = AppTest.from_file(str(ROOT / "src" / "app.py"), default_timeout=90)
         at.run()
         check("render Market Overview: ไม่มี exception", len(at.exception) == 0, str(list(at.exception)))
@@ -3590,9 +3591,24 @@ def main() -> int:
                   "#4da6ff", "#00c805", "#ff3b30", "#161a1e", "#0e1117")),
               str((len(at.metric), _market_overview_md[:160],
                    _market_overview_md.count("<svg"))))
-        check("Market Overview: แทน macro history เดิมด้วย ticker strip (ไม่มี macro controls)",
-              len(at.selectbox) == 0 and len(at.multiselect) == 0,
-              str((len(at.selectbox), len(at.multiselect))))
+        check("Market Overview: ticker strip + AAA Corporate Yield + Sentiment Gauges + Heatmap",
+              len(at.selectbox) == 0 and len(at.multiselect) == 0
+              and "AAA Corporate Yield" in _market_overview_md
+              and "aaa-yield-card" in _market_overview_md
+              and any("Market Sentiment Gauges" == str(getattr(item, "value", ""))
+                      for item in at.subheader)
+              and any("Portfolio & Watchlist Heatmap" == str(getattr(item, "value", ""))
+                      for item in at.subheader)
+              and len(at.get("plotly_chart")) >= 3
+              and any(item.label == "Timeframe"
+                      and list(item.options) == ["1D", "5D", "1M", "YTD"]
+                      and item.value == "1D"
+                      for item in at.radio),
+              str((len(at.selectbox), len(at.multiselect),
+                   [getattr(item, "value", "") for item in at.subheader],
+                   len(at.get("plotly_chart")),
+                   [(item.label, list(item.options), item.value)
+                    for item in at.radio])))
         check("Market Overview: ไม่มี ranking table (ย้ายไป Stock Analysis empty state)",
               len(at.dataframe) == 0, str(len(at.dataframe)))
         check("Market Overview: ไม่มีปุ่ม Refresh Macro / Check Updates (auto-refresh แทน)",
@@ -5322,6 +5338,7 @@ def main() -> int:
 
     os.environ.pop("STOCK_APP_SKIP_MACRO_REFRESH", None)
     os.environ.pop("STOCK_APP_SKIP_MARKET_TICKER_STRIP", None)
+    os.environ.pop("STOCK_APP_SKIP_MARKET_HEATMAP", None)
 
     sec6_md, sec6_caption, sec6_info, sec6_frames = [], [], [], []
     sec6_metrics = []
@@ -6078,15 +6095,205 @@ def main() -> int:
         app_source.index("def render_market_overview("):
         app_source.index("RANKING_SORT_FIELDS = {")
     ]
-    check("Market Overview source: ticker strip replaces macro cards/gauges/history; 1h cache",
+    check("Market Overview source: strip -> AAA -> sentiment gauges -> heatmap; 1h caches",
           "render_market_ticker_strip()" in _market_strip_src
+          and "render_aaa_corporate_yield_card(latest)" in _market_strip_src
+          and "render_sentiment_gauges(latest)" in _market_strip_src
+          and "render_market_heatmap()" in _market_strip_src
           and "render_macro_cards(" not in _market_strip_src
-          and "render_sentiment_gauges(" not in _market_strip_src
           and "render_macro_history(" not in _market_strip_src
+          and _market_strip_src.index("render_market_ticker_strip()")
+              < _market_strip_src.index("render_aaa_corporate_yield_card(latest)")
+              < _market_strip_src.index("render_sentiment_gauges(latest)")
+              < _market_strip_src.index("render_market_heatmap()")
           and "@st.cache_data(ttl=3600" in app_source
           and "MARKET_TICKER_CACHE_TTL_SECONDS = 3600" in app_source
-          and callable(getattr(app.load_market_ticker_strip, "clear", None)),
-          _market_strip_src[:500])
+          and callable(getattr(app.load_market_ticker_strip, "clear", None))
+          and callable(getattr(app.load_market_heatmap_data, "clear", None)),
+          _market_strip_src[:600])
+
+    aaa_latest = {"AAA": {"value": 5.25}}
+    aaa_hist = pd.DataFrame({"observation_date": ["2026-12-14", "2026-12-15"],
+                             "value": [5.20, 5.25]})
+    with mock.patch.object(app, "load_macro_history", return_value=aaa_hist):
+        aaa_card_html = app.build_aaa_yield_card_html(aaa_latest)
+    aaa_missing_html = app.build_aaa_yield_card_html({})
+    check("AAA Corporate Yield: dark metric card from macro_rates with signed change + N/A fallback",
+          "AAA Corporate Yield" in aaa_card_html
+          and "aaa-yield-card" in aaa_card_html
+          and "5.25%" in aaa_card_html
+          and "+0.05%" in aaa_card_html
+          and "+0.96%" in aaa_card_html
+          and 'aaa-yield-delta up' in aaa_card_html
+          and "#161a1e" in aaa_card_html and "#4da6ff" in aaa_card_html
+          and "N/A" in aaa_missing_html,
+          aaa_card_html[:500])
+    heat_rows = [
+        {"ticker": "AVGO", "sector": "Technology", "industry": "Semiconductors",
+         "market_cap": 1.5e12, "price": 350.5,
+         "returns": {"1D": 6.98, "5D": 2.5, "1M": -3.0, "YTD": 10.0}},
+        {"ticker": "TSM", "sector": "Technology", "industry": "Semiconductors",
+         "market_cap": 8.0e11, "price": 180.0,
+         "returns": {"1D": 1.25, "5D": 0.5, "1M": 2.0, "YTD": 5.0}},
+        {"ticker": "PM", "sector": "Consumer Defensive", "industry": "Tobacco",
+         "market_cap": 2.0e11, "price": 120.0,
+         "returns": {"1D": -19.52, "5D": -4.0, "1M": 1.0, "YTD": -2.0}},
+    ]
+    heat_fig = app.build_market_heatmap_figure(heat_rows, "1D")
+    heat_fig_5d = app.build_market_heatmap_figure(heat_rows, "5D")
+    heat_trace = heat_fig.data[0] if heat_fig is not None else None
+    heat_5d_trace = heat_fig_5d.data[0] if heat_fig_5d is not None else None
+    heat_labels = list(getattr(heat_trace, "labels", ()))
+    heat_parents = list(getattr(heat_trace, "parents", ()))
+    heat_texts = list(getattr(heat_trace, "text", ()))
+    heat_custom = list(getattr(heat_trace, "customdata", ()))
+    check("Heatmap treemap: Sector -> Industry -> Ticker hierarchy, market-cap area, signed labels",
+          heat_trace is not None and getattr(heat_trace, "type", None) == "treemap"
+          and "Technology" in heat_labels and "Semiconductors" in heat_labels
+          and "AVGO" in heat_labels and "PM" in heat_labels
+          and heat_parents[heat_labels.index("Semiconductors")] == "SECTOR::Technology"
+          and heat_parents[heat_labels.index("AVGO")] == "INDUSTRY::Technology::Semiconductors"
+          and abs(float(list(heat_trace.values)[heat_labels.index("AVGO")]) - 1.5e12) < 1
+          and abs(float(list(heat_trace.values)[heat_labels.index("Technology")]) - 2.3e12) < 1
+          and any("<b>AVGO</b><br>+6.98%" == text for text in heat_texts)
+          and any("<b>PM</b><br>-19.52%" == text for text in heat_texts)
+          and any(custom[0] == "AVGO" and custom[1] == "Technology"
+                  and custom[2] == "Semiconductors" and "+6.98%" in custom[4]
+                  for custom in heat_custom if isinstance(custom, (list, tuple))),
+          str((heat_labels, heat_texts)))
+    heat_cs = list(heat_trace.marker.colorscale)
+    check("Heatmap treemap: Finviz diverging colorscale clamped -5..+5 + dark layout + timeframe switch",
+          any(abs(position - 0.0) < 1e-9 and color.lower() == "#c92a2a"
+              for position, color in heat_cs)
+          and any(abs(position - 0.5) < 1e-9 and color.lower() == "#262930"
+                  for position, color in heat_cs)
+          and any(abs(position - 1.0) < 1e-9 and color.lower() == "#00b805"
+                  for position, color in heat_cs)
+          and float(heat_trace.marker.cmin) == -5.0
+          and float(heat_trace.marker.cmax) == 5.0
+          and heat_fig.layout.paper_bgcolor == "#0e1117"
+          and heat_fig.layout.plot_bgcolor == "#0e1117"
+          and "Sector:" in str(heat_trace.hovertemplate)
+          and "Industry:" in str(heat_trace.hovertemplate)
+          and "Price:" in str(heat_trace.hovertemplate)
+          and "% Change:" in str(heat_trace.hovertemplate)
+          and "Market Cap:" in str(heat_trace.hovertemplate)
+          and heat_5d_trace is not None
+          and any("<b>AVGO</b><br>+2.50%" == text for text in list(heat_5d_trace.text))
+          and any("<b>PM</b><br>-4.00%" == text for text in list(heat_5d_trace.text))
+          and app.build_market_heatmap_figure([], "1D") is None,
+          str((heat_cs, getattr(heat_trace, "hovertemplate", ""))))
+    app._load_market_heatmap_data_cached.clear()
+    with mock.patch.object(app.yf, "Ticker", side_effect=RuntimeError("network down")):
+        failed_heat_items = app.load_market_heatmap_data(
+            tickers=["AVGO", "PM"], allow_network=True
+        )
+    failed_fig = app.build_market_heatmap_figure(failed_heat_items, "1D")
+    check("Heatmap data: failed yfinance calls return safe display-only fallbacks without crashing",
+          len(failed_heat_items) == 2
+          and all(item["sector"] == "Other" and item["industry"] == "General"
+                  and float(item["market_cap"]) == 1.0
+                  and item["price"] is None
+                  and all(abs(float(v)) < 1e-9 for v in item["returns"].values())
+                  for item in failed_heat_items)
+          and failed_fig is not None
+          and failed_fig.data[0].type == "treemap"
+          and "AVGO" in list(failed_fig.data[0].labels),
+          str(failed_heat_items))
+    app._load_market_heatmap_data_cached.clear()
+    class _HeatTickerMock:
+        def __init__(self, ticker):
+            self.ticker = ticker
+            self.info = {"sector": "Technology", "industry": "Semiconductors",
+                         "marketCap": 1.5e12, "currentPrice": 350.5}
+        def history(self, **kwargs):
+            dates = pd.to_datetime([
+                "2025-12-31", "2026-01-02", "2026-12-01", "2026-12-14", "2026-12-15"
+            ])
+            return pd.DataFrame({"Close": [300.0, 310.0, 330.0, 340.0, 350.0]}, index=dates)
+    with mock.patch.object(app.yf, "Ticker", side_effect=lambda ticker: _HeatTickerMock(ticker)):
+        live_heat_items = app.load_market_heatmap_data(
+            tickers=["AVGO"], allow_network=True
+        )
+    live_item = live_heat_items[0] if live_heat_items else {}
+    check("Heatmap data: yfinance display-only fields + 1D/5D/1M/YTD period returns + sector fallbacks",
+          live_item.get("ticker") == "AVGO"
+          and live_item.get("sector") == "Technology"
+          and live_item.get("industry") == "Semiconductors"
+          and abs(float(live_item.get("market_cap")) - 1.5e12) < 1
+          and abs(float(live_item.get("price")) - 350.5) < 1e-9
+          and set(live_item.get("returns", {})) == {"1D", "5D", "1M", "YTD"}
+          and abs(float(live_item["returns"]["1D"]) - ((350.0 - 340.0) / 340.0 * 100.0)) < 1e-6
+          and abs(float(live_item["returns"]["YTD"]) - ((350.0 - 300.0) / 300.0 * 100.0)) < 1e-6
+          and "5000000000000" not in str(live_item),
+          str(live_item))
+    heat_plotly_figs = []
+    heat_info_calls = []
+    with (
+        mock.patch.object(app, "load_market_heatmap_data", return_value=heat_rows),
+        mock.patch.object(app.st, "subheader",
+                          side_effect=lambda text, **k: heat_info_calls.append(("subheader", text))),
+        mock.patch.object(app.st, "radio", return_value="5D",
+                          side_effect=lambda label, **k: (
+                              heat_info_calls.append(("radio", label, k.get("options"), k.get("horizontal")))
+                              or "5D"
+                          )),
+        mock.patch.object(app.st, "plotly_chart",
+                          side_effect=lambda fig, **k: heat_plotly_figs.append(fig)),
+        mock.patch.object(app.st, "info",
+                          side_effect=lambda text, **k: heat_info_calls.append(("info", text))),
+    ):
+        app.render_market_heatmap()
+    check("Heatmap render: heading + horizontal timeframe selector 1D/5D/1M/YTD, default 1D, 5D plot",
+          any(event[0] == "subheader" and event[1] == "Portfolio & Watchlist Heatmap"
+              for event in heat_info_calls)
+          and any(event[0] == "radio" and event[1] == "Timeframe"
+                  and tuple(event[2]) == ("1D", "5D", "1M", "YTD")
+                  and event[3] is True for event in heat_info_calls)
+          and len(heat_plotly_figs) == 1
+          and any("<b>AVGO</b><br>+2.50%" == text for text in list(heat_plotly_figs[0].data[0].text)),
+          str([(event[0], str(event[1:])[:80]) for event in heat_info_calls]))
+    empty_figs = []
+    empty_info = []
+    with (
+        mock.patch.object(app, "load_market_heatmap_data", return_value=[]),
+        mock.patch.object(app.st, "subheader"),
+        mock.patch.object(app.st, "radio", return_value="1D"),
+        mock.patch.object(app.st, "plotly_chart",
+                          side_effect=lambda fig, **k: empty_figs.append(fig)),
+        mock.patch.object(app.st, "info",
+                          side_effect=lambda text, **k: empty_info.append(text)),
+    ):
+        app.render_market_heatmap()
+    check("Heatmap render: empty DB gracefully shows info without crashing",
+          len(empty_figs) == 0 and len(empty_info) == 1,
+          str((len(empty_figs), empty_info)))
+    order_events = []
+    order_latest = {"AAA": {"value": 5.25}, "FEAR_GREED": {"value": 55.0}, "VIX": {"value": 18.0}}
+    with (
+        mock.patch.object(app, "auto_refresh_macro_indicators_once",
+                          side_effect=lambda *a, **k: order_events.append("auto")),
+        mock.patch.object(app, "render_market_ticker_strip",
+                          side_effect=lambda *a, **k: order_events.append("strip")),
+        mock.patch.object(app, "load_latest_macro", return_value=order_latest),
+        mock.patch.object(app, "render_aaa_corporate_yield_card",
+                          side_effect=lambda latest=None: order_events.append(("aaa", latest))),
+        mock.patch.object(app, "render_sentiment_gauges",
+                          side_effect=lambda latest=None: order_events.append(("sentiment", latest))),
+        mock.patch.object(app, "render_market_heatmap",
+                          side_effect=lambda: order_events.append("heatmap")),
+        mock.patch.object(app.st, "title"),
+        mock.patch.object(app.st, "caption"),
+    ):
+        app.render_market_overview()
+    check("Market Overview order: auto -> ticker strip -> AAA card -> sentiment gauges -> heatmap",
+          len(order_events) == 5
+          and order_events[0] == "auto"
+          and order_events[1] == "strip"
+          and order_events[2] == ("aaa", order_latest)
+          and order_events[3] == ("sentiment", order_latest)
+          and order_events[4] == "heatmap",
+          str(order_events))
 
     print("\n=== RESULT ===")
     if failures:
