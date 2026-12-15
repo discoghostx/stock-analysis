@@ -5866,36 +5866,132 @@ def main() -> int:
                       "end:2025-12-31" in item.get("period_keys", [])
                       for item in scan_result["updates"]),
               str(scan_result))
-        smart_refresh_calls = []
-        fake_scan_payload = {
-            "checked_at": "2026-12-15T00:00:00Z",
-            "tickers": ["AAA", "BBB"], "checked": 4, "updates": [
-                {"ticker": "AAA", "form": "10-Q", "filing_date": "2026-12-01",
-                 "accession": "acc-aaa-new", "period_keys": ["end:2025-12-31"]},
-            ],
-            "tickers_with_updates": ["AAA"],
-            "tickers_without_updates": ["BBB"],
-            "has_updates": True, "errors": [],
-        }
-        with (
-            mock.patch.object(app.ingestor, "check_new_filing_periods",
-                              return_value=fake_scan_payload),
-            mock.patch.object(
-                app, "refresh_all_tickers",
-                side_effect=lambda tickers, progress_callback=None: (
-                    smart_refresh_calls.append(list(tickers))
-                    or {"tickers": len(tickers), "results": [],
-                        "errors": [], "product_summary": None}
-                ),
-            ),
-        ):
-            smart_result = app.smart_refresh_all_new_filings()
-        check("Refresh SEC smart refresh: updates changed ticker only, skips unchanged",
-              smart_refresh_calls == [["AAA"]]
-              and smart_result.get("updated") == ["AAA"]
-              and smart_result.get("skipped") == ["BBB"]
-              and smart_result.get("tickers") == 2,
-              str((smart_refresh_calls, smart_result)))
+    # Two-phase bulk Refresh SEC: Phase 1 all SEC/Yahoo before Phase 2 Local AI.
+    ordered_bulk = ["T1", "T2", "T3", "T4", "T5", "T6"]
+    old_bulk_acc = {ticker: f"old-{ticker}" for ticker in ordered_bulk}
+    new_bulk_acc = {ticker: f"new-{ticker}" for ticker in ordered_bulk}
+    bulk_events = []
+    def _bulk_registry(ticker, force_refresh=False):
+        bulk_events.append(("sec", ticker, bool(force_refresh)))
+        return {"gate": "FORCE_REFRESH", "errors": []}
+    def _bulk_market(tickers):
+        bulk_events.append(("market", tuple(tickers)))
+        return {"rows": 1, "errors": []}
+    def _bulk_ai(tickers, **kwargs):
+        bulk_events.append(("ai", tuple(tickers), kwargs.get("batch_size")))
+        return {"ok": True, "processed": list(tickers), "skipped": [],
+                "errors": [], "batches": [{"batch": 1, "tickers": list(tickers)}]}
+    with (
+        mock.patch.object(app, "pipeline_registry_sec", side_effect=_bulk_registry),
+        mock.patch.object(app, "pipeline_market_daily", side_effect=_bulk_market),
+        mock.patch.object(app, "latest_annual_accessions",
+                          side_effect=[old_bulk_acc, new_bulk_acc]),
+        mock.patch.object(app.product_summary, "load_cached_summary",
+                          return_value=None),
+        mock.patch.object(app.product_summary, "detect_local_llm",
+                          return_value={"provider": "lmstudio",
+                                        "model": "qwen/qwen3.5-9b"}),
+        mock.patch.object(app.product_summary, "summarize_tickers_batch",
+                          side_effect=_bulk_ai),
+    ):
+        bulk_result = app.bulk_refresh_sec_two_phase(tickers=ordered_bulk)
+    first_ai_index = next(
+        (idx for idx, event in enumerate(bulk_events) if event[0] == "ai"), None
+    )
+    pre_ai_events = bulk_events[:first_ai_index] if first_ai_index is not None else []
+    check("Refresh SEC two-phase: ALL SEC/Yahoo updates finish before first Local AI call",
+          first_ai_index is not None
+          and sum(1 for e in pre_ai_events if e[0] == "sec") == 6
+          and sum(1 for e in pre_ai_events if e[0] == "market") == 6
+          and all(e[2] is True for e in pre_ai_events if e[0] == "sec")
+          and bulk_events[first_ai_index][1] == tuple(ordered_bulk)
+          and bulk_events[first_ai_index][2] == 5
+          and bulk_result.get("queue") == ordered_bulk
+          and bulk_result.get("phase1", {}).get("completed_before_phase2") is True
+          and bulk_result.get("phase2", {}).get("status") == "complete"
+          and bulk_result.get("tickers") == 6
+          and bulk_result.get("updated") == ordered_bulk,
+          str((bulk_events, bulk_result)))
+    offline_events = []
+    def _offline_registry(ticker, force_refresh=False):
+        offline_events.append(("sec", ticker))
+        return {"gate": "FORCE_REFRESH", "errors": []}
+    def _offline_market(tickers):
+        offline_events.append(("market", tuple(tickers)))
+        return {"rows": 1, "errors": []}
+    def _offline_ai_should_not_run(*args, **kwargs):
+        offline_events.append(("ai", tuple(args), kwargs))
+        raise AssertionError("summarize_tickers_batch must not run when offline")
+    with (
+        mock.patch.object(app, "pipeline_registry_sec", side_effect=_offline_registry),
+        mock.patch.object(app, "pipeline_market_daily", side_effect=_offline_market),
+        mock.patch.object(app, "latest_annual_accessions",
+                          side_effect=[{"O1": "a", "O2": "b"},
+                                       {"O1": "a2", "O2": "b2"}]),
+        mock.patch.object(app.product_summary, "load_cached_summary",
+                          return_value=None),
+        mock.patch.object(app.product_summary, "detect_local_llm",
+                          return_value=None),
+        mock.patch.object(app.product_summary, "summarize_tickers_batch",
+                          side_effect=_offline_ai_should_not_run),
+    ):
+        offline_bulk = app.bulk_refresh_sec_two_phase(tickers=["O1", "O2"])
+    check("Refresh SEC Phase 2 offline: skip Local AI non-blocking, keep Phase 1 updates",
+          [e for e in offline_events if e[0] == "sec"] == [("sec", "O1"), ("sec", "O2")]
+          and [e for e in offline_events if e[0] == "market"]
+              == [("market", ("O1",)), ("market", ("O2",))]
+          and not any(e[0] == "ai" for e in offline_events)
+          and offline_bulk.get("phase2", {}).get("status") == "offline"
+          and offline_bulk.get("phase2", {}).get("offline") is True
+          and offline_bulk.get("phase2", {}).get("message")
+          and offline_bulk.get("queue") == ["O1", "O2"]
+          and offline_bulk.get("updated") == ["O1", "O2"]
+          and len(offline_bulk.get("results") or []) == 2,
+          str(offline_bulk))
+    # Deduplicated AI queue: newer 10-K/20-F OR missing/stale accession cache.
+    queue_cache = {
+        "UP_OK": {"accession_number": "c"},
+        "NEWER_CACHED": {"accession_number": "new"},
+    }
+    with mock.patch.object(
+        app.product_summary, "load_cached_summary",
+        side_effect=lambda ticker, accession, **kw: queue_cache.get(ticker),
+    ):
+        queue_tickers, queue_reasons = app.build_phase2_ai_queue(
+            ["NEW", "MISS", "UP_OK", "NEWER_CACHED", "NEW"],
+            old_accessions={"NEW": "a", "MISS": "b", "UP_OK": "c",
+                            "NEWER_CACHED": "old"},
+            new_accessions={"NEW": "a2", "MISS": "b", "UP_OK": "c",
+                            "NEWER_CACHED": "new"},
+        )
+    check("Refresh SEC AI queue: newer 10-K/20-F + missing cache, deduplicated",
+          queue_tickers == ["NEW", "MISS", "NEWER_CACHED"]
+          and "newer_10k_20f" in queue_reasons.get("NEW", "")
+          and "missing_cache" in queue_reasons.get("MISS", "")
+          and "newer_10k_20f" in queue_reasons.get("NEWER_CACHED", "")
+          and "UP_OK" not in queue_tickers
+          and queue_reasons.get("NEW") == "newer_10k_20f_and_missing_cache",
+          str((queue_tickers, queue_reasons)))
+    _refresh_src_phase = app_source[
+        app_source.index("def render_refresh_sec_button("):
+        app_source.index("def render_market_overview(")
+    ]
+    _bulk_src_phase = app_source[
+        app_source.index("def bulk_refresh_sec_two_phase("):
+        app_source.index("def smart_refresh_all_new_filings(")
+    ]
+    check("Refresh SEC UI: distinct Phase 1 / Phase 2 progress + offline notice + queue",
+          "Phase 1" in _refresh_src_phase and "Phase 2" in _refresh_src_phase
+          and "phase2_progress_callback" in _refresh_src_phase
+          and "st.info(" in _refresh_src_phase
+          and "phase2_result.get(\"message\")" in _refresh_src_phase
+          and "smart_refresh_all_new_filings(" in _refresh_src_phase
+          and "refresh_all_tickers(" in _bulk_src_phase
+          and "process_ai=False" in _bulk_src_phase
+          and "detect_local_llm" in _bulk_src_phase
+          and "summarize_tickers_batch(" in _bulk_src_phase
+          and "build_phase2_ai_queue(" in _bulk_src_phase,
+          _refresh_src_phase[:500])
     check("Single-stock refresh button label defined in selected-stock view",
           "อัปเดตข้อมูลหุ้นนี้ (Refresh SEC)" in app_source
           and app_source.index("if not selected:") < app_source.index(
@@ -6546,6 +6642,254 @@ def main() -> int:
               str((before_tickers, stale_tickers, fresh_tickers)))
     finally:
         app.load_companies.clear()
+
+    # Product summary: batch micro-processing (5), stateless prompts, save-per-ticker,
+    # keep_alive=10m, inter-batch sleep 1.5s + gc, final unload keep_alive=0.
+    batch6_conn = sqlite3.connect(":memory:")
+    batch6_conn.row_factory = sqlite3.Row
+    batch6_conn.executescript("""
+        CREATE TABLE companies (ticker TEXT, security_type TEXT);
+        CREATE TABLE sec_filings (
+            ticker TEXT, form_type TEXT, accession_number TEXT,
+            filed_date TEXT, period_end_date TEXT
+        );
+        CREATE TABLE revenue_segments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ticker TEXT, fiscal_year INTEGER,
+            period_end TEXT, period_type TEXT, dimension_type TEXT,
+            segment_name TEXT, revenue REAL, source_tag TEXT
+        );
+    """)
+    six_tickers = [f"T{i}" for i in range(1, 7)]
+    for i, ticker in enumerate(six_tickers, start=1):
+        batch6_conn.execute(
+            "INSERT INTO companies VALUES (?, 'US')", (ticker,)
+        )
+        batch6_conn.execute(
+            "INSERT INTO sec_filings VALUES (?, '10-K', ?, ?, ?)",
+            (ticker, f"ACC-{ticker}", "2026-01-15", "2025-12-31"),
+        )
+        batch6_conn.execute(
+            "INSERT INTO revenue_segments"
+            " (ticker, fiscal_year, period_end, period_type, dimension_type,"
+            "  segment_name, revenue, source_tag)"
+            " VALUES (?, 2025, '2025-12-31', 'FY', 'PRODUCT_SERVICE', ?, 1000, 't')",
+            (ticker, f"Cat{ticker}"),
+        )
+    batch6_conn.commit()
+    with tempfile.TemporaryDirectory() as tmp:
+        batch6_cache = Path(tmp) / "batch6_cache.json"
+        batch6_progress, batch6_posts, batch6_sleeps, batch6_gc, batch6_fetch = [], [], [], [], []
+        batch6_events = []
+        batch6_session = {
+            "provider": "ollama",
+            "base_url": "http://localhost:11434",
+            "ollama_base_url": "http://localhost:11434",
+            "model": "qwen/qwen3.5-9b",
+            "max_tokens": 2500,
+            "ready": True,
+            "lms_attempted": False,
+            "lms_available": False,
+            "lms_started_by_app": False,
+            "ollama_started": False,
+            "ollama_process": None,
+            "started_by_app": False,
+            "started_commands": [],
+        }
+        def _batch6_fetch(ticker, form_type=None, conn=None, **kwargs):
+            batch6_fetch.append(ticker)
+            batch6_events.append(("fetch", ticker))
+            return {
+                "ticker": ticker,
+                "form_type": "10-K",
+                "accession_number": f"ACC-{ticker}",
+                "filing_date": "2026-01-15",
+                "narrative_text": (
+                    f"Item 1. Business.\nCOMPANY_TOKEN_{ticker} designs widgets "
+                    f"and services for {ticker}.\n"
+                    f"Item 1A. Risk Factors.\nRISK_SECRET_{ticker} must be excluded."
+                ),
+                "text": "",
+            }
+        def _batch6_post(url, **kwargs):
+            payload = kwargs.get("json") or {}
+            if str(url).endswith("/api/generate"):
+                batch6_events.append(("unload", payload.get("keep_alive")))
+                return FakeHttpResponse({"done": True})
+            batch6_posts.append((url, payload))
+            content = payload.get("messages", [{}])[1].get("content", "")
+            matched = next(
+                (ticker for ticker in six_tickers if f"COMPANY_TOKEN_{ticker}" in content),
+                None,
+            )
+            batch6_events.append(("chat", matched))
+            if matched is None:
+                return FakeHttpResponse({"message": {"content": "invalid"}})
+            return FakeHttpResponse({"message": {"content": json.dumps(
+                {f"Cat{matched}": [f"สินค้าของ {matched}", "บริการทดสอบ"]},
+                ensure_ascii=False,
+            )}})
+        with (
+            mock.patch.object(product_summary, "_prepare_headless_session",
+                              return_value=batch6_session),
+            mock.patch.object(product_summary.requests, "post",
+                              side_effect=_batch6_post),
+            mock.patch.object(product_summary.time, "sleep",
+                              side_effect=lambda seconds: (
+                                  batch6_sleeps.append(seconds)
+                                  or batch6_events.append(("sleep", seconds)))),
+            mock.patch.object(product_summary.gc, "collect",
+                              side_effect=lambda: (
+                                  batch6_gc.append(1)
+                                  or batch6_events.append(("gc",)))),
+            mock.patch.object(filing_text, "fetch_latest_annual_filing",
+                              side_effect=_batch6_fetch),
+        ):
+            batch6_result = product_summary.summarize_tickers_batch(
+                six_tickers, conn=batch6_conn, cache_path=batch6_cache,
+                progress_callback=lambda label: batch6_progress.append(label),
+            )
+        batch6_cached = [
+            product_summary.load_cached_summary(
+                ticker, f"ACC-{ticker}", path=batch6_cache
+            ) for ticker in six_tickers
+        ]
+        # Resumability: all six cached -> second call skips without model start.
+        with mock.patch.object(
+            product_summary, "_prepare_headless_session",
+            side_effect=AssertionError("must resume/skip cached without loading model"),
+        ):
+            batch6_resume = product_summary.summarize_tickers_batch(
+                six_tickers, conn=batch6_conn, cache_path=batch6_cache
+            )
+    batch6_conn.close()
+    batch6_chat_payloads = [payload for _url, payload in batch6_posts]
+    batch6_prompts = [
+        payload.get("messages", [{}])[1].get("content", "")
+        for payload in batch6_chat_payloads
+    ]
+    first_unload_index = next(
+        (i for i, e in enumerate(batch6_events) if e[0] == "unload"), None
+    )
+    last_chat_index = max(
+        (i for i, e in enumerate(batch6_events) if e[0] == "chat"), default=-1
+    )
+    sleep_between = [
+        i for i, e in enumerate(batch6_events)
+        if e[0] == "sleep" and 5 <= sum(
+            1 for prev in batch6_events[:i] if prev[0] == "chat"
+        ) < 6
+    ]
+    chat5_index = max(
+        (i for i, e in enumerate(batch6_events)
+         if e[0] == "chat" and batch6_events[:i + 1].count(("chat", e[1])) >= 5),
+        default=-1,
+    )
+    chat_order_indices = [i for i, e in enumerate(batch6_events) if e[0] == "chat"]
+    after_batch1_gc = any(
+        e[0] == "gc" and chat_order_indices[4] < i < chat_order_indices[5]
+        for i, e in enumerate(batch6_events)
+    ) if len(chat_order_indices) >= 6 else False
+    check("Bulk Local AI: micro-batches of 5, progress labels, save-per-ticker + resume",
+          batch6_result.get("ok")
+          and batch6_result.get("processed") == six_tickers
+          and len(batch6_result.get("batches") or []) == 2
+          and batch6_result["batches"][0]["tickers"] == six_tickers[:5]
+          and batch6_result["batches"][1]["tickers"] == six_tickers[5:]
+          and batch6_progress[0] == "[Batch 1/2 · Ticker 1/5: T1]"
+          and batch6_progress[5] == "[Batch 2/2 · Ticker 1/1: T6]"
+          and all(record is not None for record in batch6_cached)
+          and batch6_resume.get("ok")
+          and batch6_resume.get("processed") == []
+          and batch6_resume.get("skipped") == six_tickers,
+          str((batch6_result.get("batches"), batch6_progress, batch6_resume)))
+    check("Bulk Local AI: keep_alive=10m within batch, 1.5s sleep+gc between, unload=0 finally",
+          len(batch6_chat_payloads) == 6
+          and all(payload.get("keep_alive") == "10m" for payload in batch6_chat_payloads)
+          and all(payload.get("options", {}).get("num_ctx") == 9600
+                  for payload in batch6_chat_payloads)
+          and all(payload.get("options", {}).get("num_predict") == 1200
+                  for payload in batch6_chat_payloads)
+          and batch6_sleeps == [1.5]
+          and sleep_between
+          and after_batch1_gc
+          and len(batch6_gc) >= 2
+          and first_unload_index is not None
+          and first_unload_index > last_chat_index
+          and batch6_events[first_unload_index] == ("unload", 0),
+          str((batch6_chat_payloads[:1], batch6_sleeps, batch6_events,
+               first_unload_index, last_chat_index)))
+    stateless_ok = True
+    for ticker, payload in zip(six_tickers, batch6_chat_payloads):
+        messages = payload.get("messages") or []
+        content = messages[1].get("content", "") if len(messages) >= 2 else ""
+        if (len(messages) != 2
+                or f"COMPANY_TOKEN_{ticker}" not in content
+                or f"RISK_SECRET_{ticker}" in content
+                or any(f"COMPANY_TOKEN_{other}" in content
+                       for other in six_tickers if other != ticker)
+                or len(content) > 30_000):
+            stateless_ok = False
+    check("Bulk Local AI: single-turn stateless per ticker + prefiltered Item 1 (<=24k chars)",
+          stateless_ok
+          and len(batch6_prompts) == 6
+          and len(set(batch6_prompts)) == 6
+          and batch6_prompts[0] != batch6_prompts[1],
+          str([len(p) for p in batch6_prompts]))
+    long_item1_text = (
+        "Item 1. Business.\n" + ("Business product segment details. " * 900)
+        + "\nItem 1A. Risk Factors.\n" + ("Risk secret text. " * 200)
+        + "\nNote 4. Segment Information.\n" + ("Segment revenue detail. " * 200)
+    )
+    filtered_24k = product_summary.prefilter_annual_narrative(
+        long_item1_text, "10-K"
+    )
+    filtered_20f = product_summary.prefilter_annual_narrative(
+        "Item 4. Information on the Company.\n" + ("Company product line. " * 1500)
+        + "\nItem 4A. Risk Factors.\nRISK20F_SECRET",
+        "20-F",
+    )
+    check("Prefilter: Item 1 (10-K) / Item 4 (20-F) relevant sections capped ~24k chars",
+          product_summary.BULK_AI_NARRATIVE_MAX_CHARS == 24_000
+          and product_summary.BULK_AI_MAX_TOKENS == 1200
+          and product_summary.BULK_AI_CONTEXT_TOKENS == 9600
+          and 0 < len(filtered_24k) <= 24_000
+          and "Business product segment details." in filtered_24k
+          and "Risk secret text." not in filtered_24k
+          and "Segment revenue detail." in filtered_24k
+          and 0 < len(filtered_20f) <= 24_000
+          and "Company product line." in filtered_20f
+          and "RISK20F_SECRET" not in filtered_20f,
+          str((len(filtered_24k), len(filtered_20f))))
+    _ai_tab_src = app_source[
+        app_source.index("def render_ai_analysis_tab("):
+        app_source.index("def render_export_pdf_tab(")
+    ]
+    check("AI Analysis tab code remains untouched by bulk Refresh SEC refactor",
+          'st.subheader("AI Analysis")' in _ai_tab_src
+          and "unload_local_models(base_url)" in _ai_tab_src
+          and "bulk_refresh_sec_two_phase" not in _ai_tab_src
+          and "prefilter_annual_narrative" not in _ai_tab_src
+          and "summarize_tickers_batch" not in _ai_tab_src
+          and "BULK_AI_BATCH_SIZE" not in _ai_tab_src,
+          _ai_tab_src[:400])
+    _single_flow_src = app_source[
+        app_source.index("def perform_add_or_load_ticker("):
+        app_source.index("def refresh_all_tickers(")
+    ]
+    _margin_src = app_source[
+        app_source.index("def render_product_descriptions("):
+        app_source.index("def render_product_showcase(")
+    ]
+    check("Single-ticker Add/Load + Margin manual Local AI button remain intact",
+          "auto_sync_yahoo_market_data(normalized, state=target_state)" in _single_flow_src
+          and "activate_loaded_ticker(normalized, state=target_state)" in _single_flow_src
+          and '"_pending_ticker_select"' in app_source
+          and "สรุป/อัปเดตคำอธิบาย (Local AI)" in _margin_src
+          and "_run_product_description_progress(ticker)" in _margin_src
+          and "_cleanup_headless_session(session)" in (
+              ROOT / "src" / "product_summary.py"
+          ).read_text(encoding="utf-8"),
+          str((_single_flow_src[:300], _margin_src[:200])))
 
     print("\n=== RESULT ===")
     if failures:

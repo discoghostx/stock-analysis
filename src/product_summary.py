@@ -49,6 +49,94 @@ OFFLINE_MESSAGE = (
     "(ข้อมูล SEC และหน้านี้ยังทำงานได้ตามปกติ)"
 )
 
+# Two-phase bulk refresh / micro-batched Local AI queue settings.
+BULK_AI_BATCH_SIZE = 5
+BATCH_SIZE = BULK_AI_BATCH_SIZE
+BULK_AI_MAX_TOKENS = 1200
+BULK_AI_CONTEXT_TOKENS = LOCAL_CONTEXT_LENGTH
+BULK_AI_NARRATIVE_MAX_CHARS = 24_000
+BULK_AI_KEEP_ALIVE = "10m"
+BULK_AI_UNLOAD_KEEP_ALIVE = 0
+BULK_AI_INTER_BATCH_DELAY_SECONDS = 1.5
+BATCH_PROGRESS_TEMPLATE = "[Batch {batch}/{total_batches} · Ticker {index}/{batch_count}: {ticker}]"
+
+
+def prefilter_annual_narrative(
+    narrative_text: str,
+    form_type: str = "10-K",
+    max_chars: int = BULK_AI_NARRATIVE_MAX_CHARS,
+) -> str:
+    """Focus 10-K Item 1 / 20-F Item 4 business + segment sections, capped.
+
+    Keeps only relevant business/segment material and enforces the ~6,500
+    token (~24,000 chars) context budget for the Local AI queue.
+    """
+    raw = str(narrative_text or "").strip()
+    if not raw:
+        return ""
+    form = str(form_type or "10-K").upper()
+    limit = max(1000, int(max_chars or BULK_AI_NARRATIVE_MAX_CHARS))
+    business = ""
+    segment = ""
+    try:
+        business = filing_text.extract_business_section(raw, form)
+    except Exception:
+        business = ""
+    try:
+        segment = filing_text.extract_segment_footnote(raw)
+    except Exception:
+        segment = ""
+    parts: list[str] = []
+    if business and segment and segment.strip() and segment.strip() not in business:
+        business_budget = max(1000, int(limit * 0.75))
+        business_capped = filing_text.cap_narrative_text(
+            business.strip(), business_budget
+        )
+        remaining = max(1000, limit - len(business_capped) - 2)
+        segment_capped = filing_text.cap_narrative_text(
+            segment.strip(), remaining
+        )
+        parts.extend([business_capped, segment_capped])
+    elif business:
+        parts.append(business.strip())
+    elif segment and segment.strip():
+        parts.append(segment.strip())
+    if not parts:
+        # Already-clean narrative without headings: strip risk/other sections.
+        cleaned = raw
+        if form.startswith("20-F"):
+            cut_patterns = (
+                r"(?is)\bitem\s*4\s*[aA]\b",
+                r"(?is)\bitem\s*4\s*[bB]\b",
+                r"(?is)\bitem\s*5\b",
+            )
+        else:
+            cut_patterns = (
+                r"(?is)\bitem\s*1\s*[aA]\b",
+                r"(?is)\bitem\s*1\s*[bB]\b",
+                r"(?is)\bitem\s*2\b",
+            )
+        cut_at = None
+        for pattern in cut_patterns:
+            mat = re.search(pattern, cleaned)
+            if mat and (cut_at is None or mat.start() < cut_at):
+                cut_at = mat.start()
+        if cut_at is not None:
+            cleaned = cleaned[:cut_at]
+        parts = [cleaned.strip()]
+    combined = "\n\n".join(part for part in parts if part)
+    return filing_text.cap_narrative_text(combined, limit)
+
+
+def format_batch_progress_label(
+    batch: int, total_batches: int, index: int, batch_count: int, ticker: str
+) -> str:
+    return BATCH_PROGRESS_TEMPLATE.format(
+        batch=int(batch), total_batches=int(total_batches),
+        index=int(index), batch_count=int(batch_count),
+        ticker=str(ticker or "").strip().upper(),
+    )
+
 PROGRESS_15 = "15% · กำลังดึงเนื้อหาจากรายงานประจำปี SEC (10-K / 20-F)..."
 PROGRESS_40 = "40% · กำลังปลุก Local AI และโหลดโมเดลเข้า GPU..."
 PROGRESS_70 = "70% · กำลังวิเคราะห์และสรุปรายละเอียดสินค้า..."
@@ -1176,6 +1264,7 @@ def call_local_llm(
     max_tokens: int = LOCAL_MAX_TOKENS,
     provider: str = "lmstudio",
     response_format: dict | None = None,
+    keep_alive: Any = None,
 ) -> str:
     """Call local OpenAI-compatible or Ollama chat endpoint."""
     prompt = _append_no_think(prompt, model)
@@ -1197,7 +1286,7 @@ def call_local_llm(
             "messages": messages,
             "stream": False,
             "think": False,
-            "keep_alive": 0,
+            "keep_alive": keep_alive if keep_alive is not None else 0,
             "options": {
                 "temperature": LOCAL_TEMPERATURE,
                 "num_ctx": LOCAL_CONTEXT_LENGTH,
@@ -1226,6 +1315,8 @@ def call_local_llm(
         }
         if response_format:
             payload["response_format"] = response_format
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
         response = _post_chat_with_schema_fallback(
             url, payload, timeout, allow_schema_fallback=True
         )
@@ -1358,6 +1449,7 @@ def _try_summarize_with_model(
     model_name: str,
     timeout: float,
     backlog_rpo_text: str = "",
+    keep_alive: Any = None,
 ) -> tuple[dict | None, dict]:
     prompt = _append_no_think(
         build_product_summary_prompt(
@@ -1376,6 +1468,7 @@ def _try_summarize_with_model(
             max_tokens=int(llm_info.get("max_tokens") or LOCAL_MAX_TOKENS),
             provider=llm_info.get("provider", "lmstudio"),
             response_format=response_format,
+            keep_alive=keep_alive,
         )
     except Exception as exc:
         return None, {
@@ -1416,6 +1509,7 @@ def _summarize_with_llm_info(
     progress_callback=None,
     backlog_rpo_text: str = "",
     backlog_rpo_points: list | None = None,
+    keep_alive: Any = None,
 ) -> dict:
     ticker = str(ticker or "").strip().upper()
     if not narrative_text or not str(narrative_text).strip():
@@ -1428,6 +1522,7 @@ def _summarize_with_llm_info(
         form_type=form_type, llm_info=llm_info,
         model_name=primary_model, timeout=timeout,
         backlog_rpo_text=backlog_rpo_text,
+        keep_alive=keep_alive,
     )
     attempts = [attempt_info]
     used_model = primary_model
@@ -1484,6 +1579,7 @@ def _summarize_with_llm_info(
                 form_type=form_type, llm_info=llm_info,
                 model_name=retry_model, timeout=timeout,
                 backlog_rpo_text=backlog_rpo_text,
+                keep_alive=keep_alive,
             )
             attempts.append(retry_info)
             if summaries is not None:
@@ -1793,12 +1889,22 @@ def summarize_tickers_batch(
     timeout: float = GENERATE_TIMEOUT,
     force: bool = False,
     preferred_model: str | None = None,
+    batch_size: int = BULK_AI_BATCH_SIZE,
+    progress_callback=None,
+    keep_alive: str | int = BULK_AI_KEEP_ALIVE,
+    inter_batch_delay: float = BULK_AI_INTER_BATCH_DELAY_SECONDS,
 ) -> dict:
-    """Load model once, summarize uncached tickers sequentially, cleanup once.
+    """Micro-batched (default 5) Local AI summarization with save-per-ticker.
 
-    Only tickers whose latest 10-K/20-F accession_number is missing from the
-    JSON cache are processed; already-cached filings are skipped.
+    - Pending tickers are processed in batches of ``batch_size``.
+    - Each ticker gets one stateless single-turn prompt, with Item 1 / Item 4
+      narrative pre-filtered and capped at ~24,000 chars (max_tokens=1200,
+      num_ctx=9600).
+    - Model stays warm via ``keep_alive="10m"`` within batches; between
+      batches pause 1.5s + gc.collect(); final cleanup unloads (keep_alive=0).
+    - Each summary is persisted immediately so interrupted runs resume.
     """
+    batch_size = max(1, int(batch_size or BULK_AI_BATCH_SIZE))
     result: dict[str, Any] = {
         "ok": True,
         "processed": [],
@@ -1806,6 +1912,10 @@ def summarize_tickers_batch(
         "no_metadata": [],
         "results": {},
         "errors": [],
+        "batches": [],
+        "batch_size": batch_size,
+        "max_tokens": BULK_AI_MAX_TOKENS,
+        "context_length": BULK_AI_CONTEXT_TOKENS,
     }
     normalized_tickers: list[str] = []
     for raw in tickers or []:
@@ -1835,6 +1945,7 @@ def summarize_tickers_batch(
             pending.append((ticker, meta))
         if not pending:
             return result
+        total_batches = (len(pending) + batch_size - 1) // batch_size
         session: dict[str, Any] = {}
         try:
             session = _prepare_headless_session(preferred_model=preferred_model)
@@ -1843,60 +1954,101 @@ def summarize_tickers_batch(
                 result["error"] = "offline"
                 result["message"] = OFFLINE_MESSAGE
                 return result
-            for ticker, meta in pending:
-                try:
-                    categories = get_revenue_segment_categories(
-                        ticker, conn=local_conn
+            batch_llm_info = dict(session)
+            batch_llm_info["max_tokens"] = BULK_AI_MAX_TOKENS
+            batch_llm_info["context_length"] = BULK_AI_CONTEXT_TOKENS
+            for batch_index, batch_start in enumerate(
+                range(0, len(pending), batch_size), start=1
+            ):
+                batch = pending[batch_start:batch_start + batch_size]
+                result["batches"].append({
+                    "batch": batch_index,
+                    "total_batches": total_batches,
+                    "tickers": [ticker for ticker, _meta in batch],
+                })
+                for within_index, (ticker, meta) in enumerate(batch, start=1):
+                    label = format_batch_progress_label(
+                        batch_index, total_batches, within_index,
+                        len(batch), ticker,
                     )
-                    if not any(categories.values()):
-                        result["results"][ticker] = {
-                            "ok": False, "error": "no_categories",
-                        }
-                        result["errors"].append(f"{ticker}: no categories")
-                        continue
-                    filing_data = filing_text.fetch_latest_annual_filing(
-                        ticker, conn=local_conn
-                    )
-                    accession = str(
-                        filing_data.get("accession_number")
-                        or meta.get("accession_number") or ""
-                    )
-                    filing_points = _points_from_filing_data(
-                        filing_data, ticker, conn=local_conn
-                    )
-                    item_result = _summarize_with_llm_info(
-                        ticker,
-                        filing_data.get("narrative_text")
-                        or filing_data.get("text") or "",
-                        categories,
-                        accession_number=accession,
-                        filing_date=(
-                            filing_data.get("filing_date")
-                            or meta.get("filed_date")
-                        ),
-                        form_type=(
+                    if progress_callback is not None:
+                        try:
+                            progress_callback(label)
+                        except Exception:
+                            pass
+                    try:
+                        categories = get_revenue_segment_categories(
+                            ticker, conn=local_conn
+                        )
+                        if not any(categories.values()):
+                            result["results"][ticker] = {
+                                "ok": False, "error": "no_categories",
+                            }
+                            result["errors"].append(f"{ticker}: no categories")
+                            continue
+                        filing_data = filing_text.fetch_latest_annual_filing(
+                            ticker, conn=local_conn
+                        )
+                        accession = str(
+                            filing_data.get("accession_number")
+                            or meta.get("accession_number") or ""
+                        )
+                        form_type = (
                             filing_data.get("form_type")
                             or meta.get("form_type") or "10-K"
-                        ),
-                        cache_path=cache_path,
-                        llm_info=session,
-                        timeout=timeout,
-                        backlog_rpo_text=str(filing_data.get("backlog_rpo_text") or ""),
-                        backlog_rpo_points=filing_points,
-                    )
-                    result["results"][ticker] = item_result
-                    if item_result.get("ok"):
-                        result["processed"].append(ticker)
-                    else:
-                        result["errors"].append(
-                            f"{ticker}: {item_result.get('message') or item_result.get('error')}"
                         )
-                except Exception as exc:
-                    result["results"][ticker] = {
-                        "ok": False, "error": "batch_item_failed",
-                        "message": str(exc),
-                    }
-                    result["errors"].append(f"{ticker}: {exc}")
+                        raw_narrative = (
+                            filing_data.get("narrative_text")
+                            or filing_data.get("text") or ""
+                        )
+                        narrative = prefilter_annual_narrative(
+                            raw_narrative, form_type=form_type,
+                            max_chars=BULK_AI_NARRATIVE_MAX_CHARS,
+                        )
+                        filing_points = _points_from_filing_data(
+                            filing_data, ticker, conn=local_conn
+                        )
+                        item_result = _summarize_with_llm_info(
+                            ticker,
+                            narrative,
+                            categories,
+                            accession_number=accession,
+                            filing_date=(
+                                filing_data.get("filing_date")
+                                or meta.get("filed_date")
+                            ),
+                            form_type=form_type,
+                            cache_path=cache_path,
+                            llm_info=batch_llm_info,
+                            timeout=timeout,
+                            backlog_rpo_text=str(
+                                filing_data.get("backlog_rpo_text") or ""
+                            ),
+                            backlog_rpo_points=filing_points,
+                            keep_alive=keep_alive,
+                        )
+                        result["results"][ticker] = item_result
+                        if item_result.get("ok"):
+                            result["processed"].append(ticker)
+                        else:
+                            result["errors"].append(
+                                f"{ticker}: {item_result.get('message') or item_result.get('error')}"
+                            )
+                    except Exception as exc:
+                        result["results"][ticker] = {
+                            "ok": False, "error": "batch_item_failed",
+                            "message": str(exc),
+                        }
+                        result["errors"].append(f"{ticker}: {exc}")
+                if batch_index < total_batches:
+                    try:
+                        time.sleep(float(inter_batch_delay))
+                    except Exception:
+                        pass
+                    try:
+                        gc.collect()
+                    except Exception:
+                        pass
             return result
         finally:
             _cleanup_headless_session(session)

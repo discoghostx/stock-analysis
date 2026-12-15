@@ -1678,9 +1678,13 @@ def perform_add_or_load_ticker(target: str, state=None) -> tuple[dict, dict, dic
 
 
 def refresh_all_tickers(
-    tickers: list[str], progress_callback=None
+    tickers: list[str], progress_callback=None, process_ai: bool = True
 ) -> dict:
-    """Refresh every ticker sequentially: SEC force_refresh then market/dividends."""
+    """Refresh every ticker sequentially: SEC force_refresh then market/dividends.
+
+    ``process_ai=False`` is used by the two-phase bulk Refresh SEC pipeline so
+    Phase 1 completes every SEC/Yahoo update before any Local AI call starts.
+    """
     results: list[dict] = []
     errors: list[str] = []
     total = len(tickers)
@@ -1701,37 +1705,38 @@ def refresh_all_tickers(
                 errors.append(f"{ticker}: {message}")
             for message in (market or {}).get("errors", []) or []:
                 errors.append(f"{ticker}: {message}")
-    try:
-        uncached_tickers: list[str] = []
-        conn = get_connection()
+    if process_ai:
         try:
-            for ticker in normalized_tickers:
-                meta = filing_text.get_latest_annual_filing_metadata(
-                    ticker, conn=conn
+            uncached_tickers: list[str] = []
+            conn = get_connection()
+            try:
+                for ticker in normalized_tickers:
+                    meta = filing_text.get_latest_annual_filing_metadata(
+                        ticker, conn=conn
+                    )
+                    accession = str((meta or {}).get("accession_number") or "")
+                    if accession and product_summary.load_cached_summary(
+                        ticker, accession
+                    ) is not None:
+                        continue
+                    uncached_tickers.append(ticker)
+            finally:
+                conn.close()
+            if uncached_tickers:
+                batch_summary = product_summary.summarize_tickers_batch(
+                    uncached_tickers
                 )
-                accession = str((meta or {}).get("accession_number") or "")
-                if accession and product_summary.load_cached_summary(
-                    ticker, accession
-                ) is not None:
-                    continue
-                uncached_tickers.append(ticker)
-        finally:
-            conn.close()
-        if uncached_tickers:
-            batch_summary = product_summary.summarize_tickers_batch(
-                uncached_tickers
-            )
-        else:
+            else:
+                batch_summary = {
+                    "ok": True, "processed": [], "skipped": list(normalized_tickers),
+                    "errors": [],
+                }
+        except Exception as exc:
             batch_summary = {
-                "ok": True, "processed": [], "skipped": list(normalized_tickers),
-                "errors": [],
+                "ok": False, "processed": [], "skipped": [],
+                "errors": [f"{type(exc).__name__}: {exc}"],
             }
-    except Exception as exc:
-        batch_summary = {
-            "ok": False, "processed": [], "skipped": [],
-            "errors": [f"{type(exc).__name__}: {exc}"],
-        }
-        errors.append(f"product_summary: {type(exc).__name__}: {exc}")
+            errors.append(f"product_summary: {type(exc).__name__}: {exc}")
     st.cache_data.clear()
     try:
         cached_ai_preview_context.clear()
@@ -1745,40 +1750,273 @@ def refresh_all_tickers(
     }
 
 
-def smart_refresh_all_new_filings(
-    progress_callback=None, db_path=None
-) -> dict:
-    """Scan all companies for new SEC filing periods and refresh changed only."""
-    scan = ingestor.check_new_filing_periods(db_path=db_path)
-    new_tickers = list(scan.get("tickers_with_updates") or [])
-    skipped = list(scan.get("tickers_without_updates") or [])
-    errors = list(scan.get("errors") or [])
-    if not new_tickers:
+def _row_ticker_value(row) -> str:
+    if isinstance(row, dict):
+        return str(row.get("ticker") or "").strip().upper()
+    try:
+        return str(row["ticker"] or "").strip().upper()
+    except Exception:
+        return str(getattr(row, "ticker", "") or "").strip().upper()
+
+
+def stored_tickers_for_refresh(db_path=None) -> list[str]:
+    """All stored tickers from SQLite companies, deduplicated and ordered."""
+    tickers: list[str] = []
+    if db_path is not None:
+        conn = sqlite3.connect(str(db_path))
         try:
-            st.cache_data.clear()
-        except Exception:
-            pass
-        return {
-            "tickers": len(scan.get("tickers") or []),
-            "updated": [],
-            "skipped": skipped,
-            "results": [],
-            "errors": errors,
-            "scan": scan,
-            "product_summary": {
-                "ok": True, "processed": [], "skipped": skipped, "errors": [],
-            },
-        }
-    result = refresh_all_tickers(new_tickers, progress_callback=progress_callback)
-    result["scan"] = scan
-    result["tickers"] = len(scan.get("tickers") or [])
-    result["updated"] = new_tickers
-    result["updated_count"] = len(new_tickers)
-    result["skipped"] = skipped
-    result["errors"] = errors + list(result.get("errors") or [])
+            rows = conn.execute(
+                "SELECT ticker FROM companies ORDER BY ticker COLLATE NOCASE"
+            ).fetchall()
+        finally:
+            conn.close()
+        for row in rows:
+            ticker = _row_ticker_value(row)
+            if ticker and ticker not in tickers:
+                tickers.append(ticker)
+        return tickers
+    try:
+        rows = load_companies()
+        for row in rows or []:
+            ticker = _row_ticker_value(row)
+            if ticker and ticker not in tickers:
+                tickers.append(ticker)
+        if tickers:
+            return tickers
+    except Exception:
+        pass
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT ticker FROM companies ORDER BY ticker COLLATE NOCASE"
+        ).fetchall()
+    finally:
+        conn.close()
+    for row in rows or []:
+        ticker = _row_ticker_value(row)
+        if ticker and ticker not in tickers:
+            tickers.append(ticker)
+    return tickers
+
+
+def latest_annual_accessions(tickers: list[str], db_path=None) -> dict[str, str]:
+    """Map ticker -> latest 10-K/20-F accession (empty string if unavailable)."""
+    result: dict[str, str] = {}
+    conn = None
+    try:
+        if db_path is not None:
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+        else:
+            conn = get_connection()
+        for ticker in tickers:
+            normalized = str(ticker or "").strip().upper()
+            if not normalized:
+                continue
+            accession = ""
+            try:
+                meta = filing_text.get_latest_annual_filing_metadata(
+                    normalized, conn=conn
+                )
+                accession = str((meta or {}).get("accession_number") or "").strip()
+            except Exception:
+                accession = ""
+            result[normalized] = accession
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return result
 
 
+def build_phase2_ai_queue(
+    tickers: list[str],
+    old_accessions: dict[str, str],
+    new_accessions: dict[str, str],
+    cache_path=None,
+) -> tuple[list[str], dict[str, str]]:
+    """Deduplicated queue: newer 10-K/20-F OR missing current cache entry."""
+    queue: list[str] = []
+    reasons: dict[str, str] = {}
+    for raw in tickers:
+        ticker = str(raw or "").strip().upper()
+        if not ticker or ticker in queue:
+            continue
+        old_acc = str((old_accessions or {}).get(ticker) or "").strip()
+        new_acc = str((new_accessions or {}).get(ticker) or "").strip()
+        cached = None
+        if new_acc:
+            try:
+                cached = product_summary.load_cached_summary(
+                    ticker, new_acc, path=cache_path
+                )
+            except TypeError:
+                cached = product_summary.load_cached_summary(ticker, new_acc)
+            except Exception:
+                cached = None
+        has_newer_filing = bool(new_acc and new_acc != old_acc)
+        lacks_cache = not bool(new_acc and cached is not None)
+        if has_newer_filing or lacks_cache:
+            queue.append(ticker)
+            if has_newer_filing and lacks_cache:
+                reasons[ticker] = "newer_10k_20f_and_missing_cache"
+            elif has_newer_filing:
+                reasons[ticker] = "newer_10k_20f"
+            else:
+                reasons[ticker] = "missing_cache"
+    return queue, reasons
+
+
+def bulk_refresh_sec_two_phase(
+    progress_callback=None,
+    phase2_progress_callback=None,
+    db_path=None,
+    tickers=None,
+    batch_size: int = product_summary.BULK_AI_BATCH_SIZE,
+    cache_path=None,
+) -> dict:
+    """Two-phase Refresh SEC: Phase 1 all SEC/Yahoo, then Phase 2 Local AI queue."""
+    all_tickers = (
+        [str(t).strip().upper() for t in tickers if str(t or "").strip()]
+        if tickers is not None else stored_tickers_for_refresh(db_path=db_path)
+    )
+    deduped: list[str] = []
+    for ticker in all_tickers:
+        if ticker not in deduped:
+            deduped.append(ticker)
+    all_tickers = deduped
+    old_accessions = latest_annual_accessions(all_tickers, db_path=db_path)
+    phase1_result = refresh_all_tickers(
+        all_tickers, progress_callback=progress_callback, process_ai=False
+    )
+    new_accessions = latest_annual_accessions(all_tickers, db_path=db_path)
+    queue, reasons = build_phase2_ai_queue(
+        all_tickers, old_accessions, new_accessions, cache_path=cache_path
+    )
+    phase1_errors = list(phase1_result.get("errors") or [])
+    phase2: dict = {
+        "status": "skipped",
+        "reason": "no_pending",
+        "queue": list(queue),
+        "processed": [],
+        "skipped": [],
+        "errors": [],
+        "batches": [],
+        "message": "",
+        "offline": False,
+        "product_summary": None,
+    }
+    batch_summary: dict | None = None
+    if queue:
+        reachable = False
+        try:
+            detector = getattr(product_summary, "detect_local_llm", None)
+            reachable = bool(detector()) if callable(detector) else False
+        except Exception:
+            reachable = False
+        if not reachable:
+            offline_message = str(
+                getattr(product_summary, "OFFLINE_MESSAGE", "")
+                or "Local LLM offline — skipped Phase 2"
+            )
+            phase2.update({
+                "status": "offline",
+                "reason": "local_llm_offline",
+                "skipped": list(queue),
+                "message": offline_message,
+                "offline": True,
+            })
+            batch_summary = {
+                "ok": True, "processed": [], "skipped": list(queue),
+                "errors": [], "batches": [], "offline": True,
+                "message": offline_message,
+            }
+        else:
+            try:
+                if cache_path is not None:
+                    batch_summary = product_summary.summarize_tickers_batch(
+                        queue, batch_size=batch_size,
+                        progress_callback=phase2_progress_callback,
+                        cache_path=cache_path,
+                    )
+                else:
+                    batch_summary = product_summary.summarize_tickers_batch(
+                        queue, batch_size=batch_size,
+                        progress_callback=phase2_progress_callback,
+                    )
+                phase2.update({
+                    "status": "complete" if batch_summary.get("ok") else "error",
+                    "reason": "processed" if batch_summary.get("ok") else "batch_error",
+                    "processed": list(batch_summary.get("processed") or []),
+                    "skipped": list(batch_summary.get("skipped") or []),
+                    "errors": list(batch_summary.get("errors") or []),
+                    "batches": list(batch_summary.get("batches") or []),
+                    "message": str(batch_summary.get("message") or ""),
+                    "product_summary": batch_summary,
+                })
+            except Exception as exc:
+                error_text = f"{type(exc).__name__}: {exc}"
+                phase2.update({
+                    "status": "error",
+                    "reason": "phase2_exception",
+                    "errors": [error_text],
+                    "message": error_text,
+                })
+                batch_summary = {
+                    "ok": False, "processed": [], "skipped": [],
+                    "errors": [error_text], "batches": [],
+                }
+                phase2["product_summary"] = batch_summary
+    phase2_errors = list(phase2.get("errors") or [])
+    not_queued = [ticker for ticker in all_tickers if ticker not in queue]
+    try:
+        st.cache_data.clear()
+    except Exception:
+        pass
+    try:
+        cached_ai_preview_context.clear()
+    except Exception:
+        pass
+    phase1_payload = {
+        "tickers": list(all_tickers),
+        "updated": list(all_tickers),
+        "updated_count": len(all_tickers),
+        "results": list(phase1_result.get("results") or []),
+        "errors": phase1_errors,
+        "completed_before_phase2": True,
+    }
+    return {
+        "tickers": len(all_tickers),
+        "updated": list(all_tickers),
+        "updated_count": len(all_tickers),
+        "skipped": not_queued,
+        "results": list(phase1_result.get("results") or []),
+        "errors": phase1_errors + phase2_errors,
+        "queue": list(queue),
+        "ai_queue": list(queue),
+        "queue_reasons": reasons,
+        "phase1": phase1_payload,
+        "phase2": phase2,
+        "product_summary": batch_summary,
+    }
+
+
+def smart_refresh_all_new_filings(
+    progress_callback=None, db_path=None, phase2_progress_callback=None,
+    tickers=None,
+) -> dict:
+    """Compatibility entry point -> two-phase bulk Refresh SEC pipeline."""
+    return bulk_refresh_sec_two_phase(
+        progress_callback=progress_callback,
+        phase2_progress_callback=phase2_progress_callback,
+        db_path=db_path,
+        tickers=tickers,
+    )
+
+
+refresh_sec_two_phase = bulk_refresh_sec_two_phase
 smart_refresh_all_tickers = smart_refresh_all_new_filings
 
 
@@ -3452,33 +3690,42 @@ def build_stock_ranking_html(rows: list[dict], criterion: str) -> str:
 
 
 def render_refresh_sec_button() -> None:
-    """All-DB smart SEC refresh button (placed under Stock Analysis empty state)."""
+    """Two-phase bulk Refresh SEC: SEC/Yahoo updates first, then batched Local AI."""
     refresh_clicked = st.button(
         "Refresh SEC", key="refresh_sec_all_tickers",
-        help="ตรวจ SEC EDGAR หา filing period ใหม่ของทุก ticker ใน companies "
-             "แล้วอัปเดตเฉพาะ ticker ที่มีเอกสารใหม่ (ข้าม ticker ที่ไม่มี filing ใหม่)",
+        help="Phase 1 อัปเดต SEC + Yahoo ของทุก ticker ใน companies ให้เสร็จก่อน "
+             "แล้ว Phase 2 จึงสรุป 10-K/20-F เป็นชุดละ 5 ticker ด้วย Local AI "
+             "(ถ้า Local AI offline จะข้าม Phase 2 โดยไม่กระทบข้อมูล Phase 1)",
     )
     if not refresh_clicked:
         return
     with st.status(
-        "กำลังตรวจสอบ filing ใหม่จาก SEC สำหรับทุก ticker ใน companies...",
+        "Phase 1 · กำลังอัปเดต SEC + Yahoo ของทุก ticker ใน companies...",
         expanded=True,
     ) as status:
-        def _progress(index: int, total: int, ticker: str) -> None:
+        def _phase1_progress(index: int, total: int, ticker: str) -> None:
             st.write(
-                f"[{index}/{total}] {ticker}: พบ filing ใหม่ — "
+                f"[Phase 1 · SEC & Yahoo Updates] [{index}/{total}] {ticker}: "
                 "กำลังอัปเดต SEC + Market/Dividends"
             )
 
+        def _phase2_progress(label: str) -> None:
+            st.write(f"[Phase 2 · Local AI] {label}")
+
         smart_result = smart_refresh_all_new_filings(
-            progress_callback=_progress
+            progress_callback=_phase1_progress,
+            phase2_progress_callback=_phase2_progress,
         )
+        phase1_result = smart_result.get("phase1") or {}
+        phase2_result = smart_result.get("phase2") or {}
         updated_tickers = list(smart_result.get("updated") or [])
-        skipped_tickers = list(smart_result.get("skipped") or [])
+        queue_tickers = list(smart_result.get("queue") or [])
+        phase2_status = str(phase2_result.get("status") or "skipped")
         status.update(
             label=(
-                f"ตรวจสอบ SEC เสร็จแล้ว — อัปเดต {len(updated_tickers)} ticker · "
-                f"ข้าม {len(skipped_tickers)} ticker"
+                f"Phase 1 เสร็จแล้ว — SEC & Yahoo {len(updated_tickers)} ticker · "
+                f"Phase 2 (Local AI) {phase2_status} · "
+                f"queue {len(queue_tickers)} ticker"
             ),
             state="complete",
             expanded=False,
@@ -3488,10 +3735,18 @@ def render_refresh_sec_button() -> None:
             "Refresh SEC errors: "
             + "; ".join(str(item) for item in smart_result["errors"][:5])
         )
+    if phase2_status == "offline":
+        offline_notice = str(
+            phase2_result.get("message")
+            or getattr(product_summary, "OFFLINE_MESSAGE", "")
+        )
+        st.info(offline_notice)
+        st.session_state["ui_notice"] = offline_notice
     st.session_state["ui_message"] = (
-        f"Refresh SEC: ตรวจ {smart_result.get('tickers', 0)} ticker · "
-        f"พบใหม่ {len(updated_tickers)} ({', '.join(updated_tickers) or '-'}) · "
-        f"ข้าม {len(skipped_tickers)} ticker"
+        f"Refresh SEC: Phase 1 อัปเดต {len(updated_tickers)}/{smart_result.get('tickers', 0)} ticker · "
+        f"Phase 2 {phase2_status} · queue {len(queue_tickers)} ticker"
+        + (f" ({', '.join(queue_tickers)})" if queue_tickers else "")
+        + f" · processed {len(phase2_result.get('processed') or [])}"
     )
     st.rerun()
 
@@ -10059,6 +10314,8 @@ def render_stock_analysis() -> None:
 
     if st.session_state.get("ui_message"):
         st.success(st.session_state.pop("ui_message"))
+    if st.session_state.get("ui_notice"):
+        st.info(st.session_state.pop("ui_notice"))
 
     if add_clicked:
         target = new_ticker or selected
