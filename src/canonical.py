@@ -30,10 +30,115 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from typing import Iterable, Mapping, Sequence
+
+# ---------------------------------------------------------------------------
+# Geographical dimension normalization (StatementGeographicalAxis)
+# ---------------------------------------------------------------------------
+
+GEOGRAPHY_MEMBER_ALIASES = {
+    "unitedstates": "United States",
+    "unitedstatesofamerica": "United States",
+    "us": "United States",
+    "usa": "United States",
+    "china": "China",
+    "chinaincludinghongkong": "China",
+    "chinaincludinghongkongandmacau": "China",
+    "greaterchina": "China",
+    "cn": "China",
+    "singapore": "Singapore",
+    "sg": "Singapore",
+    "taiwan": "Taiwan",
+    "tw": "Taiwan",
+    "other": "Other",
+    "othercountries": "Other",
+    "otherforeigncountries": "Other",
+    "allother": "Other",
+    "allothercountries": "Other",
+    "allothergeographies": "Other",
+    "americas": "Americas",
+    "northamerica": "North America",
+    "latinamerica": "Latin America",
+    "asia": "Asia",
+    "asiapacific": "Asia Pacific",
+    "apac": "Asia Pacific",
+    "emea": "EMEA",
+    "europe": "Europe",
+    "middleeast": "Middle East",
+    "middleeastandafrica": "Middle East and Africa",
+    "japan": "Japan",
+    "jp": "Japan",
+    "southkorea": "South Korea",
+    "korea": "South Korea",
+    "kr": "South Korea",
+    "germany": "Germany",
+    "unitedkingdom": "United Kingdom",
+    "uk": "United Kingdom",
+    "france": "France",
+    "netherlands": "Netherlands",
+    "row": "Rest of World",
+    "restofworld": "Rest of World",
+    "international": "International",
+    "domestic": "United States",
+}
+
+GEOGRAPHY_REGION_LEVEL_NAMES = frozenset({
+    "Americas", "North America", "Latin America", "Asia", "Asia Pacific",
+    "APAC", "EMEA", "Europe", "Middle East", "Middle East and Africa",
+    "Rest of World", "International",
+})
+
+GEOGRAPHY_COUNTRY_LEVEL_NAMES = frozenset({
+    "United States", "China", "Singapore", "Taiwan", "Other", "Japan",
+    "South Korea", "Germany", "United Kingdom", "France", "Netherlands",
+})
+
+
+def normalize_geography_member(member) -> str:
+    """Normalize SEC StatementGeographicalAxis member to a clean label."""
+    raw = str(member or "").strip()
+    if not raw:
+        return ""
+    local = raw.split(":")[-1].strip()
+    while local.lower().endswith("member"):
+        local = local[:-6].strip()
+    local = local.replace("_", " ")
+    compact = re.sub(r"[^a-z0-9]", "", local.lower())
+    if compact in GEOGRAPHY_MEMBER_ALIASES:
+        return GEOGRAPHY_MEMBER_ALIASES[compact]
+    # Clean generic custom member names (e.g. "Chinaincluding Hong Kong").
+    text = re.sub(r"(?<=[a-z])including", " including ", local, flags=re.I)
+    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return ""
+    return text.title().replace(" And ", " and ")
+
+
+def geography_member_level(member) -> str:
+    """Return 'country' or 'region' for a geographical axis member."""
+    raw = str(member or "").strip()
+    name = normalize_geography_member(raw)
+    if raw.lower().startswith("country:"):
+        return "country"
+    if raw.lower().startswith("srt:country"):
+        return "country"
+    if name in GEOGRAPHY_REGION_LEVEL_NAMES:
+        return "region"
+    if name in GEOGRAPHY_COUNTRY_LEVEL_NAMES:
+        return "country"
+    # Unknown custom members are treated as country-level breakdown unless
+    # the label is a known broad region above.
+    return "country"
+
+
+def is_country_level_geography_name(name) -> bool:
+    return geography_member_level(str(name or "")) == "country"
+
 
 # ---------------------------------------------------------------------------
 # Constants

@@ -968,6 +968,119 @@ def main() -> int:
           and len(map_hover) > 0 and all(label for label in map_hover),
           f"choropleth labels={len(map_hover)}")
 
+    geo_synth_df = pd.DataFrame([
+        {"concept": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+         "numeric_value": 16_506_000_000, "is_dimensioned": True,
+         "period_end": "2025-11-02", "fiscal_year": 2025, "fiscal_period": "FY",
+         "dim_srt_StatementGeographicalAxis": "country:US"},
+        {"concept": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+         "numeric_value": 11_155_000_000, "is_dimensioned": True,
+         "period_end": "2025-11-02", "fiscal_year": 2025, "fiscal_period": "FY",
+         "dim_srt_StatementGeographicalAxis": "avgo:ChinaincludingHongKongMember"},
+        {"concept": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+         "numeric_value": 10_796_000_000, "is_dimensioned": True,
+         "period_end": "2025-11-02", "fiscal_year": 2025, "fiscal_period": "FY",
+         "dim_srt_StatementGeographicalAxis": "country:SG"},
+        {"concept": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+         "numeric_value": 18_979_000_000, "is_dimensioned": True,
+         "period_end": "2025-11-02", "fiscal_year": 2025, "fiscal_period": "FY",
+         "dim_srt_StatementGeographicalAxis": "avgo:AllOtherGeographiesMemberMember"},
+        {"concept": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+         "numeric_value": 18_939_000_000, "is_dimensioned": True,
+         "period_end": "2025-11-02", "fiscal_year": 2025, "fiscal_period": "FY",
+         "dim_srt_StatementGeographicalAxis": "srt:AmericasMember"},
+        {"concept": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+         "numeric_value": 35_896_000_000, "is_dimensioned": True,
+         "period_end": "2025-11-02", "fiscal_year": 2025, "fiscal_period": "FY",
+         "dim_srt_StatementGeographicalAxis": "srt:AsiaPacificMember"},
+    ])
+    geo_synth_rows = ingestor._segment_rows_from_dataframe(
+        geo_synth_df, "AVGO", "10-K", date(2025, 11, 2), date(2025, 12, 18)
+    )
+    geo_synth_names = [row["segment_name"] for row in geo_synth_rows
+                       if row["dimension_type"] == "GEOGRAPHY"]
+    check("Geography extraction: StatementGeographicalAxis country-level preferred/clean names",
+          geo_synth_rows
+          and all(row["dimension_type"] == "GEOGRAPHY" for row in geo_synth_rows)
+          and set(geo_synth_names) == {"United States", "China", "Singapore", "Other"}
+          and "Americas" not in geo_synth_names
+          and "Asia Pacific" not in geo_synth_names
+          and {row["revenue"] for row in geo_synth_rows
+               if row["segment_name"] == "United States"} == {16_506_000_000},
+          str(geo_synth_rows))
+    captured_geo_md, captured_geo_figs = [], []
+    captured_geo_frames, captured_geo_info = [], []
+    with (
+        mock.patch.object(
+            app.st, "markdown",
+            side_effect=lambda *a, **k: captured_geo_md.append(a)),
+        mock.patch.object(
+            app.st, "plotly_chart",
+            side_effect=lambda fig, **k: captured_geo_figs.append(fig)),
+        mock.patch.object(
+            app.st, "dataframe",
+            side_effect=lambda frame, **k: captured_geo_frames.append(frame)),
+        mock.patch.object(app.st, "caption"),
+        mock.patch.object(
+            app.st, "info",
+            side_effect=lambda msg, **k: captured_geo_info.append(msg)),
+    ):
+        app.render_geographical_revenue("AVGO")
+    geo_loaded = app.load_geographical_revenue("AVGO", years=5)
+    geo_fig = captured_geo_figs[0] if captured_geo_figs else None
+    geo_frame = captured_geo_frames[0] if captured_geo_frames else None
+    geo_fig_colors = [trace.marker.color for trace in geo_fig.data] if geo_fig else []
+    check("Section 4 Geographical Revenue: grouped bar chart barmode=group USD Millions",
+          len(captured_geo_figs) == 1
+          and any("### 4. โครงสร้างรายได้แยกตามภูมิภาค (Geographical Revenue)" in str(arg)
+                  for args in captured_geo_md for arg in args)
+          and geo_fig is not None
+          and geo_fig.layout.barmode == "group"
+          and [trace.name for trace in geo_fig.data] == geo_loaded["regions"]
+          and list(geo_fig.data[0].x) == geo_loaded["periods"]
+          and geo_loaded["periods"] == sorted(geo_loaded["periods"])
+          and geo_fig.layout.yaxis.title.text == "Revenue (USD Millions)"
+          and geo_fig.layout.xaxis.categoryorder == "array"
+          and geo_fig.layout.showlegend
+          and len(geo_fig_colors) == len(set(geo_fig_colors)) == len(geo_loaded["regions"])
+          and all("USD Millions" in trace.hovertemplate
+                  and "Share of Period Total" in trace.hovertemplate
+                  for trace in geo_fig.data),
+          str([trace.name for trace in geo_fig.data]) if geo_fig else "missing")
+    check("Section 4 Geographical Revenue: breakdown table USD Millions + latest mix + YoY + N/A",
+          geo_frame is not None
+          and {"ภูมิภาค / ประเทศ", "Revenue (USD Millions)", "Latest % Mix", "YoY (%)"}
+          <= set(geo_frame.columns)
+          and any(str(col).startswith("FY ") for col in geo_frame.columns)
+          and any(row["ภูมิภาค / ประเทศ"] == "United States"
+                  and row["Revenue (USD Millions)"] == "16,506.00"
+                  and row["Latest % Mix"] == "25.84%"
+                  and row["YoY (%)"] == "28.08%"
+                  for row in geo_frame.to_dict("records"))
+          and any(row["ภูมิภาค / ประเทศ"] == "Taiwan" and row["YoY (%)"] == "N/A"
+                  for row in geo_frame.to_dict("records")),
+          str(geo_frame.to_dict("records")[:2]) if geo_frame is not None else "missing")
+    fallback_info, fallback_figs, fallback_frames = [], [], []
+    with (
+        mock.patch.object(app.st, "markdown"),
+        mock.patch.object(app.st, "caption"),
+        mock.patch.object(
+            app.st, "plotly_chart",
+            side_effect=lambda fig, **k: fallback_figs.append(fig)),
+        mock.patch.object(
+            app.st, "dataframe",
+            side_effect=lambda frame, **k: fallback_frames.append(frame)),
+        mock.patch.object(
+            app.st, "info",
+            side_effect=lambda msg, **k: fallback_info.append(msg)),
+    ):
+        app.render_geographical_revenue("MCD")
+    check("Section 4 Geographical Revenue: clean fallback when no geo breakdown",
+          bool(fallback_info) and not fallback_figs and not fallback_frames
+          and any("SEC ไม่ได้เปิดเผยข้อมูล Geographical Revenue" in str(msg)
+                  for msg in fallback_info),
+          str(fallback_info))
+
     # ----------------------------------------------- saved assumptions CRUD
     with tempfile.TemporaryDirectory() as tmp:
         assump_db = Path(tmp) / "assumptions_ui.db"
@@ -2423,7 +2536,7 @@ def main() -> int:
                   ("สัดส่วนโครงสร้างรายได้ล่าสุด",
                    "โครงสร้างรายได้แยกตามสินค้าและบริการ",
                    "โครงสร้างรายได้แยกตามสายธุรกิจ",
-                   "สัดส่วนรายได้แยกตามภูมิภาค",
+                   "4. โครงสร้างรายได้แยกตามภูมิภาค (Geographical Revenue)",
                    "ตารางเปรียบเทียบยอดขายและมาร์จิ้นรายกลุ่ม",
                    "ตัวชี้วัดเชิงปริมาณรายกลุ่ม")),
               revenue_text[:1000])
@@ -2539,7 +2652,7 @@ def main() -> int:
         geo_frame = next((frame for frame in frames
                           if "ภูมิภาค / ประเทศ" in frame.columns), None)
         geo_names = list(geo_frame["ภูมิภาค / ประเทศ"]) if geo_frame is not None else []
-        geo_values = [money_value(value) for value in geo_frame["รายได้ล่าสุด"]] \
+        geo_values = [money_value(value) for value in geo_frame["Revenue (USD Millions)"]] \
             if geo_frame is not None else []
         non_other_values = [
             value for name, value in zip(geo_names, geo_values)
@@ -3160,7 +3273,7 @@ def main() -> int:
         check("JPM: Bank Revenue sections 1–5",
               all(label in jpm_revenue_text for label in
                   ("Income Composition Mix", "Bank Income Trend",
-                   "Interest Spread & Provisions", "Geographic Mix",
+                   "Interest Spread & Provisions", "Geographical Revenue",
                    "Income & Margin")),
               jpm_revenue_text[:1200])
         check("JPM: Income Composition table present",

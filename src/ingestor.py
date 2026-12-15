@@ -45,7 +45,9 @@ from src.canonical import (
     RawFact,
     canonicalize,
     compute_ttm,
+    geography_member_level,
     metric_applicability,
+    normalize_geography_member,
     unit_basis_for,
 )
 from src.database import (
@@ -868,6 +870,8 @@ def _segment_rows_from_dataframe(df, ticker: str, form_type: str,
     if df is None or len(df) == 0 or not ticker:
         return []
     rows: dict[tuple, dict] = {}
+    geography_levels: dict[tuple, str] = {}
+    country_geography_periods: set[tuple[str, str]] = set()
     base_form = str(form_type or "").upper().split("/")[0]
     for raw in df.to_dict("records"):
         if not bool(raw.get("is_dimensioned")):
@@ -905,7 +909,12 @@ def _segment_rows_from_dataframe(df, ticker: str, form_type: str,
             member = raw.get(axis)
             if member is None or (isinstance(member, float) and math.isnan(member)):
                 continue
-            name = _clean_segment_name(member)
+            if dimension_type == "GEOGRAPHY":
+                name = normalize_geography_member(member)
+                level = geography_member_level(member)
+            else:
+                name = _clean_segment_name(member)
+                level = None
             lowered = name.lower()
             if not name or any(token in lowered for token in
                                ("total", "consolidat", "eliminat")):
@@ -926,7 +935,22 @@ def _segment_rows_from_dataframe(df, ticker: str, form_type: str,
             })
             item[metric] = value
             item["source_tag"] = local
-    return list(rows.values())
+            if dimension_type == "GEOGRAPHY":
+                geography_levels[key] = level or "country"
+                if metric == "revenue" and level == "country":
+                    country_geography_periods.add((end.isoformat(), fiscal_period))
+    # If a period discloses both a country-level breakdown and broad
+    # continental aggregates, keep the country-level breakdown only to avoid
+    # double counting the same revenue in charts/mix tables.
+    result = []
+    for key, row in rows.items():
+        if (row.get("dimension_type") == "GEOGRAPHY"
+                and geography_levels.get(key) == "region"
+                and (row.get("period_end"), row.get("period_type"))
+                in country_geography_periods):
+            continue
+        result.append(row)
+    return result
 
 
 AUTO_PRODUCT_LIMIT = 20
@@ -2580,11 +2604,42 @@ def pipeline_registry_sec(ticker: str, force_refresh: bool = False) -> dict:
 
     raw_facts: list[RawFact] = []
     segment_rows: list[dict] = []
+    segment_candidates: list[tuple[tuple[str, str], dict]] = []
     for result in filing_results:
         raw_facts.extend(result.raw_facts)
-        segment_rows.extend(result.segment_rows)
+        for segment_row in result.segment_rows:
+            segment_candidates.append((
+                (str(result.filed_date or ""), str(result.accession or "")),
+                segment_row,
+            ))
         if result.status == "failed":
             stats["errors"].append(f"{result.accession}: {result.error}")
+    # Period deduplication for dimensional rows: latest filing wins, with
+    # non-null older values retained when the newest filing omits a metric.
+    deduped_segments: dict[tuple, dict] = {}
+    for _filing_key, segment_row in sorted(
+        segment_candidates, key=lambda item: item[0]
+    ):
+        row_key = (
+            str(segment_row.get("ticker") or "").upper(),
+            segment_row.get("fiscal_year"),
+            str(segment_row.get("period_end") or ""),
+            str(segment_row.get("period_type") or ""),
+            str(segment_row.get("dimension_type") or ""),
+            str(segment_row.get("segment_name") or ""),
+        )
+        existing = deduped_segments.get(row_key)
+        if existing is None:
+            deduped_segments[row_key] = dict(segment_row)
+            continue
+        for field in ("revenue", "cost_of_revenue", "operating_income", "segment_da"):
+            if segment_row.get(field) is not None:
+                existing[field] = segment_row[field]
+        if segment_row.get("source_tag"):
+            existing["source_tag"] = segment_row["source_tag"]
+        if segment_row.get("fiscal_year") is not None:
+            existing["fiscal_year"] = segment_row["fiscal_year"]
+    segment_rows = list(deduped_segments.values())
 
     fx_rates, fx_missing = _build_fx_rates(raw_facts)
     if fx_missing:

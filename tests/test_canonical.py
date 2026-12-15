@@ -29,6 +29,8 @@ from src.canonical import (  # noqa: E402
     classify_duration,
     compute_ttm,
     convert_amount_usd,
+    geography_member_level,
+    normalize_geography_member,
     convert_per_share_usd,
     metric_applicability,
     detect_split_events,
@@ -569,6 +571,28 @@ def main() -> int:
     check("CF supplemental: change_in_cash allowed + FX normalized",
           len(cf_change) == 1 and close(cf_change[0].value_usd, 220.0),
           str([f.value_usd for f in cf_change]))
+
+    # ------------------------------------- geographical dimension normalization
+    check("Geography: StatementGeographicalAxis members -> clean names",
+          normalize_geography_member("country:US") == "United States"
+          and normalize_geography_member("srt:UnitedStatesMember") == "United States"
+          and normalize_geography_member("avgo:ChinaincludingHongKongMember") == "China"
+          and normalize_geography_member("country:SG") == "Singapore"
+          and normalize_geography_member("country:TW") == "Taiwan"
+          and normalize_geography_member("avgo:AllOtherGeographiesMemberMember") == "Other"
+          and normalize_geography_member("srt:EMEAMember") == "EMEA"
+          and normalize_geography_member("") == "",
+          str([normalize_geography_member(x) for x in (
+              "country:US", "avgo:ChinaincludingHongKongMember",
+              "country:SG", "country:TW",
+              "avgo:AllOtherGeographiesMemberMember")]))
+    check("Geography: country vs region member level",
+          geography_member_level("country:US") == "country"
+          and geography_member_level("country:SG") == "country"
+          and geography_member_level("avgo:AllOtherGeographiesMemberMember") == "country"
+          and geography_member_level("srt:AmericasMember") == "region"
+          and geography_member_level("srt:AsiaPacificMember") == "region"
+          and geography_member_level("us-gaap:EMEAMember") == "region")
 
     # ------------------------------------------------------------ summary
     print("\n=== RESULT ===")

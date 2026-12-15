@@ -15,6 +15,7 @@ Exit code 0 = ผ่านทั้งหมด
 from __future__ import annotations
 
 import os
+import sqlite3 as _sqlite3
 import sys
 from pathlib import Path
 os.environ.setdefault("STOCK_APP_SKIP_PRICE_HISTORY", "1")
@@ -50,6 +51,7 @@ from src.calc_engine import (  # noqa: E402
     historical_median_multiples,
     build_geographic_map_data,
     compute_segment_analysis,
+    compute_geographical_revenue,
     compute_financial_income_breakdown,
     compute_balance_sheet_supplementals,
     compute_tangible_book_value,
@@ -716,6 +718,76 @@ def main() -> int:
                       for item in part["adjustments_eliminations"]),
               str(mix_analysis["adjustments_eliminations"][:3]))
 
+    geo_conn = get_connection()
+    try:
+        geo_avgo = compute_geographical_revenue(geo_conn, "AVGO", years=5)
+    finally:
+        geo_conn.close()
+    avgo_geo_by_name = {row["segment_name"]: row for row in geo_avgo.get("rows", [])}
+    check("Geographical Revenue AVGO: USD Millions, latest % mix, YoY, N/A prior",
+          geo_avgo["has_data"]
+          and geo_avgo["periods"] == sorted(geo_avgo["periods"])
+          and {"United States", "China", "Singapore", "Taiwan", "Other"}
+          <= set(geo_avgo["regions"])
+          and not ({"Americas", "Asia Pacific", "EMEA"} & set(geo_avgo["regions"]))
+          and close(avgo_geo_by_name["United States"]["latest_revenue_usd_millions"], 16506.0)
+          and close(avgo_geo_by_name["China"]["latest_revenue_usd_millions"], 11155.0)
+          and close(avgo_geo_by_name["Singapore"]["latest_revenue_usd_millions"], 10796.0)
+          and close(avgo_geo_by_name["Other"]["latest_revenue_usd_millions"], 18979.0)
+          and abs(sum(row["latest_share_pct"] for row in geo_avgo["rows"]) - 100.0) < 0.01
+          and avgo_geo_by_name["United States"]["yoy_pct"] is not None
+          and avgo_geo_by_name["Taiwan"]["yoy_pct"] is None
+          and avgo_geo_by_name["Taiwan"]["values_usd_millions"]["2024-11-03"] is None,
+          str([(row["segment_name"], row["latest_revenue_usd_millions"],
+                row["latest_share_pct"], row["yoy_pct"])
+               for row in geo_avgo.get("rows", [])]))
+    geo_mem = _sqlite3.connect(":memory:")
+    geo_mem.row_factory = _sqlite3.Row
+    geo_mem.executescript("""
+        CREATE TABLE companies (ticker TEXT, reporting_currency TEXT);
+        CREATE TABLE canonical_financials (
+            ticker TEXT, statement_type TEXT, line_item TEXT,
+            period_type TEXT, period_end_date TEXT, fiscal_year INTEGER,
+            fx_to_usd REAL, value_usd REAL
+        );
+        CREATE TABLE revenue_segments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ticker TEXT, fiscal_year INTEGER,
+            period_end TEXT, period_type TEXT, dimension_type TEXT,
+            segment_name TEXT, revenue REAL, cost_of_revenue REAL,
+            operating_income REAL, segment_da REAL, source_tag TEXT
+        );
+        INSERT INTO companies VALUES ('GEOTEST', 'USD');
+        INSERT INTO revenue_segments
+            (ticker, fiscal_year, period_end, period_type, dimension_type,
+             segment_name, revenue, source_tag) VALUES
+            ('GEOTEST', 2024, '2024-12-31', 'FY', 'GEOGRAPHY', 'United States', 800.0, 'Revenue'),
+            ('GEOTEST', 2024, '2024-12-31', 'FY', 'GEOGRAPHY', 'China', 400.0, 'Revenue'),
+            ('GEOTEST', 2024, '2024-12-31', 'FY', 'GEOGRAPHY', 'Other', 50.0, 'Revenue'),
+            ('GEOTEST', 2025, '2025-12-31', 'FY', 'GEOGRAPHY', 'United States', 1000.0, 'Revenue'),
+            ('GEOTEST', 2025, '2025-12-31', 'FY', 'GEOGRAPHY', 'China', 500.0, 'Revenue'),
+            ('GEOTEST', 2025, '2025-12-31', 'FY', 'GEOGRAPHY', 'Japan', 200.0, 'Revenue'),
+            ('GEOTEST', 2025, '2025-12-31', 'FY', 'GEOGRAPHY', 'Other', 100.0, 'Revenue'),
+            ('GEOTEST', 2025, '2025-12-31', 'FY', 'GEOGRAPHY', 'Total', 9999.0, 'Revenue'),
+            ('GEOTEST', 2025, '2025-12-31', 'FY', 'GEOGRAPHY', 'Eliminations', -5.0, 'Revenue'),
+            ('GEOTEST', 2025, '2025-12-31', 'FY', 'GEOGRAPHY', 'Americas', 999.0, 'Revenue');
+    """)
+    geo_test = compute_geographical_revenue(geo_mem, "GEOTEST", years=5)
+    geo_test_names = [row["segment_name"] for row in geo_test["rows"]]
+    geo_test_by_name = {row["segment_name"]: row for row in geo_test["rows"]}
+    geo_empty = compute_geographical_revenue(geo_mem, "NOGEO", years=5)
+    geo_mem.close()
+    check("Geographical Revenue helper: eliminations removed, country-level only, null-safe N/A, fallback",
+          geo_test["has_data"]
+          and geo_test_names == ["United States", "China", "Japan", "Other"]
+          and {"Total", "Eliminations", "Americas"} & set(geo_test_names) == set()
+          and close(geo_test_by_name["United States"]["latest_revenue_usd_millions"], 1000.0 / 1_000_000.0)
+          and abs(geo_test_by_name["United States"]["latest_share_pct"] - (1000.0 / 1800.0 * 100.0)) < 1e-6
+          and abs(geo_test_by_name["United States"]["yoy_pct"] - 25.0) < 1e-6
+          and geo_test_by_name["Japan"]["yoy_pct"] is None
+          and geo_test_by_name["Japan"]["values_usd_millions"]["2024-12-31"] is None
+          and len(geo_test["adjustments_eliminations"]) == 2
+          and not geo_empty["has_data"] and geo_empty["rows"] == [],
+          str((geo_test_names, geo_test.get("adjustments_eliminations"), geo_empty)))
     geo_map = build_geographic_map_data([
         {"segment_name": "United States", "revenue": 100.0, "share_pct": 50.0},
         {"segment_name": "EMEA", "revenue": 40.0, "share_pct": 20.0},
@@ -1255,7 +1327,6 @@ def main() -> int:
           and compute_working_capital(None, 50.0) is None
           and compute_working_capital(100.0, None) is None
           and compute_working_capital(100.0, 40.0) == 60.0)
-    import sqlite3 as _sqlite3
     mem = _sqlite3.connect(":memory:")
     mem.row_factory = _sqlite3.Row
     mem.executescript("""

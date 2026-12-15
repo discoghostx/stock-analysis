@@ -57,6 +57,7 @@ from src.calc_engine import (
     compute_effective_tax_rate,
     compute_fcff,
     compute_financial_income_breakdown,
+    compute_geographical_revenue,
     compute_segment_analysis,
     compute_tangible_book_value,
     compute_working_capital,
@@ -4260,38 +4261,117 @@ def build_geographic_choropleth(map_data: list[dict]):
     return choropleth
 
 
-def render_geographic_mix(ticker: str) -> None:
-    st.markdown("### 4. สัดส่วนรายได้แยกตามภูมิภาค (Geographic Mix — แผนที่โลก)")
-    analysis = load_segment_analysis(ticker)
-    latest_fy = analysis.get("latest_fy", {}).get("GEOGRAPHY")
-    if latest_fy is None and analysis.get("annual_periods"):
-        latest_fy = analysis["annual_periods"][-1]
-    geo_rows = sort_geographic_rows([
-        row for row in analysis.get("geography", [])
-        if row.get("period_end") == latest_fy
-    ])
-    if not geo_rows:
-        st.info("SEC ไม่ได้เปิดเผย Geographic Mix สำหรับหุ้นนี้")
+def load_geographical_revenue(ticker: str, years: int = 5) -> dict:
+    """Load annual geographical revenue breakdown (USD Millions, mix, YoY)."""
+    conn = get_connection()
+    try:
+        return compute_geographical_revenue(conn, ticker, years=years)
+    finally:
+        conn.close()
+
+
+def render_geographical_revenue(ticker: str) -> None:
+    st.markdown("### 4. โครงสร้างรายได้แยกตามภูมิภาค (Geographical Revenue)")
+    data = load_geographical_revenue(ticker, years=5)
+    if not data.get("has_data") or not data.get("periods"):
+        st.info("SEC ไม่ได้เปิดเผยข้อมูล Geographical Revenue สำหรับหุ้นนี้")
         return
-    map_data = build_geographic_map_data(geo_rows)
-    choropleth = build_geographic_choropleth(map_data)
-    if choropleth is not None:
-        st.plotly_chart(choropleth, use_container_width=True)
-    else:
-        st.caption("ไม่พบชื่อภูมิภาคที่แปลงเป็น ISO-3 ได้ — ดูตารางด้านล่าง")
+    values = data.get("values_usd_millions")
+    if values is None or values.empty or values.dropna(how="all").empty:
+        st.info("SEC ไม่ได้เปิดเผยข้อมูล Geographical Revenue สำหรับหุ้นนี้")
+        return
+    regions = [str(column) for column in values.columns]
+    periods = [str(period) for period in values.index]
+    colors = _dimension_bar_colors(regions)
+    totals = values.sum(axis=1).replace(0, np.nan)
+    shares = values.div(totals, axis=0) * 100.0
+    fig = go.Figure()
+    for region in regions:
+        region_shares = shares[region].tolist()
+        fig.add_trace(go.Bar(
+            name=region,
+            x=periods,
+            y=values[region].tolist(),
+            marker_color=colors[region],
+            customdata=region_shares,
+            hovertemplate=(
+                f"<b>{html.escape(region)}</b><br>"
+                "Fiscal Period: %{x}<br>"
+                "Revenue: $%{y:,.2f}M (USD Millions)<br>"
+                "Share of Period Total: %{customdata:.2f}%<extra></extra>"
+            ),
+        ))
+    fig.update_layout(
+        barmode="group",
+        bargap=0.22,
+        bargroupgap=0.08,
+        height=380,
+        title="Geographical Revenue — Revenue (USD Millions)",
+        xaxis_title="Fiscal Period",
+        yaxis_title="Revenue (USD Millions)",
+        xaxis=dict(
+            type="category",
+            categoryorder="array",
+            categoryarray=periods,
+            automargin=True,
+        ),
+        yaxis=dict(automargin=True),
+        showlegend=True,
+        legend=dict(
+            orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0,
+            traceorder="normal", bgcolor="rgba(0,0,0,0)",
+        ),
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+    latest_period = str(data.get("latest_period") or periods[-1])
     table_rows = []
-    for row in geo_rows:
-        table_rows.append({
+    for row in data.get("rows", []):
+        latest_value = row.get("latest_revenue_usd_millions")
+        latest_share = row.get("latest_share_pct")
+        yoy_pct = row.get("yoy_pct")
+        record = {
             "ภูมิภาค / ประเทศ": row.get("segment_name"),
-            "รายได้ล่าสุด": format_enterprise_value(row.get("revenue")),
-            "% Share": f"{row.get('pie_share_pct'):,.2f}%"
-            if row.get("pie_share_pct") is not None else "N/A",
-            "YoY %": f"{row.get('yoy_pct'):,.2f}%"
-            if row.get("yoy_pct") is not None else "N/A",
-        })
-    st.dataframe(pd.DataFrame(table_rows), hide_index=True)
-    st.caption("ตารางแสดงทุกรายการจาก SEC รวม Other / Eliminations "
-               "เพื่อไม่ให้ข้อมูลตกหล่น")
+            "Revenue (USD Millions)": (
+                f"{float(latest_value):,.2f}" if latest_value is not None else "N/A"
+            ),
+            "Latest % Mix": (
+                f"{float(latest_share):,.2f}%" if latest_share is not None else "N/A"
+            ),
+            "YoY (%)": (
+                f"{float(yoy_pct):,.2f}%" if yoy_pct is not None else "N/A"
+            ),
+        }
+        values_by_period = row.get("values_usd_millions") or {}
+        for period in periods:
+            value = values_by_period.get(period)
+            record[f"FY {period[:4]}"] = (
+                f"{float(value):,.2f}" if value is not None else "N/A"
+            )
+        table_rows.append(record)
+    if table_rows:
+        frame = pd.DataFrame(table_rows)
+        frame = frame.loc[:, ~frame.columns.duplicated(keep="last")]
+        st.dataframe(frame, hide_index=True)
+    st.caption(
+        f"งวดล่าสุด: {latest_period} · หน่วยรายได้: USD Millions · "
+        "Latest % Mix / YoY (%) คำนวณจากยอดรวมรายได้เชิงภูมิภาคของปีนั้น · "
+        "N/A = ไม่เปิดเผย/ไม่มีปีก่อนหน้า (ไม่เติม 0)"
+    )
+    adjustments = data.get("adjustments_eliminations") or []
+    if adjustments:
+        notes = "; ".join(
+            f"{item.get('segment_name')}: {format_enterprise_value(item.get('revenue'), 'USD')}"
+            f" ({item.get('reason', 'N/A')})"
+            for item in adjustments
+        )
+        st.caption(f"หมายเหตุ — รายการที่ตัดออกจากกราฟ/ตาราง: {notes}")
+
+
+def render_geographic_mix(ticker: str) -> None:
+    """Backward-compatible alias for Section 4 Geographical Revenue."""
+    render_geographical_revenue(ticker)
+
 
 def render_segment_table_dimension(ticker: str, dimension: str,
                                    heading: str, empty_message: str,
@@ -4745,7 +4825,7 @@ def render_bank_revenue_margin(ticker: str) -> None:
     render_bank_income_mix(breakdown, currency)
     render_bank_income_trend(breakdown)
     render_bank_spread(breakdown, currency)
-    render_geographic_mix(ticker)
+    render_geographical_revenue(ticker)
     render_bank_income_table(breakdown, currency)
 
 
@@ -4965,7 +5045,7 @@ def render_revenue_margin(ticker: str) -> None:
             "#### Timing of Revenue Recognition (Point in Time / Over Time)",
             "SEC ไม่ได้เปิดเผยมิติ TIMING สำหรับหุ้นนี้",
         )
-    render_geographic_mix(ticker)
+    render_geographical_revenue(ticker)
     render_segment_table(ticker)
     segments = sorted({row["segment_name"] for row in analysis.get("rows", [])})
     render_segment_kpis(ticker, segments, analysis)

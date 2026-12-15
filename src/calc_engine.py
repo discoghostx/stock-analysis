@@ -28,7 +28,11 @@ from typing import Iterable
 import pandas as pd
 
 from src.database import DEFAULT_DB_PATH, get_connection
-from src.canonical import convert_amount_usd
+from src.canonical import (
+    convert_amount_usd,
+    geography_member_level,
+    normalize_geography_member,
+)
 
 ERP_DEFAULT = 0.05
 DCF_DEFAULT_YEARS = 5
@@ -2666,6 +2670,46 @@ def compute_segment_analysis(conn, ticker: str) -> dict:
             "latest_fy": {}, "revenue_mix": {}, "adjustments_eliminations": [],
             "segment_orders": {}, "geographic_mix": [],
         }
+    # Normalize/deduplicate geographical rows in case legacy rows still contain
+    # aliases (US, Sg, CN, ...) or mixed broad-region + country-level detail.
+    normalized_geo: dict[tuple, dict] = {}
+    geo_levels: dict[tuple, str] = {}
+    other_rows: list[dict] = []
+    for row in rows:
+        if row.get("dimension_type") != "GEOGRAPHY":
+            other_rows.append(row)
+            continue
+        normalized_name = normalize_geography_member(row.get("segment_name"))
+        if not normalized_name:
+            continue
+        row["segment_name"] = normalized_name
+        key = (
+            row.get("period_end"), row.get("period_type"),
+            row.get("dimension_type"), normalized_name,
+        )
+        existing = normalized_geo.get(key)
+        if existing is None:
+            normalized_geo[key] = row
+        else:
+            for field in ("revenue", "cost_of_revenue", "operating_income", "segment_da"):
+                if row.get(field) is not None:
+                    existing[field] = row[field]
+            if row.get("source_tag"):
+                existing["source_tag"] = row["source_tag"]
+        geo_levels[key] = geography_member_level(normalized_name)
+    country_geo_periods = {
+        (key[0], key[1]) for key, level in geo_levels.items()
+        if level == "country" and normalized_geo[key].get("revenue") is not None
+    }
+    rows = other_rows + [
+        row for key, row in normalized_geo.items()
+        if not (geo_levels.get(key) == "region"
+                and (key[0], key[1]) in country_geo_periods)
+    ]
+    rows.sort(key=lambda row: (
+        str(row.get("period_end") or ""), str(row.get("dimension_type") or ""),
+        str(row.get("segment_name") or ""),
+    ))
     # share of revenue within each period/dimension
     totals: dict[tuple, float] = {}
     for row in rows:
@@ -2840,6 +2884,153 @@ def compute_segment_analysis(conn, ticker: str) -> dict:
         "adjustments_eliminations": adjustments,
         "segment_orders": segment_orders,
     }
+
+
+def compute_geographical_revenue(conn, ticker: str, years: int = 5) -> dict:
+    """Annual geographical revenue breakdown (USD Millions, mix, YoY).
+
+    Uses the same positive-active / elimination handling as
+    ``compute_segment_analysis`` for Product/Service and Business Segments.
+    Missing values stay ``None`` (displayed as N/A), never fabricated as 0.
+    """
+    ticker = str(ticker or "").upper()
+    analysis = compute_segment_analysis(conn, ticker)
+    geo_rows = [
+        row for row in analysis.get("rows", [])
+        if row.get("dimension_type") == "GEOGRAPHY"
+        and row.get("period_type") == "FY"
+    ]
+    if not geo_rows:
+        return {
+            "has_data": False, "ticker": ticker, "periods": [],
+            "latest_period": None, "regions": [], "rows": [],
+            "values_usd_millions": pd.DataFrame(),
+            "adjustments_eliminations": [],
+        }
+    periods_all = sorted({str(row["period_end"]) for row in geo_rows})
+    selected_periods = periods_all[-int(years):] if years else periods_all
+    selected_set = set(selected_periods)
+    selected_rows = [
+        row for row in geo_rows if str(row.get("period_end")) in selected_set
+    ]
+
+    def _is_summary_name(name: str) -> bool:
+        lowered = str(name or "").lower()
+        return any(token in lowered for token in
+                   ("total", "reportable", "consolidat", "eliminat"))
+
+    totals_by_period: dict[str, float] = {}
+    by_region: dict[str, dict[str, float | None]] = {}
+    by_region_year: dict[tuple[str, int | None], dict] = {}
+    adjustments: list[dict] = []
+    for row in selected_rows:
+        period = str(row.get("period_end"))
+        name = str(row.get("segment_name") or "")
+        usd = _f(row.get("revenue_usd"))
+        if usd is None:
+            continue
+        try:
+            fy = int(row["fiscal_year"]) if row.get("fiscal_year") is not None else None
+        except (TypeError, ValueError):
+            fy = None
+        if _is_summary_name(name) or usd <= 0:
+            adjustments.append({
+                "segment_name": name,
+                "period_end": period,
+                "revenue": usd,
+                "reason": "SUMMARY_ROW" if _is_summary_name(name) else
+                          "NEGATIVE_REVENUE" if usd < 0 else "ZERO_OR_MISSING_REVENUE",
+            })
+            continue
+        totals_by_period[period] = totals_by_period.get(period, 0.0) + usd
+        by_region.setdefault(name, {})[period] = usd
+        if fy is not None:
+            by_region_year[(name, fy)] = row
+    if not by_region or not selected_periods:
+        return {
+            "has_data": False, "ticker": ticker, "periods": selected_periods,
+            "latest_period": selected_periods[-1] if selected_periods else None,
+            "regions": [], "rows": [],
+            "values_usd_millions": pd.DataFrame(),
+            "adjustments_eliminations": adjustments,
+        }
+    latest_period = selected_periods[-1]
+    latest_fy_values = [
+        int(row["fiscal_year"]) for row in selected_rows
+        if str(row.get("period_end")) == latest_period
+        and row.get("fiscal_year") is not None
+    ]
+    latest_fy = max(latest_fy_values) if latest_fy_values else None
+
+    def _region_sort_key(name: str):
+        lowered = name.lower()
+        is_other = any(token in lowered for token in
+                       ("other", "unallocated", "elimination", "consolidat"))
+        latest_value = by_region.get(name, {}).get(latest_period)
+        return (
+            is_other,
+            latest_value is None,
+            -(float(latest_value) if latest_value is not None else 0.0),
+            lowered,
+        )
+
+    region_names = [
+        name for name, values in by_region.items()
+        if any(value is not None and value > 0 for value in values.values())
+    ]
+    region_names.sort(key=_region_sort_key)
+    total_latest = totals_by_period.get(latest_period)
+    rows_out: list[dict] = []
+    for name in region_names:
+        values_by_period: dict[str, float | None] = {}
+        for period in selected_periods:
+            value = by_region[name].get(period)
+            values_by_period[period] = value / 1_000_000.0 if value is not None else None
+        latest_usd = by_region[name].get(latest_period)
+        latest_millions = latest_usd / 1_000_000.0 if latest_usd is not None else None
+        latest_share = (
+            latest_usd / total_latest * 100.0
+            if latest_usd is not None and total_latest not in (None, 0) else None
+        )
+        prior_usd = None
+        if latest_fy is not None:
+            prior_row = by_region_year.get((name, latest_fy - 1))
+            if prior_row is not None:
+                prior_usd = _f(prior_row.get("revenue_usd"))
+        yoy_pct = (
+            (latest_usd / prior_usd - 1.0) * 100.0
+            if latest_usd is not None and prior_usd not in (None, 0) else None
+        )
+        rows_out.append({
+            "segment_name": name,
+            "region": name,
+            "values_usd_millions": values_by_period,
+            "latest_revenue_usd_millions": latest_millions,
+            "latest_share_pct": latest_share,
+            "yoy_pct": yoy_pct,
+        })
+    values_frame = pd.DataFrame.from_dict({
+        name: {
+            period: (by_region[name].get(period) / 1_000_000.0
+                     if by_region[name].get(period) is not None else None)
+            for period in selected_periods
+        }
+        for name in region_names
+    }, orient="index", columns=selected_periods).T
+    values_frame.index.name = "period_end"
+    return {
+        "has_data": bool(rows_out),
+        "ticker": ticker,
+        "periods": selected_periods,
+        "latest_period": latest_period,
+        "regions": region_names,
+        "rows": rows_out,
+        "values_usd_millions": values_frame,
+        "adjustments_eliminations": adjustments,
+    }
+
+
+compute_geographic_revenue = compute_geographical_revenue
 
 
 GEO_COUNTRY_ISO3 = {
@@ -4950,6 +5141,8 @@ __all__ = [
     "format_capital_model",
     "normalize_capital_model",
     "compute_segment_analysis",
+    "compute_geographical_revenue",
+    "compute_geographic_revenue",
     "compute_financial_income_breakdown",
     "get_ratio_definitions",
     "build_ai_analysis_context",
