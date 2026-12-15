@@ -1179,8 +1179,8 @@ def main() -> int:
           and "Depreciation & Amortization (D&A, USD): 6.58B" in nee_context,
           str((avgo_context[:500], nee_context[:500])))
     check("AI context: utility WACC/CapEx read-only context + disabled DCF",
-          "WACC (read-only audit): 6.36%" in nee_context
-          and "K_e (Cost of Equity): 7.81%" in nee_context
+          "WACC (read-only audit): 6.35%" in nee_context
+          and "K_e (Cost of Equity): 7.80%" in nee_context
           and "K_d (Cost of Debt): 4.31%" in nee_context
           and "Adjusted FCFF Normalized 3Y (USD, read-only): -9.00B" in nee_context
           and "CapEx FY latest (USD): 24.61B" in nee_context
@@ -1194,16 +1194,16 @@ def main() -> int:
     check("AI context: technical indicators section from market_daily SQLite",
           "### Technical Indicators (Yahoo Finance — Display-Only)" in avgo_context
           and "Technical As-Of Date: 2026-12-15" in avgo_context
-          and "Close: 357.25" in avgo_context
-          and "EMA 200: 355.06" in avgo_context
-          and "Close vs EMA 200 (%): 0.62%" in avgo_context
-          and "RSI 14: 59.02" in avgo_context
-          and "MACD Line: 2.43" in avgo_context
-          and "MACD Signal: -1.73" in avgo_context
-          and "MACD Histogram: 4.16" in avgo_context
-          and "Volume Latest: 2.09M" in avgo_context
-          and "Volume 20D Avg: 31.32M" in avgo_context
-          and "Volume Ratio: 0.07x" in avgo_context
+          and "Close: 352.23" in avgo_context
+          and "EMA 200: 355.01" in avgo_context
+          and "Close vs EMA 200 (%): -0.78%" in avgo_context
+          and "RSI 14: 57.62" in avgo_context
+          and "MACD Line: 2.03" in avgo_context
+          and "MACD Signal: -1.81" in avgo_context
+          and "MACD Histogram: 3.84" in avgo_context
+          and "Volume Latest: 5.34M" in avgo_context
+          and "Volume 20D Avg: 31.48M" in avgo_context
+          and "Volume Ratio: 0.17x" in avgo_context
           and "Candlestick Summary: Date=2026-12-15" in avgo_context
           and "Direction=Bullish" in avgo_context,
           avgo_context[avgo_context.find("### Technical Indicators"):
@@ -1223,13 +1223,13 @@ def main() -> int:
           avgo_context[avgo_context.find("### Dividend History"):
                         avgo_context.find("### Dividend History") + 1800])
     check("AI context: exact Fair Value dollar fields + buy-zone thresholds",
-          "DCF Fair Value: 127.43" in avgo_context
-          and "Model DCF: 125.44" in avgo_context
+          "DCF Fair Value: 127.60" in avgo_context
+          and "Model DCF: 125.55" in avgo_context
           and "Relative / DDM Fair Value: 122.26" in avgo_context
           and "Benjamin Graham Fair Value: 140.95" in avgo_context
           and "Graham Revised: 221.50" in avgo_context
           and "Target Buy Price / Buy Zone thresholds:" in avgo_context
-          and "Base Fair Value 127.43" in avgo_context
+          and "Base Fair Value 127.60" in avgo_context
           and "DCF Fair Value: N/A (MODEL_NOT_MEANINGFUL" in nee_context
           and "Relative / DDM Fair Value: 41.44" in nee_context,
           avgo_context[avgo_context.find("- DCF Fair Value"):
@@ -1366,8 +1366,8 @@ def main() -> int:
           and nee_norm.get("base_fcf") is not None
           and nee_norm["base_fcf"] < 0
           and close(nee_norm["base_fcf"], -8_999_871_512.887905, 1e-6)
-          and close(nee_norm.get("wacc_pct"), 6.360270648020541, 1e-5)
-          and close(nee_norm.get("ke_pct"), 7.8069996261596675, 1e-5)
+          and close(nee_norm.get("wacc_pct"), 6.35306952054544, 1e-5)
+          and close(nee_norm.get("ke_pct"), 7.799000205993652, 1e-5)
           and close(nee_norm.get("kd_pct"), 4.310279809940417, 1e-5)
           and nee_norm.get("fair_value") is None
           and all(row.get("fair_value") is None

@@ -11,6 +11,11 @@ from unittest import mock
 
 import pandas as pd
 
+os.environ.setdefault(
+    "REFRESH_SEC_HISTORY_PATH",
+    str(Path(__import__("tempfile").gettempdir()) / "stock_analysis_test_refresh_sec_history.jsonl"),
+)
+
 import src.app as app
 import src.database as database
 import src.ingestor as ingestor

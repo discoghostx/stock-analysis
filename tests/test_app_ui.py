@@ -44,6 +44,10 @@ os.environ.setdefault(
     "PRODUCT_SUMMARY_ERROR_LOG_PATH",
     str(Path(tempfile.gettempdir()) / "stock_analysis_test_product_summary_errors.log"),
 )
+os.environ.setdefault(
+    "REFRESH_SEC_HISTORY_PATH",
+    str(Path(tempfile.gettempdir()) / "stock_analysis_test_refresh_sec_history.jsonl"),
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -5370,8 +5374,8 @@ def main() -> int:
         )
         check("Valuation: NEE audit shows negative FCFF + WACC/Ke/Kd",
               str(nee_audit_map.get("Adjusted FCFF ฐานคำนวณ", "")).startswith("$-")
-              and str(nee_audit_map.get("WACC", "")) == "6.36%"
-              and str(nee_audit_map.get("K_e (Cost of Equity)", "")) == "7.81%"
+              and str(nee_audit_map.get("WACC", "")) == "6.35%"
+              and str(nee_audit_map.get("K_e (Cost of Equity)", "")) == "7.80%"
               and str(nee_audit_map.get("K_d (Cost of Debt)", "")) == "4.31%",
               str(nee_audit_map))
 

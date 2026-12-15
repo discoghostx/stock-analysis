@@ -1793,6 +1793,330 @@ def perform_add_or_load_ticker(target: str, state=None) -> tuple[dict, dict, dic
     return stats, market, yahoo_snapshot
 
 
+REFRESH_SEC_HISTORY_PATH = PROJECT_ROOT / "data" / "refresh_sec_history.jsonl"
+REFRESH_SEC_HISTORY_LIMIT = 20
+
+
+def get_refresh_sec_history_path() -> Path:
+    default_path = PROJECT_ROOT / "data" / "refresh_sec_history.jsonl"
+    current_path = Path(REFRESH_SEC_HISTORY_PATH)
+    if current_path != default_path:
+        return current_path
+    env_value = str(os.environ.get("REFRESH_SEC_HISTORY_PATH") or "").strip()
+    if env_value:
+        return Path(env_value)
+    return default_path
+
+
+def _safe_sec_float(value) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(number) or number < 0:
+        return 0.0
+    return round(number, 6)
+
+
+def record_refresh_sec_run(record: dict, path=None) -> bool:
+    """Append one structured Refresh SEC run record as a JSONL line."""
+    if not isinstance(record, dict):
+        return False
+    payload = dict(record)
+    payload.setdefault("timestamp", datetime.now(timezone.utc).isoformat())
+    target = Path(path) if path is not None else get_refresh_sec_history_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(payload, ensure_ascii=False, default=str)
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+        return True
+    except Exception:
+        return False
+
+
+def load_refresh_sec_history(
+    limit: int = REFRESH_SEC_HISTORY_LIMIT, path=None, newest_first: bool = True
+) -> list[dict]:
+    """Load recent persisted Refresh SEC records (malformed lines skipped)."""
+    target = Path(path) if path is not None else get_refresh_sec_history_path()
+    if not target.exists():
+        return []
+    rows: list[dict] = []
+    try:
+        with target.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                text = str(line or "").strip()
+                if not text:
+                    continue
+                try:
+                    parsed = json.loads(text)
+                except Exception:
+                    continue
+                if isinstance(parsed, dict):
+                    rows.append(parsed)
+    except Exception:
+        return []
+    try:
+        max_rows = int(limit)
+    except (TypeError, ValueError):
+        max_rows = REFRESH_SEC_HISTORY_LIMIT
+    if max_rows > 0:
+        rows = rows[-max_rows:]
+    if newest_first:
+        rows = list(reversed(rows))
+    return rows
+
+
+def build_refresh_sec_record(
+    *,
+    tickers: list[str],
+    stage1_yahoo_sec: float,
+    stage2_sec_check_sec: float,
+    stage3_ai_summary_sec: float,
+    vram_cleanup_sec: float,
+    total_duration_sec: float,
+    chunk_size: int = 50,
+    yahoo_updated_count: int = 0,
+    include_dividends: bool = True,
+    sec_skipped_count: int = 0,
+    sec_updated_count: int = 0,
+    sec_error_count: int = 0,
+    sec_slowest_tickers: list[dict] | None = None,
+    ai_queued_count: int = 0,
+    ai_succeeded_count: int = 0,
+    ai_failed_count: int = 0,
+    ai_skipped_no_annual_count: int = 0,
+    ai_per_ticker: list[dict] | None = None,
+    errors: list | None = None,
+    timestamp: str | None = None,
+) -> dict:
+    ticker_list = [str(t or "").strip().upper() for t in (tickers or []) if str(t or "").strip()]
+    timing = {
+        "stage1_yahoo_sec": _safe_sec_float(stage1_yahoo_sec),
+        "stage2_sec_check_sec": _safe_sec_float(stage2_sec_check_sec),
+        "stage3_ai_summary_sec": _safe_sec_float(stage3_ai_summary_sec),
+        "vram_cleanup_sec": _safe_sec_float(vram_cleanup_sec),
+        "total_duration_sec": _safe_sec_float(total_duration_sec),
+    }
+    record = {
+        "timestamp": timestamp or datetime.now(timezone.utc).isoformat(),
+        "tickers": ticker_list,
+        "total_tickers": len(ticker_list),
+        **timing,
+        "timing": dict(timing),
+        "chunk_size": int(chunk_size or 50),
+        "yahoo_updated_count": int(yahoo_updated_count or 0),
+        "include_dividends": bool(include_dividends),
+        "sec_skipped_count": int(sec_skipped_count or 0),
+        "sec_updated_count": int(sec_updated_count or 0),
+        "sec_error_count": int(sec_error_count or 0),
+        "sec_slowest_tickers": list(sec_slowest_tickers or []),
+        "slowest_tickers": list(sec_slowest_tickers or []),
+        "slowest_sec_tickers": list(sec_slowest_tickers or []),
+        "ai_queued_count": int(ai_queued_count or 0),
+        "ai_succeeded_count": int(ai_succeeded_count or 0),
+        "ai_failed_count": int(ai_failed_count or 0),
+        "ai_skipped_no_annual_count": int(ai_skipped_no_annual_count or 0),
+        "ai_per_ticker": list(ai_per_ticker or []),
+        "ai_timings": list(ai_per_ticker or []),
+        "errors": [str(item) for item in (errors or [])],
+    }
+    return record
+
+
+def format_refresh_sec_timing_summary(source: dict | None) -> str:
+    data = source if isinstance(source, dict) else {}
+    timing = data.get("timing") if isinstance(data.get("timing"), dict) else {}
+
+    def _pick(key: str) -> float:
+        value = data.get(key)
+        if value is None:
+            value = timing.get(key, 0.0)
+        return _safe_sec_float(value)
+
+    return (
+        f"รวม {_pick('total_duration_sec'):.2f}s — "
+        f"Stage 1 Yahoo: {_pick('stage1_yahoo_sec'):.2f}s | "
+        f"Stage 2 SEC: {_pick('stage2_sec_check_sec'):.2f}s | "
+        f"Stage 3 AI: {_pick('stage3_ai_summary_sec'):.2f}s"
+    )
+
+
+def _pick_sec_slowest(timings: list[dict], limit: int = 5) -> list[dict]:
+    cleaned = []
+    for item in timings or []:
+        if not isinstance(item, dict):
+            continue
+        ticker = str(item.get("ticker") or "").strip().upper()
+        if not ticker:
+            continue
+        cleaned.append({
+            "ticker": ticker,
+            "duration_sec": _safe_sec_float(item.get("duration_sec")),
+        })
+    cleaned.sort(key=lambda item: item["duration_sec"], reverse=True)
+    return cleaned[:max(1, int(limit))]
+
+
+def _extract_progress_ticker(label) -> str:
+    text = str(label or "")
+    match = re.search(r"Ticker\s+\d+/\d+:\s*([A-Za-z0-9.\-]+)", text)
+    if match:
+        return match.group(1).strip().upper()
+    match = re.search(r":\s*([A-Za-z0-9.\-]+)\]\s*$", text)
+    if match:
+        return match.group(1).strip().upper()
+    return ""
+
+
+def build_ai_timing_rows(
+    queue: list[str],
+    batch_summary: dict | None,
+    progress_marks: dict[str, float] | None = None,
+    stage_end_time: float | None = None,
+) -> list[dict]:
+    summary = batch_summary if isinstance(batch_summary, dict) else {}
+    normalized: list[str] = []
+    for raw in queue or []:
+        ticker = str(raw or "").strip().upper()
+        if ticker and ticker not in normalized:
+            normalized.append(ticker)
+    if not normalized:
+        return []
+    processed = {str(t).strip().upper() for t in (summary.get("processed") or [])}
+    skipped = {str(t).strip().upper() for t in (summary.get("skipped") or [])}
+    results = summary.get("results") if isinstance(summary.get("results"), dict) else {}
+    errors_text = " | ".join(str(item) for item in (summary.get("errors") or []))
+    offline = bool(summary.get("offline"))
+    durations: dict[str, float] = {}
+    if isinstance(progress_marks, dict) and progress_marks:
+        ordered_marks = sorted(
+            (
+                (str(ticker).strip().upper(), float(stamp))
+                for ticker, stamp in progress_marks.items()
+                if str(ticker).strip()
+            ),
+            key=lambda pair: pair[1],
+        )
+        for idx, (ticker, start_time) in enumerate(ordered_marks):
+            end_time = (
+                ordered_marks[idx + 1][1]
+                if idx + 1 < len(ordered_marks)
+                else stage_end_time
+            )
+            if end_time is not None and end_time >= start_time:
+                durations[ticker] = float(end_time - start_time)
+    rows: list[dict] = []
+    for ticker in normalized:
+        item = results.get(ticker) if isinstance(results, dict) else None
+        if ticker in processed or (isinstance(item, dict) and item.get("ok") is True):
+            status = "succeeded"
+        elif ticker in skipped or offline:
+            status = "skipped"
+        elif f"{ticker}:" in errors_text or (
+            isinstance(item, dict) and item.get("ok") is False
+        ):
+            status = "failed"
+        else:
+            status = "succeeded" if summary.get("ok") else "failed"
+        duration = durations.get(ticker)
+        if duration is None and isinstance(item, dict):
+            for key in ("duration_sec", "elapsed_sec", "duration"):
+                value = item.get(key)
+                if isinstance(value, (int, float)):
+                    duration = float(value)
+                    break
+        chunks = 0
+        if isinstance(item, dict):
+            try:
+                chunks = int(item.get("chunks") or 0)
+            except (TypeError, ValueError):
+                chunks = 0
+        rows.append({
+            "ticker": ticker,
+            "duration_sec": _safe_sec_float(duration or 0.0),
+            "chunks": chunks,
+            "status": status,
+        })
+    return rows
+
+
+def _format_history_timestamp(value) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return "N/A"
+    return text.replace("T", " ")[:19]
+
+
+def build_refresh_history_dataframe(rows: list[dict]) -> pd.DataFrame:
+    table_rows = []
+    for record in rows or []:
+        if not isinstance(record, dict):
+            continue
+        tickers = record.get("tickers")
+        if isinstance(tickers, list):
+            ticker_names = [str(t).upper() for t in tickers if str(t or "").strip()]
+        elif tickers:
+            ticker_names = [str(tickers)]
+        else:
+            ticker_names = []
+        total_tickers = record.get("total_tickers")
+        if total_tickers is None:
+            total_tickers = len(ticker_names)
+        if len(ticker_names) > 6:
+            ticker_display = f"{total_tickers}: {', '.join(ticker_names[:5])}…"
+        elif ticker_names:
+            ticker_display = f"{total_tickers}: {', '.join(ticker_names)}"
+        else:
+            ticker_display = str(total_tickers)
+        timing = record.get("timing") if isinstance(record.get("timing"), dict) else {}
+
+        def _timing_value(key):
+            value = record.get(key)
+            if value is None:
+                value = timing.get(key, 0.0)
+            return _safe_sec_float(value)
+
+        table_rows.append({
+            "Timestamp": _format_history_timestamp(record.get("timestamp")),
+            "Tickers": ticker_display,
+            "SEC Updated/Skipped": (
+                f"{int(record.get('sec_updated_count') or 0)}/"
+                f"{int(record.get('sec_skipped_count') or 0)}"
+            ),
+            "AI Summarized": (
+                f"{int(record.get('ai_succeeded_count') or 0)}/"
+                f"{int(record.get('ai_queued_count') or 0)}"
+            ),
+            "Stage 1 Yahoo (s)": f"{_timing_value('stage1_yahoo_sec'):.2f}",
+            "Stage 2 SEC (s)": f"{_timing_value('stage2_sec_check_sec'):.2f}",
+            "Stage 3 AI (s)": f"{_timing_value('stage3_ai_summary_sec'):.2f}",
+            "Total (s)": f"{_timing_value('total_duration_sec'):.2f}",
+        })
+    columns = [
+        "Timestamp", "Tickers", "SEC Updated/Skipped", "AI Summarized",
+        "Stage 1 Yahoo (s)", "Stage 2 SEC (s)", "Stage 3 AI (s)", "Total (s)",
+    ]
+    return pd.DataFrame(table_rows, columns=columns)
+
+
+def render_refresh_sec_history_expander() -> None:
+    with st.expander("ประวัติเวลาการทำงาน Refresh SEC (ย้อนหลัง)", expanded=False):
+        try:
+            rows = load_refresh_sec_history(limit=REFRESH_SEC_HISTORY_LIMIT)
+        except Exception:
+            rows = []
+        if not rows:
+            st.caption("ยังไม่มีประวัติการทำงาน Refresh SEC")
+            return
+        frame = build_refresh_history_dataframe(rows)
+        try:
+            st.dataframe(frame, hide_index=True, use_container_width=True)
+        except TypeError:
+            st.dataframe(frame, hide_index=True)
+
+
 def build_stage3_ai_queue(
     tickers: list[str], db_path=None, cache_path=None
 ) -> tuple[list[str], dict[str, str]]:
@@ -1835,9 +2159,9 @@ def build_stage3_ai_queue(
 
 def refresh_all_tickers(
     tickers: list[str], progress_callback=None, process_ai: bool = True,
-    db_path=None,
+    db_path=None, record_history: bool = True,
 ) -> dict:
-    """Strict 3-stage sequential refresh.
+    """Strict 3-stage sequential refresh with perf_counter timing + JSONL history.
 
     Stage 1/3 — Yahoo Batch: one scalable refresh_yahoo_portfolio_batch call
                 with dividends for all stored tickers up front.
@@ -1847,6 +2171,7 @@ def refresh_all_tickers(
     Stage 3/3 — Local AI Product/Segment Summary: annual-filing tickers with
                 missing valid cache only, chunked summarization + VRAM cleanup.
     """
+    run_start = time.perf_counter()
     normalized_tickers: list[str] = []
     for raw in tickers or []:
         ticker = str(raw or "").strip().upper()
@@ -1861,6 +2186,14 @@ def refresh_all_tickers(
     stage3_queue: list[str] = []
     stage3_logs: list[str] = []
     batch_summary = None
+    sec_timings: list[dict] = []
+    sec_skipped_count = 0
+    sec_updated_count = 0
+    sec_error_count = 0
+    stage1_yahoo_sec = 0.0
+    stage2_sec_check_sec = 0.0
+    stage3_ai_summary_sec = 0.0
+    vram_cleanup_sec = 0.0
 
     # ------------------------------------------------------------------
     # Stage 1/3 — Yahoo Batch (scalable, once up front)
@@ -1873,6 +2206,7 @@ def refresh_all_tickers(
         _emit_phase1_progress(
             progress_callback, 0, total, "", stage1_progress
         )
+        stage1_start = time.perf_counter()
         try:
             stage1_stats = refresh_yahoo_portfolio_batch(
                 normalized_tickers, include_dividends=True
@@ -1895,6 +2229,7 @@ def refresh_all_tickers(
             )
         except Exception:
             pass
+        stage1_yahoo_sec = max(0.0, time.perf_counter() - stage1_start)
         stage1_message = (
             f"Stage 1/3 — Yahoo Batch: Yahoo: refreshed "
             f"{int(stage1_stats.get('rows') or 0)} rows, "
@@ -1911,9 +2246,13 @@ def refresh_all_tickers(
     # ------------------------------------------------------------------
     # Stage 2/3 — SEC Filing Check & Selective Ingestion
     # ------------------------------------------------------------------
+    stage2_start = time.perf_counter()
     with product_summary.defer_ingest_summaries():
         for index, ticker in enumerate(normalized_tickers, start=1):
+            ticker_start = time.perf_counter()
             sec_check: dict = {}
+            sec_check_error = False
+            sec_ticker_error = False
             try:
                 if db_path is not None:
                     try:
@@ -1925,13 +2264,19 @@ def refresh_all_tickers(
                 else:
                     sec_check = ingestor.check_sec_accessions_up_to_date(ticker)
             except Exception as exc:
+                sec_check_error = True
+                sec_ticker_error = True
                 sec_check = {
                     "ticker": ticker, "up_to_date": False,
                     "reason": "sec_check_error",
                     "error": f"{type(exc).__name__}: {exc}",
                 }
+                errors.append(f"{ticker}: SEC check: {type(exc).__name__}: {exc}")
             sec_up_to_date = bool(sec_check.get("up_to_date"))
+            stats: dict = {}
+            pipeline_error = False
             if sec_up_to_date:
+                sec_skipped_count += 1
                 stats = {
                     "pipeline": "registry_sec",
                     "ticker": ticker,
@@ -1946,8 +2291,36 @@ def refresh_all_tickers(
                 }
                 sec_message = f"{ticker}: SEC: up-to-date (skipped)"
             else:
-                stats = pipeline_registry_sec(ticker, force_refresh=True)
+                try:
+                    stats = pipeline_registry_sec(ticker, force_refresh=True)
+                except Exception as exc:
+                    pipeline_error = True
+                    sec_ticker_error = True
+                    stats = {
+                        "pipeline": "registry_sec",
+                        "ticker": ticker,
+                        "gate": "ERROR",
+                        "sec_skipped": False,
+                        "errors": [f"{type(exc).__name__}: {exc}"],
+                    }
+                    errors.append(
+                        f"{ticker}: SEC ingest: {type(exc).__name__}: {exc}"
+                    )
+                if not pipeline_error:
+                    sec_updated_count += 1
                 sec_message = f"{ticker}: SEC: updated"
+                if not pipeline_error and not isinstance(stats, dict):
+                    stats = {}
+            ticker_elapsed = max(0.0, time.perf_counter() - ticker_start)
+            sec_timings.append({
+                "ticker": ticker,
+                "duration_sec": round(ticker_elapsed, 6),
+            })
+            if not sec_up_to_date and not pipeline_error and isinstance(stats, dict):
+                if stats.get("errors"):
+                    sec_ticker_error = True
+            if sec_ticker_error:
+                sec_error_count += 1
             stage2_message = f"Stage 2/3 — SEC: {sec_message}"
             logs.append(stage2_message)
             _emit_phase1_progress(
@@ -1973,14 +2346,24 @@ def refresh_all_tickers(
                 "market": market,
                 "sec_skipped": sec_up_to_date,
                 "sec_check": sec_check,
+                "sec_duration_sec": round(ticker_elapsed, 6),
                 "logs": [sec_message],
             })
             for message in (stats or {}).get("errors", []) or []:
-                errors.append(f"{ticker}: {message}")
+                if not sec_check_error:
+                    errors.append(f"{ticker}: {message}")
+    stage2_sec_check_sec = max(0.0, time.perf_counter() - stage2_start)
+    sec_slowest_tickers = _pick_sec_slowest(sec_timings, limit=5)
 
     # ------------------------------------------------------------------
     # Stage 3/3 — Local AI Product/Segment Summary
     # ------------------------------------------------------------------
+    ai_progress_marks: dict[str, float] = {}
+    stage3_end_time: float | None = None
+    ai_timing_rows: list[dict] = []
+    ai_succeeded_count = 0
+    ai_failed_count = 0
+    ai_skipped_no_annual_count = 0
     if process_ai:
         stage3_progress = (
             "Stage 3/3 — Local AI Product/Segment Summary: "
@@ -1989,22 +2372,56 @@ def refresh_all_tickers(
         _emit_phase1_progress(
             progress_callback, total, total, "", stage3_progress
         )
+        stage3_start = time.perf_counter()
+
+        def _track_stage3_progress(label: str) -> None:
+            try:
+                marker = _extract_progress_ticker(label)
+                if marker:
+                    ai_progress_marks[marker] = time.perf_counter()
+            except Exception:
+                pass
+
         try:
             stage3_queue, stage3_reasons = build_stage3_ai_queue(
                 normalized_tickers, db_path=db_path
             )
+            ai_skipped_no_annual_count = sum(
+                1 for value in (stage3_reasons or {}).values()
+                if value == "no_annual_filing"
+            )
             if stage3_queue:
-                batch_summary = product_summary.summarize_tickers_batch(
-                    stage3_queue
-                )
+                try:
+                    batch_summary = product_summary.summarize_tickers_batch(
+                        stage3_queue,
+                        progress_callback=_track_stage3_progress,
+                    )
+                except TypeError:
+                    batch_summary = product_summary.summarize_tickers_batch(
+                        stage3_queue
+                    )
             else:
                 batch_summary = {
                     "ok": True, "processed": [], "skipped": list(normalized_tickers),
                     "errors": [],
                 }
+            stage3_end_time = time.perf_counter()
+            if stage3_queue:
+                stage3_ai_summary_sec = max(0.0, stage3_end_time - stage3_start)
+            else:
+                stage3_ai_summary_sec = 0.0
+            ai_timing_rows = build_ai_timing_rows(
+                stage3_queue, batch_summary, ai_progress_marks, stage3_end_time
+            )
+            ai_succeeded_count = sum(
+                1 for row in ai_timing_rows if row.get("status") == "succeeded"
+            )
+            ai_failed_count = sum(
+                1 for row in ai_timing_rows if row.get("status") == "failed"
+            )
             stage3_message = (
                 f"Stage 3/3 — Local AI: queue {len(stage3_queue)} ticker "
-                f"· processed {len((batch_summary or {}).get('processed') or [])}"
+                f"· processed {ai_succeeded_count}"
             )
             stage3_logs.append(stage3_message)
             logs.append(stage3_message)
@@ -2021,11 +2438,49 @@ def refresh_all_tickers(
                 ",".join(normalized_tickers), "refresh_all_batch_stage3",
                 reason=str(exc), exc=exc,
             )
+            stage3_end_time = time.perf_counter()
+            stage3_ai_summary_sec = (
+                max(0.0, stage3_end_time - stage3_start)
+                if stage3_queue else 0.0
+            )
+        vram_cleanup_sec = 0.0
+    else:
+        vram_cleanup_sec = 0.0
+    total_duration_sec = max(0.0, time.perf_counter() - run_start)
+    stage1_chunk_size = int(stage1_stats.get("chunk_size") or 50)
+    stage1_include_dividends = bool(stage1_stats.get("include_dividends", True))
+    stage1_updated_count = len(stage1_stats.get("updated") or []) or int(
+        stage1_stats.get("rows") or 0
+    )
+    record = build_refresh_sec_record(
+        tickers=normalized_tickers,
+        stage1_yahoo_sec=stage1_yahoo_sec,
+        stage2_sec_check_sec=stage2_sec_check_sec,
+        stage3_ai_summary_sec=stage3_ai_summary_sec,
+        vram_cleanup_sec=vram_cleanup_sec,
+        total_duration_sec=total_duration_sec,
+        chunk_size=stage1_chunk_size,
+        yahoo_updated_count=stage1_updated_count,
+        include_dividends=stage1_include_dividends,
+        sec_skipped_count=sec_skipped_count,
+        sec_updated_count=sec_updated_count,
+        sec_error_count=sec_error_count,
+        sec_slowest_tickers=sec_slowest_tickers,
+        ai_queued_count=len(stage3_queue),
+        ai_succeeded_count=ai_succeeded_count,
+        ai_failed_count=ai_failed_count,
+        ai_skipped_no_annual_count=ai_skipped_no_annual_count,
+        ai_per_ticker=ai_timing_rows,
+        errors=errors,
+    )
+    if record_history:
+        record_refresh_sec_run(record)
     st.cache_data.clear()
     try:
         cached_ai_preview_context.clear()
     except Exception:
         pass
+    timing = dict(record.get("timing") or {})
     return {
         "tickers": total,
         "results": results,
@@ -2037,6 +2492,26 @@ def refresh_all_tickers(
         "stage3_ai_reasons": stage3_reasons,
         "stage3_ai_logs": stage3_logs,
         "product_summary": batch_summary,
+        "stage1_yahoo_sec": timing.get("stage1_yahoo_sec", 0.0),
+        "stage2_sec_check_sec": timing.get("stage2_sec_check_sec", 0.0),
+        "stage3_ai_summary_sec": timing.get("stage3_ai_summary_sec", 0.0),
+        "vram_cleanup_sec": timing.get("vram_cleanup_sec", 0.0),
+        "total_duration_sec": timing.get("total_duration_sec", 0.0),
+        "timing": timing,
+        "total_tickers": record.get("total_tickers", total),
+        "chunk_size": record.get("chunk_size", stage1_chunk_size),
+        "yahoo_updated_count": record.get("yahoo_updated_count", stage1_updated_count),
+        "include_dividends": record.get("include_dividends", stage1_include_dividends),
+        "sec_skipped_count": sec_skipped_count,
+        "sec_updated_count": sec_updated_count,
+        "sec_error_count": sec_error_count,
+        "sec_slowest_tickers": sec_slowest_tickers,
+        "ai_queued_count": len(stage3_queue),
+        "ai_succeeded_count": ai_succeeded_count,
+        "ai_failed_count": ai_failed_count,
+        "ai_skipped_no_annual_count": ai_skipped_no_annual_count,
+        "ai_per_ticker": ai_timing_rows,
+        "record": record,
     }
 
 
@@ -2189,6 +2664,7 @@ def bulk_refresh_sec_two_phase(
     cache_path=None,
 ) -> dict:
     """Two-phase Refresh SEC: Phase 1 all SEC/Yahoo, then Phase 2 Local AI queue."""
+    run_start = time.perf_counter()
     all_tickers = (
         [str(t).strip().upper() for t in tickers if str(t or "").strip()]
         if tickers is not None else stored_tickers_for_refresh(db_path=db_path)
@@ -2201,12 +2677,15 @@ def bulk_refresh_sec_two_phase(
     old_accessions = latest_annual_accessions(all_tickers, db_path=db_path)
     phase1_result = refresh_all_tickers(
         all_tickers, progress_callback=progress_callback, process_ai=False,
+        record_history=False,
         **({"db_path": db_path} if db_path is not None else {}),
     )
+    stage3_start = time.perf_counter()
     new_accessions = latest_annual_accessions(all_tickers, db_path=db_path)
     queue, reasons = build_phase2_ai_queue(
         all_tickers, old_accessions, new_accessions, cache_path=cache_path
     )
+    ai_progress_marks: dict[str, float] = {}
     phase1_errors = list(phase1_result.get("errors") or [])
     phase2: dict = {
         "status": "skipped",
@@ -2221,6 +2700,23 @@ def bulk_refresh_sec_two_phase(
         "product_summary": None,
     }
     batch_summary: dict | None = None
+    stage3_ai_summary_sec = 0.0
+    vram_cleanup_sec = 0.0
+    stage3_end_time: float | None = None
+
+    def _track_bulk_stage3_progress(label: str) -> None:
+        try:
+            marker = _extract_progress_ticker(label)
+            if marker:
+                ai_progress_marks[marker] = time.perf_counter()
+        except Exception:
+            pass
+        if callable(phase2_progress_callback):
+            try:
+                phase2_progress_callback(label)
+            except Exception:
+                pass
+
     if queue:
         if callable(phase2_progress_callback):
             try:
@@ -2316,7 +2812,7 @@ def bulk_refresh_sec_two_phase(
                 try:
                     _batch_kwargs = {
                         "batch_size": batch_size,
-                        "progress_callback": phase2_progress_callback,
+                        "progress_callback": _track_bulk_stage3_progress,
                         "llm_info": wake_session if wake_session else None,
                     }
                     if cache_path is not None:
@@ -2352,6 +2848,8 @@ def bulk_refresh_sec_two_phase(
                         reason=error_text, exc=exc,
                     )
         finally:
+            cleanup_started = time.perf_counter()
+            cleanup_ran = False
             cleanup_fn = getattr(
                 product_summary, "_cleanup_headless_session", None
             )
@@ -2370,10 +2868,35 @@ def bulk_refresh_sec_two_phase(
                         continue
                     try:
                         cleanup_fn(prepared_session)
+                        cleanup_ran = True
                     except Exception:
-                        pass
+                        cleanup_ran = True
                     finally:
                         prepared_session["_cleanup_done"] = True
+            if cleanup_ran:
+                vram_cleanup_sec = max(
+                    0.0, time.perf_counter() - cleanup_started
+                )
+            else:
+                vram_cleanup_sec = 0.0
+    if queue:
+        stage3_end_time = time.perf_counter()
+        stage3_ai_summary_sec = max(0.0, stage3_end_time - stage3_start)
+    else:
+        stage3_ai_summary_sec = 0.0
+    ai_timing_rows = build_ai_timing_rows(
+        queue, batch_summary, ai_progress_marks, stage3_end_time
+    )
+    ai_succeeded_count = sum(
+        1 for row in ai_timing_rows if row.get("status") == "succeeded"
+    )
+    ai_failed_count = sum(
+        1 for row in ai_timing_rows if row.get("status") == "failed"
+    )
+    ai_skipped_no_annual_count = sum(
+        1 for ticker in all_tickers
+        if not str((new_accessions or {}).get(ticker) or "").strip()
+    )
     phase2_errors = list(phase2.get("errors") or [])
     not_queued = [ticker for ticker in all_tickers if ticker not in queue]
     try:
@@ -2390,6 +2913,42 @@ def bulk_refresh_sec_two_phase(
         f"queue {len(queue)} ticker · status {phase2.get('status')} · "
         f"processed {len(phase2.get('processed') or [])}"
     )
+    phase1_timing = (
+        phase1_result.get("timing")
+        if isinstance(phase1_result.get("timing"), dict) else {}
+    )
+    stage1_yahoo_sec = _safe_sec_float(
+        phase1_result.get("stage1_yahoo_sec", phase1_timing.get("stage1_yahoo_sec", 0.0))
+    )
+    stage2_sec_check_sec = _safe_sec_float(
+        phase1_result.get("stage2_sec_check_sec", phase1_timing.get("stage2_sec_check_sec", 0.0))
+    )
+    stage3_ai_summary_sec = _safe_sec_float(stage3_ai_summary_sec)
+    vram_cleanup_sec = _safe_sec_float(vram_cleanup_sec)
+    total_duration_sec = max(0.0, time.perf_counter() - run_start)
+    stage1_stats = dict(phase1_result.get("stage1_yahoo") or {})
+    chunk_size = int(
+        phase1_result.get("chunk_size")
+        or stage1_stats.get("chunk_size")
+        or 50
+    )
+    yahoo_updated_count = int(
+        phase1_result.get("yahoo_updated_count")
+        or len(stage1_stats.get("updated") or [])
+        or int(stage1_stats.get("rows") or 0)
+    )
+    include_dividends = bool(
+        phase1_result.get(
+            "include_dividends",
+            stage1_stats.get("include_dividends", True),
+        )
+    )
+    sec_skipped_count = int(phase1_result.get("sec_skipped_count") or 0)
+    sec_updated_count = int(phase1_result.get("sec_updated_count") or 0)
+    sec_error_count = int(phase1_result.get("sec_error_count") or 0)
+    sec_slowest_tickers = list(
+        phase1_result.get("sec_slowest_tickers") or []
+    )
     phase1_payload = {
         "tickers": list(all_tickers),
         "updated": list(all_tickers),
@@ -2398,11 +2957,38 @@ def bulk_refresh_sec_two_phase(
         "errors": phase1_errors,
         "logs": phase1_logs,
         "completed_before_phase2": True,
-        "stage1_yahoo": dict(phase1_result.get("stage1_yahoo") or {}),
+        "stage1_yahoo": stage1_stats,
         "stage2_sec_logs": [
             item for item in phase1_logs if "Stage 2/3" in str(item)
         ],
+        "timing": {
+            "stage1_yahoo_sec": stage1_yahoo_sec,
+            "stage2_sec_check_sec": stage2_sec_check_sec,
+        },
     }
+    record = build_refresh_sec_record(
+        tickers=all_tickers,
+        stage1_yahoo_sec=stage1_yahoo_sec,
+        stage2_sec_check_sec=stage2_sec_check_sec,
+        stage3_ai_summary_sec=stage3_ai_summary_sec,
+        vram_cleanup_sec=vram_cleanup_sec,
+        total_duration_sec=total_duration_sec,
+        chunk_size=chunk_size,
+        yahoo_updated_count=yahoo_updated_count,
+        include_dividends=include_dividends,
+        sec_skipped_count=sec_skipped_count,
+        sec_updated_count=sec_updated_count,
+        sec_error_count=sec_error_count,
+        sec_slowest_tickers=sec_slowest_tickers,
+        ai_queued_count=len(queue),
+        ai_succeeded_count=ai_succeeded_count,
+        ai_failed_count=ai_failed_count,
+        ai_skipped_no_annual_count=ai_skipped_no_annual_count,
+        ai_per_ticker=ai_timing_rows,
+        errors=phase1_errors + phase2_errors,
+    )
+    record_refresh_sec_run(record)
+    timing = dict(record.get("timing") or {})
     return {
         "tickers": len(all_tickers),
         "updated": list(all_tickers),
@@ -2415,10 +3001,30 @@ def bulk_refresh_sec_two_phase(
         "queue_reasons": reasons,
         "phase1": phase1_payload,
         "phase2": phase2,
-        "stage1_yahoo": dict(phase1_result.get("stage1_yahoo") or {}),
+        "stage1_yahoo": stage1_stats,
         "stage3_logs": [stage3_message],
         "logs": phase1_logs + [stage3_message],
         "product_summary": batch_summary,
+        "stage1_yahoo_sec": timing.get("stage1_yahoo_sec", 0.0),
+        "stage2_sec_check_sec": timing.get("stage2_sec_check_sec", 0.0),
+        "stage3_ai_summary_sec": timing.get("stage3_ai_summary_sec", 0.0),
+        "vram_cleanup_sec": timing.get("vram_cleanup_sec", 0.0),
+        "total_duration_sec": timing.get("total_duration_sec", 0.0),
+        "timing": timing,
+        "total_tickers": record.get("total_tickers", len(all_tickers)),
+        "chunk_size": record.get("chunk_size", chunk_size),
+        "yahoo_updated_count": record.get("yahoo_updated_count", yahoo_updated_count),
+        "include_dividends": record.get("include_dividends", include_dividends),
+        "sec_skipped_count": sec_skipped_count,
+        "sec_updated_count": sec_updated_count,
+        "sec_error_count": sec_error_count,
+        "sec_slowest_tickers": sec_slowest_tickers,
+        "ai_queued_count": len(queue),
+        "ai_succeeded_count": ai_succeeded_count,
+        "ai_failed_count": ai_failed_count,
+        "ai_skipped_no_annual_count": ai_skipped_no_annual_count,
+        "ai_per_ticker": ai_timing_rows,
+        "record": record,
     }
 
 
@@ -4305,10 +4911,14 @@ def render_refresh_sec_button() -> None:
     """Two-phase bulk Refresh SEC: SEC/Yahoo updates first, then batched Local AI."""
     refresh_clicked = st.button(
         "Refresh SEC", key="refresh_sec_all_tickers",
-        help="Phase 1 อัปเดต SEC + Yahoo ของทุก ticker ใน companies ให้เสร็จก่อน "
-             "แล้ว Phase 2 จึงสรุป 10-K/20-F เป็นชุดละ 5 ticker ด้วย Local AI "
-             "(ถ้า Local AI offline จะข้าม Phase 2 โดยไม่กระทบข้อมูล Phase 1)",
+        help="Stage 1 Yahoo Batch → Stage 2 SEC ตรวจ accession → "
+             "Stage 3 Local AI สรุป 10-K/20-F เป็นชุด ๆ "
+             "(ถ้า Local AI offline จะข้าม Stage 3 โดยไม่กระทบข้อมูล Stage 1–2)",
     )
+    last_timing_summary = st.session_state.get("refresh_sec_timing_summary")
+    if last_timing_summary:
+        st.caption(str(last_timing_summary))
+    render_refresh_sec_history_expander()
     if not refresh_clicked:
         return
     with st.status(
@@ -4361,11 +4971,15 @@ def render_refresh_sec_button() -> None:
         )
         st.info(offline_notice)
         st.session_state["ui_notice"] = offline_notice
+    timing_summary = format_refresh_sec_timing_summary(smart_result)
+    st.caption(timing_summary)
+    st.session_state["refresh_sec_timing_summary"] = timing_summary
     st.session_state["ui_message"] = (
-        f"Refresh SEC: Phase 1 อัปเดต {len(updated_tickers)}/{smart_result.get('tickers', 0)} ticker · "
-        f"Phase 2 {phase2_status} · queue {len(queue_tickers)} ticker"
+        f"Refresh SEC: Stage 1–2 อัปเดต {len(updated_tickers)}/{smart_result.get('tickers', 0)} ticker · "
+        f"Stage 3 {phase2_status} · queue {len(queue_tickers)} ticker"
         + (f" ({', '.join(queue_tickers)})" if queue_tickers else "")
         + f" · processed {len(phase2_result.get('processed') or [])}"
+        + f" · {timing_summary}"
     )
     st.rerun()
 

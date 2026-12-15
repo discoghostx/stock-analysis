@@ -8,12 +8,19 @@ Margin AI blocks. Uses temporary DB/cache/log paths only.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import tempfile
 from datetime import date
 from pathlib import Path
 from unittest import mock
 
 import pandas as pd
+
+os.environ.setdefault(
+    "REFRESH_SEC_HISTORY_PATH",
+    str(Path(tempfile.gettempdir()) / "stock_analysis_test_refresh_sec_history.jsonl"),
+)
 
 import src.app as app
 import src.ingestor as ingestor
