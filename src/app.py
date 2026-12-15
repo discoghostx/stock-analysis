@@ -4075,24 +4075,56 @@ def render_product_showcase(ticker: str) -> None:
             st.caption("ไม่มีรายการหักล้าง/ศูนย์ที่ต้องแสดงเพิ่มเติม")
 
 
+SEGMENT_BAR_PALETTE = (
+    "#38BDF8", "#22C55E", "#F59E0B", "#A855F7", "#EF4444", "#14B8A6",
+    "#F97316", "#6366F1", "#EC4899", "#84CC16", "#0EA5E9", "#8B5CF6",
+)
+
+
+def _dimension_bar_colors(segments) -> dict[str, str]:
+    return {
+        str(segment): SEGMENT_BAR_PALETTE[index % len(SEGMENT_BAR_PALETTE)]
+        for index, segment in enumerate(segments)
+    }
+
+
 def _segment_value_series(analysis: dict, dimension_type: str) -> pd.DataFrame:
     rows = [row for row in analysis.get("rows", [])
             if row.get("dimension_type") == dimension_type
-            and row.get("period_type") == "FY" and row.get("revenue") is not None]
+            and row.get("period_type") == "FY"
+            and (row.get("revenue_usd") is not None
+                 or row.get("revenue") is not None)]
     if not rows:
         return pd.DataFrame()
-    periods = sorted({row["period_end"] for row in rows})[-5:]
+    periods = sorted({str(row["period_end"]) for row in rows})[-5:]
+
+    def _usd_millions(row: dict) -> float | None:
+        value = row.get("revenue_usd")
+        if value is None:
+            value = row.get("revenue")
+        if value is None:
+            return None
+        return float(value) / 1_000_000.0
+
     data = pd.DataFrame([
-        {"Period": row["period_end"], "Segment": row["segment_name"],
-         "Revenue": row["revenue"]}
-        for row in rows if row["period_end"] in periods
-    ])
-    pivot = data.pivot_table(index="Period", columns="Segment",
-                             values="Revenue", aggfunc="sum", sort=False)
+        {
+            "Period": str(row["period_end"]),
+            "Segment": row["segment_name"],
+            "Revenue (USD Millions)": _usd_millions(row),
+        }
+        for row in rows if str(row["period_end"]) in periods
+    ]).dropna(subset=["Revenue (USD Millions)"])
+    if data.empty:
+        return pd.DataFrame()
+    pivot = data.pivot_table(
+        index="Period", columns="Segment",
+        values="Revenue (USD Millions)", aggfunc="sum", sort=False,
+    )
     ordered = [name for name in analysis.get("segment_orders", {}).get(dimension_type, [])
                if name in pivot.columns]
     ordered += [name for name in pivot.columns if name not in ordered]
-    return pivot[ordered]
+    # Chronological left-to-right fiscal period ordering.
+    return pivot.reindex(periods)[ordered]
 
 
 def render_dimension_structure(ticker: str, dimension: str, heading: str,
@@ -4103,29 +4135,96 @@ def render_dimension_structure(ticker: str, dimension: str, heading: str,
     if values.empty:
         st.info(empty_message)
         return
+    dimension_label = SEGMENT_DIMENSION_LABELS.get(dimension, dimension)
+    colors = _dimension_bar_colors(values.columns)
+    periods = [str(period) for period in values.index]
+    totals = values.sum(axis=1).replace(0, np.nan)
+    shares = values.div(totals, axis=0) * 100.0
     fig = go.Figure()
     for segment in values.columns:
-        fig.add_trace(go.Bar(name=segment, x=values.index, y=values[segment]))
+        segment_name = str(segment)
+        segment_shares = shares[segment].tolist()
+        fig.add_trace(go.Bar(
+            name=segment_name,
+            x=periods,
+            y=values[segment].tolist(),
+            marker_color=colors[segment_name],
+            customdata=segment_shares,
+            hovertemplate=(
+                f"<b>{html.escape(segment_name)}</b><br>"
+                "Fiscal Period: %{x}<br>"
+                "Revenue: $%{y:,.2f}M (USD Millions)<br>"
+                "Share of Period Total: %{customdata:.2f}%<extra></extra>"
+            ),
+        ))
     fig.update_layout(
-        barmode="stack", height=360,
-        title=f"{SEGMENT_DIMENSION_LABELS.get(dimension, dimension)} — Revenue",
-        legend=dict(orientation="h", y=-0.2),
+        barmode="group",
+        bargap=0.22,
+        bargroupgap=0.08,
+        height=380,
+        title=f"{dimension_label} — Revenue (USD Millions)",
+        xaxis_title="Fiscal Period",
+        yaxis_title="Revenue (USD Millions)",
+        xaxis=dict(
+            type="category",
+            categoryorder="array",
+            categoryarray=periods,
+            automargin=True,
+        ),
+        yaxis=dict(automargin=True),
+        showlegend=True,
+        legend=dict(
+            orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0,
+            traceorder="normal", bgcolor="rgba(0,0,0,0)",
+        ),
     )
     st.plotly_chart(fig, use_container_width=True)
-    shares = values.div(values.sum(axis=1), axis=0) * 100.0
     share_fig = go.Figure()
     for segment in shares.columns:
+        segment_name = str(segment)
+        segment_revenue = values[segment].tolist()
         share_fig.add_trace(go.Bar(
-            name=segment, x=shares.index, y=shares[segment],
-            text=[f"{value:,.1f}%" for value in shares[segment]],
-            textposition="inside",
+            name=segment_name,
+            x=periods,
+            y=shares[segment].tolist(),
+            marker_color=colors[segment_name],
+            customdata=segment_revenue,
+            text=[f"{value:,.1f}%" if pd.notna(value) else ""
+                  for value in shares[segment]],
+            textposition="outside",
+            hovertemplate=(
+                f"<b>{html.escape(segment_name)}</b><br>"
+                "Fiscal Period: %{x}<br>"
+                "Revenue: $%{customdata:,.2f}M (USD Millions)<br>"
+                "Share of Period Total: %{y:.2f}%<extra></extra>"
+            ),
         ))
     share_fig.update_layout(
-        barmode="stack", height=320, title="% Share",
-        legend=dict(orientation="h", y=-0.2),
+        barmode="group",
+        bargap=0.22,
+        bargroupgap=0.08,
+        height=340,
+        title=f"{dimension_label} — % Share",
+        xaxis_title="Fiscal Period",
+        yaxis_title="% Share of Period Total",
+        xaxis=dict(
+            type="category",
+            categoryorder="array",
+            categoryarray=periods,
+            automargin=True,
+        ),
+        yaxis=dict(automargin=True),
+        showlegend=True,
+        legend=dict(
+            orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0,
+            traceorder="normal", bgcolor="rgba(0,0,0,0)",
+        ),
     )
     st.plotly_chart(share_fig, use_container_width=True)
-    st.caption("หน่วยรายได้ตาม reporting currency ของบริษัท (ไม่แปลง FX)")
+    st.caption(
+        "หน่วยรายได้: USD Millions (แปลง FX เป็น USD) · "
+        "hover แสดงมูลค่า USD Millions และ % share ของยอดรวมในปีนั้น"
+    )
 
 
 def build_geographic_choropleth(map_data: list[dict]):

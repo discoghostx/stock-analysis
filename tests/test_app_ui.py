@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import types
+from unittest import mock
 from datetime import date
 from pathlib import Path
 
@@ -889,6 +890,68 @@ def main() -> int:
           and layout.margin.b == 140 and layout.margin.l == 20
           and layout.margin.r == 20,
           "layout mismatch")
+    for dimension_key, dimension_label in (
+        ("PRODUCT_SERVICE", "Product / Service"),
+        ("SEGMENT", "Business Segments"),
+    ):
+        segment_values = app._segment_value_series(segment_analysis, dimension_key)
+        captured_figures = []
+        with mock.patch.object(app.st, "markdown"), \
+                mock.patch.object(app.st, "info"), \
+                mock.patch.object(app.st, "caption"), \
+                mock.patch.object(
+                    app.st, "plotly_chart",
+                    side_effect=lambda fig, **kwargs: captured_figures.append(fig),
+                ):
+            app.render_dimension_structure(
+                "AVGO", dimension_key, f"### {dimension_label}", "empty"
+            )
+        expected_periods = [str(period) for period in segment_values.index]
+        expected_segments = [str(column) for column in segment_values.columns]
+        revenue_fig = captured_figures[0] if captured_figures else None
+        share_fig = captured_figures[1] if len(captured_figures) > 1 else None
+        colors = [trace.marker.color for trace in revenue_fig.data] if revenue_fig else []
+        check(f"{dimension_label}: grouped bar barmode=group by fiscal period chronological",
+              len(captured_figures) == 2
+              and revenue_fig.layout.barmode == "group"
+              and share_fig.layout.barmode == "group"
+              and [trace.name for trace in revenue_fig.data] == expected_segments
+              and [trace.name for trace in share_fig.data] == expected_segments
+              and list(revenue_fig.data[0].x) == expected_periods
+              and expected_periods == sorted(expected_periods)
+              and list(share_fig.data[0].x) == expected_periods
+              and len(colors) == len(set(colors)) == len(expected_segments)
+              and revenue_fig.layout.showlegend
+              and share_fig.layout.showlegend
+              and revenue_fig.layout.yaxis.title.text == "Revenue (USD Millions)"
+              and revenue_fig.layout.xaxis.categoryorder == "array"
+              and list(revenue_fig.layout.xaxis.categoryarray) == expected_periods,
+              f"figs={len(captured_figures)} colors={colors} x={list(revenue_fig.data[0].x) if revenue_fig else None}")
+        check(f"{dimension_label}: hover has USD Millions + % share of period total",
+              revenue_fig is not None and share_fig is not None
+              and all("USD Millions" in trace.hovertemplate
+                      and "Share of Period Total" in trace.hovertemplate
+                      and "%{customdata:.2f}%" in trace.hovertemplate
+                      for trace in revenue_fig.data)
+              and all("USD Millions" in trace.hovertemplate
+                      and "Share of Period Total" in trace.hovertemplate
+                      and "%{y:.2f}%" in trace.hovertemplate
+                      for trace in share_fig.data)
+              and revenue_fig.layout.yaxis.title.text == "Revenue (USD Millions)"
+              and share_fig.layout.yaxis.title.text == "% Share of Period Total",
+              str([trace.hovertemplate for trace in revenue_fig.data]) if revenue_fig else "missing")
+    dimension_source = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
+    dimension_func_source = dimension_source[
+        dimension_source.index("def render_dimension_structure("):
+        dimension_source.index("def build_geographic_choropleth(")
+    ]
+    check("Section 2/3 source: barmode=group (no stack) + grouped by fiscal period",
+          dimension_func_source.count('barmode="group"') >= 2
+          and 'barmode="stack"' not in dimension_func_source
+          and 'categoryorder="array"' in dimension_func_source
+          and "Revenue (USD Millions)" in dimension_func_source
+          and "Share of Period Total" in dimension_func_source,
+          "dimension chart source mismatch")
     geo_latest = segment_analysis.get("latest_fy", {}).get("GEOGRAPHY")
     geo_rows = [row for row in segment_analysis.get("geography", [])
                 if row.get("period_end") == geo_latest]
