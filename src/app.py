@@ -2027,40 +2027,123 @@ def auto_refresh_macro_indicators_once(state=None) -> dict | None:
     return stats
 
 
-def ranking_selected_ticker(event, rows: list[dict]) -> str | None:
-    """Extract the ticker for the first selected dataframe row, if any."""
-    if event is None or not rows:
-        return None
-    selection = event.get("selection") if isinstance(event, dict) else getattr(
-        event, "selection", None
-    )
-    if isinstance(selection, dict):
-        row_indices = selection.get("rows") or []
-    else:
-        row_indices = getattr(selection, "rows", None) or []
-    if not isinstance(row_indices, (list, tuple)) or not row_indices:
-        return None
+def consume_ticker_query_param(ticker_options: list[str] | None = None) -> str | None:
+    """Activate a stored ticker from ?ticker=<SYMBOL>, then clear query params."""
     try:
-        index = int(row_indices[0])
-    except (TypeError, ValueError):
+        qp_ticker = st.query_params.get("ticker")
+    except Exception:
+        qp_ticker = None
+    if isinstance(qp_ticker, (list, tuple)):
+        qp_ticker = qp_ticker[0] if qp_ticker else None
+    ticker = str(qp_ticker or "").strip().upper()
+    if not ticker:
         return None
-    if index < 0 or index >= len(rows):
-        return None
-    return str(rows[index].get("ticker") or "").strip().upper() or None
-
-
-def apply_ranking_selection(event, rows: list[dict], state=None) -> str | None:
-    """Sync a selected ranking row/ticker into active ticker session state."""
-    selected_ticker = ranking_selected_ticker(event, rows)
-    if not selected_ticker:
-        return None
-    target_state = st.session_state if state is None else state
+    if ticker_options is None:
+        try:
+            ticker_options = [str(item.get("ticker") or "").upper()
+                              for item in load_companies()]
+        except Exception:
+            ticker_options = []
+    valid_options = {str(item).strip().upper() for item in ticker_options if item}
     try:
-        target_state["ui_ticker"] = selected_ticker
-        target_state["pending_ticker"] = selected_ticker
+        st.query_params.clear()
     except Exception:
         pass
-    return selected_ticker
+    if ticker not in valid_options:
+        return None
+    try:
+        st.session_state["ticker_select"] = ticker
+        st.session_state["ui_ticker"] = ticker
+        st.session_state["pending_ticker"] = ticker
+    except Exception:
+        pass
+    return ticker
+
+
+def build_stock_ranking_html(rows: list[dict], criterion: str) -> str:
+    """Build a dark-themed scrollable HTML ranking table with ticker links."""
+    frame = ranking_frame(rows, criterion)
+    columns = [str(column) for column in frame.columns]
+    header_cells = "".join(
+        f"<th>{html.escape(column)}</th>" for column in columns
+    )
+    body_rows: list[str] = []
+    for _, record in frame.iterrows():
+        cells: list[str] = []
+        for column in columns:
+            value = record.get(column)
+            text = "" if value is None else str(value)
+            if column == "Ticker":
+                ticker = text.strip().upper()
+                safe_ticker = html.escape(ticker)
+                cells.append(
+                    "<td><a class=\"ranking-ticker-link\" "
+                    f"href=\"?ticker={safe_ticker}\" target=\"_self\" "
+                    f"title=\"เปิด Stock Overview: {safe_ticker}\">{safe_ticker}</a></td>"
+                )
+            else:
+                cells.append(f"<td>{html.escape(text)}</td>")
+        body_rows.append("<tr>" + "".join(cells) + "</tr>")
+    style = """
+    <style>
+    .stock-ranking-wrap {
+        max-height: 560px;
+        overflow-y: auto;
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        border-radius: 10px;
+        background: rgba(14, 17, 23, 0.92);
+    }
+    table.stock-ranking-table {
+        width: 100%;
+        border-collapse: separate;
+        border-spacing: 0;
+        font-size: 0.88rem;
+        color: #e2e8f0;
+        background: transparent;
+    }
+    table.stock-ranking-table thead th {
+        position: sticky;
+        top: 0;
+        z-index: 2;
+        background: #161b22;
+        color: #cbd5e1;
+        font-weight: 700;
+        text-align: left;
+        padding: 9px 10px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.3);
+        white-space: nowrap;
+    }
+    table.stock-ranking-table tbody td {
+        padding: 8px 10px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+        white-space: nowrap;
+        background: transparent;
+    }
+    table.stock-ranking-table tbody tr:hover td {
+        background: rgba(56, 189, 248, 0.08);
+    }
+    a.ranking-ticker-link {
+        color: #60a5fa;
+        font-weight: 700;
+        text-decoration: none;
+        border-bottom: 1px dotted rgba(96, 165, 250, 0.55);
+    }
+    a.ranking-ticker-link:hover {
+        color: #bfdbfe;
+        text-decoration: underline;
+        border-bottom-color: #bfdbfe;
+    }
+    </style>
+    """
+    return (
+        style
+        + '<div class="stock-ranking-wrap">'
+        + '<table class="stock-ranking-table"><thead><tr>'
+        + header_cells
+        + "</tr></thead><tbody>"
+        + "".join(body_rows)
+        + "</tbody></table></div>"
+    )
 
 
 def render_stock_ranking_section() -> None:
@@ -2117,19 +2200,9 @@ def render_stock_ranking_section() -> None:
     if not rows:
         st.info("ยังไม่มีหุ้นในระบบ — เพิ่ม ticker ได้ที่หน้า Stock Analysis")
         return
-    display_frame = ranking_frame(rows, criterion)
-    selection_event = st.dataframe(
-        display_frame,
-        hide_index=True,
-        on_select="rerun",
-        selection_mode="single-row",
-        key="stock_ranking_table",
-    )
-    selected_ticker = apply_ranking_selection(selection_event, rows)
-    if selected_ticker:
-        st.rerun()
+    st.markdown(build_stock_ranking_html(rows, criterion), unsafe_allow_html=True)
     st.caption(
-        f"แสดงทั้งหมด {len(rows)} ticker — คลิกแถว/Ticker เพื่อเปิด Stock Overview"
+        f"แสดงทั้งหมด {len(rows)} ticker — คลิกชื่อ Ticker เพื่อเปิด Stock Overview"
     )
 
 
@@ -8654,6 +8727,9 @@ def render_stock_analysis() -> None:
     companies = load_companies()
     options = [item["ticker"] for item in companies]
 
+    # ?ticker=<SYMBOL> navigation from clickable Stock Ranking links.
+    consume_ticker_query_param(options)
+
     # หลังเพิ่ม ticker ใหม่: ตั้งค่าช่องเลือกก่อน widget ถูกสร้าง
     pending_ticker = st.session_state.pop("pending_ticker", None)
     if pending_ticker:
@@ -8947,10 +9023,16 @@ def render_stock_analysis() -> None:
 def main() -> None:
     st.set_page_config(page_title="Stock Analysis Platform", layout="wide")
     init_db()
+    query_ticker = consume_ticker_query_param()
     auto_refresh_macro_indicators_once()
     st.sidebar.title("Stock Analysis")
+    nav_options = ["Market Overview", "Stock Analysis", "Stock Ranking"]
+    if query_ticker and query_ticker in {
+        str(item.get("ticker") or "").upper() for item in load_companies()
+    }:
+        st.session_state["navigation_page"] = "Stock Analysis"
     page = st.sidebar.radio(
-        "Navigation", ["Market Overview", "Stock Analysis", "Stock Ranking"]
+        "Navigation", nav_options, key="navigation_page"
     )
     st.sidebar.caption("ข้อมูลจาก SEC EDGAR + yfinance + FRED · local SQLite")
     if page == "Market Overview":

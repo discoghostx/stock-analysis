@@ -3655,10 +3655,13 @@ def main() -> int:
               and "top_columns[0].button(" not in app_source,
               str((getattr(refresh_button, "disabled", None),
                    [getattr(item, "label", "") for item in at.checkbox])))
-        check("Stock Analysis เริ่มต้น: Stock Ranking อยู่ใต้ข้อความ empty-state",
+        _rank_markdown_text = " ".join(str(item.value) for item in at.markdown)
+        check("Stock Analysis เริ่มต้น: Stock Ranking HTML อยู่ใต้ข้อความ empty-state",
               "Stock Ranking" in " ".join(
                   str(getattr(item, "value", "")) for item in at.subheader)
-              and len(at.dataframe) >= 1
+              and "stock-ranking-table" in _rank_markdown_text
+              and "?ticker=" in _rank_markdown_text
+              and 'target="_self"' in _rank_markdown_text
               and any("กรุณาเลือกหุ้นจากรายการด้านบน" in str(item.value)
                       for item in at.info),
               str(([getattr(item, "value", "") for item in at.subheader],
@@ -3675,14 +3678,16 @@ def main() -> int:
             app_source.index("def render_stock_ranking_section("):
             app_source.index("render_stock_ranking_top10 = render_stock_ranking_section")
         ]
-        check("Stock Ranking source: Refresh SEC directly under heading, above table; no Top-10 cap",
+        check("Stock Ranking source: Refresh SEC directly under heading, HTML table, no checkbox selection",
               _rank_src.index('st.subheader("Stock Ranking")')
                   < _rank_src.index('"Refresh SEC"')
-                  < _rank_src.index("st.dataframe(")
+                  < _rank_src.index("build_stock_ranking_html(")
               and "rows[:10]" not in _rank_src
               and ".head(10)" not in _rank_src
-              and 'on_select="rerun"' in _rank_src
-              and 'selection_mode="single-row"' in _rank_src,
+              and "st.dataframe(" not in _rank_src
+              and "on_select" not in _rank_src
+              and "selection_mode" not in app_source
+              and "ranking_selected_ticker" not in app_source,
               _rank_src[:800])
         calls = []
         original_sec_pipeline = app.pipeline_registry_sec
@@ -5684,54 +5689,126 @@ def main() -> int:
          "na_reason": None}
         for idx in range(1, 16)
     ]
-    ranking_state = {}
-    chosen_from_dict = app.apply_ranking_selection(
-        {"selection": {"rows": [1]}}, ranking_rows_many, state=ranking_state
-    )
-    fake_event = mock.MagicMock()
-    fake_event.selection.rows = [2]
-    chosen_from_obj = app.ranking_selected_ticker(fake_event, ranking_rows_many)
-    check("Stock Ranking clickable selection: dict/object row selection syncs active ticker",
-          chosen_from_dict == "TK02"
-          and ranking_state.get("ui_ticker") == "TK02"
-          and ranking_state.get("pending_ticker") == "TK02"
-          and chosen_from_obj == "TK03",
-          str((chosen_from_dict, ranking_state, chosen_from_obj)))
-    rank_capture = {"frames": [], "kwargs": []}
-    def _fake_rank_dataframe(frame, **kwargs):
-        rank_capture["frames"].append(frame)
-        rank_capture["kwargs"].append(kwargs)
-        return {"selection": {"rows": [4]}}
-    rank_session = {}
-    rank_reruns = []
+    ranking_html = app.build_stock_ranking_html(ranking_rows_many, "margin_of_safety")
+    check("Stock Ranking HTML: clickable ?ticker= links target=_self, no checkboxes, all 15 rows",
+          'href="?ticker=TK01"' in ranking_html
+          and 'href="?ticker=TK15"' in ranking_html
+          and 'target="_self"' in ranking_html
+          and "ranking-ticker-link" in ranking_html
+          and "stock-ranking-table" in ranking_html
+          and "stock-ranking-wrap" in ranking_html
+          and "position: sticky" in ranking_html
+          and 'type="checkbox"' not in ranking_html
+          and "<input" not in ranking_html
+          and ranking_html.count('href="?ticker=') == 15
+          and "Rank" in ranking_html and "Ticker" in ranking_html
+          and "N/A reason" in ranking_html,
+          ranking_html[:800])
+    rank_events = []
+    rank_md_bodies = []
+    rank_dataframes = []
+    def _rank_md(body, **kwargs):
+        rank_md_bodies.append(body)
+        rank_events.append(("markdown", body))
+    def _rank_button(label, **kwargs):
+        rank_events.append(("button", label))
+        return False
     with (
         mock.patch.object(app, "cached_rank", return_value=ranking_rows_many),
-        mock.patch.object(app.st, "subheader"),
-        mock.patch.object(app.st, "button", return_value=False),
+        mock.patch.object(app.st, "subheader",
+                          side_effect=lambda text, **k: rank_events.append(("subheader", text))),
+        mock.patch.object(app.st, "button", side_effect=_rank_button),
         mock.patch.object(app.st, "selectbox", return_value="margin_of_safety"),
-        mock.patch.object(app.st, "dataframe", side_effect=_fake_rank_dataframe),
+        mock.patch.object(app.st, "markdown", side_effect=_rank_md),
+        mock.patch.object(app.st, "dataframe",
+                          side_effect=lambda *a, **k: rank_dataframes.append(a)),
         mock.patch.object(app.st, "caption"),
-        mock.patch.object(app.st, "session_state", rank_session),
-        mock.patch.object(app.st, "rerun", side_effect=lambda: rank_reruns.append(1)),
     ):
         app.render_stock_ranking_section()
-    rank_frame = rank_capture["frames"][0] if rank_capture["frames"] else pd.DataFrame()
-    rank_kwargs = rank_capture["kwargs"][0] if rank_capture["kwargs"] else {}
-    check("Stock Ranking table: displays ALL stored tickers (>10) with single-row click selection",
-          len(rank_frame) == len(ranking_rows_many) == 15
-          and "TK15" in set(rank_frame["Ticker"])
-          and rank_kwargs.get("on_select") == "rerun"
-          and rank_kwargs.get("selection_mode") == "single-row"
-          and rank_kwargs.get("key") == "stock_ranking_table"
-          and rank_session.get("ui_ticker") == "TK05"
-          and rank_session.get("pending_ticker") == "TK05"
-          and bool(rank_reruns),
-          str((len(rank_frame), rank_kwargs, rank_session, rank_reruns)))
+    rank_md_text = " ".join(rank_md_bodies)
+    check("Stock Ranking render: Refresh SEC directly under heading, HTML links, zero dataframe/checkboxes",
+          rank_events
+          and rank_events[0] == ("subheader", "Stock Ranking")
+          and rank_events[1] == ("button", "Refresh SEC")
+          and any(kind == "markdown" and "?ticker=TK15" in body
+                  and 'target="_self"' in body for kind, body in rank_events)
+          and len(rank_dataframes) == 0
+          and "selection_mode" not in rank_md_text,
+          str([(kind, str(payload)[:90]) for kind, payload in rank_events]))
+    class _FakeQueryParams:
+        def __init__(self, value):
+            self.value = value
+            self.cleared = False
+        def get(self, key):
+            return self.value if key == "ticker" else None
+        def clear(self):
+            self.cleared = True
+            self.value = None
+    qp_fake = _FakeQueryParams("avgo")
+    qp_state = {}
+    with (
+        mock.patch.object(app.st, "query_params", qp_fake),
+        mock.patch.object(app.st, "session_state", qp_state),
+        mock.patch.object(app, "load_companies",
+                          return_value=[{"ticker": "AVGO"}, {"ticker": "TSM"}]),
+    ):
+        qp_activated = app.consume_ticker_query_param()
+    qp_unknown = _FakeQueryParams("NOPE")
+    qp_unknown_state = {}
+    with (
+        mock.patch.object(app.st, "query_params", qp_unknown),
+        mock.patch.object(app.st, "session_state", qp_unknown_state),
+        mock.patch.object(app, "load_companies",
+                          return_value=[{"ticker": "AVGO"}]),
+    ):
+        qp_unknown_result = app.consume_ticker_query_param()
+    check("Query param ?ticker=<SYMBOL>: activates stored ticker, syncs selector, clears params",
+          qp_activated == "AVGO"
+          and qp_fake.cleared
+          and qp_state.get("ticker_select") == "AVGO"
+          and qp_state.get("ui_ticker") == "AVGO"
+          and qp_state.get("pending_ticker") == "AVGO"
+          and qp_unknown_result is None
+          and qp_unknown.cleared
+          and "ui_ticker" not in qp_unknown_state,
+          str((qp_activated, qp_state, qp_fake.cleared, qp_unknown_result)))
+    main_qp_state = {}
+    main_qp = _FakeQueryParams("AVGO")
+    main_called = []
+    fake_sidebar = mock.MagicMock()
+    fake_sidebar.radio.side_effect = lambda label, options, **k: (
+        main_qp_state.get("navigation_page", options[0])
+    )
+    with (
+        mock.patch.object(app.st, "set_page_config"),
+        mock.patch.object(app, "init_db"),
+        mock.patch.object(app, "auto_refresh_macro_indicators_once"),
+        mock.patch.object(app.st, "query_params", main_qp),
+        mock.patch.object(app.st, "session_state", main_qp_state),
+        mock.patch.object(app, "load_companies",
+                          return_value=[{"ticker": "AVGO"}, {"ticker": "TSM"}]),
+        mock.patch.object(app.st, "sidebar", fake_sidebar),
+        mock.patch.object(app, "render_stock_analysis",
+                          side_effect=lambda: main_called.append("stock")),
+        mock.patch.object(app, "render_market_overview"),
+        mock.patch.object(app, "render_stock_ranking"),
+    ):
+        app.main()
+    check("Query param via main: opens Stock Analysis/Overview, syncs selector, clears params",
+          main_qp.cleared
+          and main_qp_state.get("ticker_select") == "AVGO"
+          and main_qp_state.get("ui_ticker") == "AVGO"
+          and main_qp_state.get("navigation_page") == "Stock Analysis"
+          and main_called == ["stock"],
+          str((main_qp_state, main_qp.cleared, main_called)))
     check("Stock Ranking heading + Refresh SEC placement (no Top-10 wording)",
           "Stock Ranking — Top 10" not in app_source
           and "แสดง 10 อันดับแรก" not in app_source
-          and 'st.subheader("Stock Ranking")' in app_source,
-          "ranking heading/cap text")
+          and 'st.subheader("Stock Ranking")' in app_source
+          and "consume_ticker_query_param(options)" in app_source
+          and app_source.index("consume_ticker_query_param(options)")
+              < app_source.index('"Ticker ใน DB"'),
+          "ranking heading/cap/query placement")
 
     print("\n=== RESULT ===")
     if failures:
