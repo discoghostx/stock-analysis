@@ -40,13 +40,19 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.calc_engine import (
     BDC_CAPITAL_MODEL_LABEL,
+    CORE_TTM_METRICS,
+    FALLBACK_METRIC_LABELS,
     GEO_COUNTRY_ISO3,
     KPI_BACKLOG_LABEL,
     KPI_RPO_LABEL,
     RANKING_CRITERIA,
+    SECONDARY_TTM_METRICS,
+    TTM_FCFF_INCOMPLETE_WARNING,
+    TTM_INCOMPLETE_REASON,
     ValuationParams,
     build_ai_analysis_context,
     build_geographic_map_data,
+    classify_core_ttm_status,
     classify_rpo_backlog_kpi,
     convert_operational_kpi_value,
     resolve_buy_zone_anchor,
@@ -141,6 +147,7 @@ from src.ai_engine import (  # noqa: E402
     stream_local_ai_analysis,
     stream_local_ai_analysis_phase,
     unload_local_models,
+    validate_ai_analysis_report,
 )
 from src.news_fetcher import (  # noqa: E402
     fetch_google_news,
@@ -381,6 +388,274 @@ def load_macro_history(series_code: str) -> pd.DataFrame:
         conn.close()
 
 
+def load_metric_status_map(ticker: str) -> dict[str, dict]:
+    """Latest per-metric status/method/period map (no stale duplicates)."""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT metric_name, metric_value, status, na_reason, period_end_date,"
+            " inputs_json FROM fundamental_metrics WHERE ticker=?"
+            " AND (status IS NULL OR status != 'SUPERSEDED')"
+            " ORDER BY computed_at DESC, rowid DESC",
+            (ticker.upper(),),
+        ).fetchall()
+    finally:
+        conn.close()
+    out: dict[str, dict] = {}
+    for row in rows:
+        name = str(row["metric_name"] or "")
+        if not name or name in out:
+            continue
+        payload = {}
+        if row["inputs_json"]:
+            try:
+                payload = json.loads(row["inputs_json"])
+            except (TypeError, ValueError):
+                payload = {}
+        out[name] = {
+            "metric_name": name,
+            "value": row["metric_value"],
+            "status": row["status"],
+            "na_reason": row["na_reason"],
+            "period_end": row["period_end_date"],
+            "ttm_method": payload.get("ttm_method"),
+            "ttm_period_end": payload.get("ttm_period_end"),
+            "remark": payload.get("remark"),
+            "lag_tag": payload.get("lag_tag"),
+            "as_reported": payload.get("as_reported"),
+            "fy_reference": payload.get("fy_reference"),
+            "latest_audited_fy": payload.get("latest_audited_fy"),
+            "latest_reported_interim": payload.get("latest_reported_interim"),
+            "fallback_code": payload.get("fallback_code"),
+            "fallback_reason": payload.get("fallback_reason"),
+            "fallback_advice": payload.get("fallback_advice"),
+            "fallback_message": payload.get("fallback_message"),
+            "fallback_line": payload.get("fallback_line"),
+            "fallback_missing_periods": payload.get("fallback_missing_periods"),
+            "fallback_available_periods": payload.get("fallback_available_periods"),
+            "fallback_required_periods": payload.get("fallback_required_periods"),
+        }
+    return out
+
+
+def get_company_core_status(ticker: str) -> dict:
+    """Return company primary status derived from Core TTM metrics only."""
+    return classify_core_ttm_status(load_metric_status_map(ticker))
+
+
+def company_primary_status(ticker: str) -> str:
+    return str(get_company_core_status(ticker).get("status") or "NA")
+
+
+def format_company_core_status_badge(ticker: str) -> str:
+    return f"สถานะหลัก: {company_primary_status(ticker)}"
+
+
+def _fallback_reason_display_line(metric_name: str, entry: dict | None) -> str:
+    line = format_fallback_status_line(entry)
+    if line:
+        return line
+    return format_metric_status_badge(entry) or ""
+
+
+def split_fallback_reason_lines(status_map: dict[str, dict]) -> tuple[list[str], list[str]]:
+    """Split fallback reasons into Core TTM primary alerts and secondary notes.
+
+    - Primary list: only when one of the Core TTM metrics is DEGRADED.
+    - Secondary list: all other degraded/FY_PROXY/fallback lines (collapsed UI).
+    """
+    status_map = status_map or {}
+    primary: list[str] = []
+    secondary: list[str] = []
+    for metric_name in CORE_TTM_METRICS:
+        entry = status_map.get(metric_name) or {}
+        if str(entry.get("status") or "").upper() != "DEGRADED":
+            continue
+        line = _fallback_reason_display_line(metric_name, entry)
+        if line and line not in primary:
+            primary.append(line)
+    for metric_name, entry in status_map.items():
+        if metric_name in CORE_TTM_METRICS or not isinstance(entry, dict):
+            continue
+        status_u = str(entry.get("status") or "").upper()
+        method_u = str(entry.get("ttm_method") or "").upper()
+        if not (status_u == "DEGRADED" or method_u == "FY_PROXY" or entry.get("fallback_message")):
+            continue
+        line = _fallback_reason_display_line(metric_name, entry)
+        if not line:
+            continue
+        label = FALLBACK_METRIC_LABELS.get(metric_name, metric_name)
+        display = line if label.lower() in line.lower() else f"{label}: {line}"
+        if display not in secondary and display not in primary:
+            secondary.append(display)
+    return primary, secondary
+
+
+def format_metric_status_badge(entry: dict | None) -> str:
+    """Concise badge text for DEGRADED / FY_PROXY metric entries."""
+    if not entry:
+        return ""
+    parts: list[str] = []
+    if str(entry.get("status") or "").upper() == "DEGRADED":
+        parts.append("DEGRADED")
+    if str(entry.get("ttm_method") or "").upper() == "FY_PROXY":
+        period = entry.get("ttm_period_end") or entry.get("period_end") or "N/A"
+        parts.append(f"FY_PROXY {period}")
+    lag = str(entry.get("lag_tag") or "").strip()
+    if lag:
+        ref = entry.get("fy_reference") or {}
+        fy = ref.get("fiscal_year")
+        if fy is None:
+            fy = (entry.get("latest_audited_fy") or {}).get("fiscal_year")
+        tag = f"{lag} (FY{fy})" if fy is not None else lag
+        if tag not in parts:
+            parts.append(tag)
+    fallback_message = str(entry.get("fallback_message") or "").strip()
+    if fallback_message and fallback_message not in parts:
+        parts.append(fallback_message)
+    return " · ".join(parts)
+
+
+def format_fallback_status_line(entry: dict | None) -> str:
+    if not entry:
+        return ""
+    message = str(entry.get("fallback_message") or "").strip()
+    if message:
+        return message
+    reason = str(entry.get("fallback_reason") or "").strip()
+    advice = str(entry.get("fallback_advice") or "").strip()
+    if reason or advice:
+        return f"{reason} {advice}".strip()
+    return ""
+
+
+def _format_as_reported_metric_value(metric_name: str, value) -> str:
+    if value is None:
+        return "N/A"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "N/A"
+    if metric_name == "ttm_eps_diluted":
+        return f"${number:,.2f}"
+    return format_enterprise_value(number, "USD")
+
+
+def format_as_reported_fallback_lines(metric_name: str, record: dict | None) -> list[str]:
+    """Human-readable as-reported FY/interim display lines (no annualization)."""
+    if not record:
+        return []
+    labels = {
+        "ttm_eps_diluted": "Diluted EPS",
+        "ttm_revenue": "Revenue",
+        "ttm_net_income": "Net Income",
+        "ttm_operating_income": "Operating Income",
+        "ttm_fcf": "Free Cash Flow",
+    }
+    label = labels.get(metric_name, metric_name)
+    out: list[str] = []
+    fy = record.get("latest_audited_fy") or {}
+    if fy and fy.get("value") is not None:
+        fy_label = "EPS (Diluted)" if metric_name == "ttm_eps_diluted" else label
+        out.append(
+            f"Latest Audited FY {fy_label} "
+            f"(FY{fy.get('fiscal_year')}, {fy.get('period_end')}): "
+            f"{_format_as_reported_metric_value(metric_name, fy.get('value'))} — "
+            f"{fy.get('tag') or 'ตัวเลขยังไม่อัปเดตงวดระหว่างปี'}"
+        )
+    interim = record.get("latest_reported_interim") or {}
+    if interim and interim.get("value") is not None:
+        period_label = interim.get("period_label") or "N/A"
+        line = (
+            f"Latest Reported Interim {label} "
+            f"({period_label}, {interim.get('period_end')}): "
+            f"{_format_as_reported_metric_value(metric_name, interim.get('value'))}"
+        )
+        if interim.get("yoy_pct") is not None:
+            line += (
+                f" · YoY {float(interim['yoy_pct']):+.2f}% "
+                f"vs {interim.get('prior_period_end') or 'N/A'}"
+            )
+        line += " · ไม่ใช้ในสูตร Valuation 12 เดือน"
+        out.append(line)
+    return out
+
+
+def _latest_balance_equity(ticker: str) -> tuple[float | None, str | None]:
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT value_usd, period_end_date FROM canonical_financials"
+            " WHERE ticker=? AND statement_type='BS' AND line_item='total_equity'"
+            " AND period_type='I' AND value_usd IS NOT NULL"
+            " ORDER BY period_end_date DESC LIMIT 1",
+            (ticker.upper(),),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None, None
+    return row["value_usd"], row["period_end_date"]
+
+
+def load_data_quality_badges(ticker: str, status_map: dict | None = None) -> list[str]:
+    """Concise UI status/period badges for valuation cards and ratios.
+
+    Company-level DEGRADED is driven by Core TTM only; secondary degraded
+    lines are surfaced separately in the Overview expander.
+    """
+    ticker = ticker.upper()
+    status_map = status_map if status_map is not None else load_metric_status_map(ticker)
+    core_status = classify_core_ttm_status(status_map)
+    badges: list[str] = [f"สถานะหลัก: {core_status.get('status') or 'NA'}"]
+    if str(core_status.get("status") or "").upper() == "DEGRADED":
+        degraded_core = core_status.get("core_degraded") or []
+        period_text = core_status.get("core_period_end") or "N/A"
+        badges.append(
+            f"DEGRADED ({len(degraded_core)} Core TTM @ {period_text})"
+        )
+    core_fy_entries = [
+        entry for name in CORE_TTM_METRICS
+        for entry in [status_map.get(name)]
+        if isinstance(entry, dict)
+        and str(entry.get("ttm_method") or "").upper() == "FY_PROXY"
+    ]
+    if core_fy_entries:
+        periods = sorted({
+            str(e.get("ttm_period_end") or e.get("period_end") or "N/A")
+            for e in core_fy_entries
+        })
+        badges.append("FY_PROXY @ " + ", ".join(periods))
+    conn = get_connection()
+    try:
+        latest_fy_row = conn.execute(
+            "SELECT MAX(fiscal_year) FROM canonical_financials WHERE ticker=?",
+            (ticker,),
+        ).fetchone()
+        latest_fy = latest_fy_row[0] if latest_fy_row else None
+        fallback_row = conn.execute(
+            "SELECT MAX(fiscal_year) FROM canonical_financials"
+            " WHERE ticker=? AND quality_flags LIKE '%FALLBACK_DERIVED%'",
+            (ticker,),
+        ).fetchone()
+        fallback_fy = fallback_row[0] if fallback_row else None
+    finally:
+        conn.close()
+    if fallback_fy is not None and (latest_fy is None or fallback_fy >= latest_fy - 1):
+        badges.append(f"FALLBACK_DERIVED (FY{fallback_fy})")
+    equity, equity_period = _latest_balance_equity(ticker)
+    if equity is not None and float(equity) <= 0:
+        badges.append(
+            f"Negative Equity ({equity_period or 'N/A'}) — ROE/P/B quarantined (N/A)"
+        )
+    return badges
+
+
+def format_data_quality_badge_line(ticker: str) -> str:
+    badges = load_data_quality_badges(ticker)
+    return " · ".join(badges)
+
+
 @st.cache_data(show_spinner=False)
 def load_ticker_badges(ticker: str) -> dict | None:
     conn = get_connection()
@@ -405,6 +680,7 @@ def load_ticker_badges(ticker: str) -> dict | None:
 
         metric = conn.execute(
             "SELECT inputs_json FROM fundamental_metrics WHERE ticker=? AND metric_name='ttm_revenue'"
+            " AND (status IS NULL OR status != 'SUPERSEDED')"
             " ORDER BY computed_at DESC, rowid DESC LIMIT 1",
             (ticker,),
         ).fetchone()
@@ -420,6 +696,11 @@ def load_ticker_badges(ticker: str) -> dict | None:
         sic_description = (
             company["sic_description"] if "sic_description" in company.keys() else None
         )
+        company_name = company["company_name"] if "company_name" in company.keys() else None
+        status_map = load_metric_status_map(ticker)
+        quality_badges = load_data_quality_badges(ticker, status_map=status_map)
+        core_status = classify_core_ttm_status(status_map)
+        equity_value, _equity_period = _latest_balance_equity(ticker)
         return {
             "ticker": company["ticker"],
             "company_name": company["company_name"],
@@ -430,6 +711,7 @@ def load_ticker_badges(ticker: str) -> dict | None:
             "capital_model_label": format_capital_model(
                 company["capital_model"], ticker=company["ticker"],
                 sic_code=sic_code, sic_description=sic_description,
+                company_name=company_name,
             ),
             "sic_code": sic_code,
             "sic_description": sic_description,
@@ -440,6 +722,11 @@ def load_ticker_badges(ticker: str) -> dict | None:
                 if "last_sec_sync_at" in company.keys() else None
             ),
             "quality_flags": flags,
+            "data_quality_badges": quality_badges,
+            "company_primary_status": core_status.get("status"),
+            "core_ttm_status": core_status,
+            "negative_equity": bool(equity_value is not None and float(equity_value) <= 0),
+            "metric_statuses": status_map,
         }
     finally:
         conn.close()
@@ -516,6 +803,7 @@ def load_ttm_label(ticker: str) -> str:
         metric = conn.execute(
             "SELECT inputs_json FROM fundamental_metrics"
             " WHERE ticker=? AND metric_name IN ('ttm_fcf','ttm_revenue')"
+            " AND (status IS NULL OR status != 'SUPERSEDED')"
             " ORDER BY computed_at DESC, rowid DESC LIMIT 1",
             (ticker.upper(),),
         ).fetchone()
@@ -527,6 +815,8 @@ def load_ttm_label(ticker: str) -> str:
                 inputs = {}
         method = inputs.get("ttm_method")
         anchor = inputs.get("ttm_period_end")
+        remark = str(inputs.get("remark") or "").strip()
+        suffix = f" · Remark: {remark}" if remark else ""
         if method == "FY_PROXY":
             period = conn.execute(
                 "SELECT period_end_date FROM canonical_financials"
@@ -535,7 +825,7 @@ def load_ttm_label(ticker: str) -> str:
                 (ticker.upper(),),
             ).fetchone()
             end = anchor or (period["period_end_date"] if period else "N/A")
-            return f"อิงงบรายปีล่าสุด (FY Proxy): {end}"
+            return f"อิงงบรายปีล่าสุด (FY Proxy): {end}{suffix}"
         rows = conn.execute(
             "SELECT period_end_date, fiscal_year, fiscal_period"
             " FROM canonical_financials WHERE ticker=? AND statement_type='IS'"
@@ -546,13 +836,13 @@ def load_ttm_label(ticker: str) -> str:
     finally:
         conn.close()
     if len(rows) < 4:
-        return "อิง Rolling 4Q: N/A"
+        return f"อิง Rolling 4Q: N/A{suffix}"
     ordered = list(reversed(rows))
     labels = [
         f"{row['fiscal_period'] or 'Q?'}/{row['fiscal_year']}"
         for row in ordered
     ]
-    return f"อิง Rolling 4Q: {labels[0]} – {labels[-1]}"
+    return f"อิง Rolling 4Q: {labels[0]} – {labels[-1]}{suffix}"
 
 
 def _filing_sort_key(row: dict) -> tuple:
@@ -631,10 +921,13 @@ def load_statement(ticker: str, statement_type: str, view: str = "annual",
                 " c.duration_days, c.quality_flags, c.unit_basis, c.fiscal_period,"
                 " c.fiscal_year, f.form_type, c.filing_id, c.filed_date,"
                 " COALESCE(f.filed_date, c.filed_date) AS filing_filed_date,"
-                " f.accession_number"
+                " f.accession_number,"
+                " COALESCE(c.source, f.quality_flags) AS source,"
+                " COALESCE(c.status, 'ACTIVE') AS status"
                 " FROM canonical_financials c"
                 " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
-                " WHERE c.ticker=? AND c.statement_type=? AND c.value_usd IS NOT NULL",
+                " WHERE c.ticker=? AND c.statement_type=? AND c.value_usd IS NOT NULL"
+                " AND COALESCE(c.status, 'ACTIVE') != 'SUPERSEDED'",
                 (ticker, statement_type),
             ).fetchall()
         except sqlite3.OperationalError:
@@ -643,7 +936,7 @@ def load_statement(ticker: str, statement_type: str, view: str = "annual",
                 " c.duration_days, c.quality_flags, c.unit_basis, c.fiscal_period,"
                 " c.fiscal_year, f.form_type, NULL AS filing_id,"
                 " NULL AS filed_date, NULL AS filing_filed_date,"
-                " NULL AS accession_number"
+                " NULL AS accession_number, NULL AS source, 'ACTIVE' AS status"
                 " FROM canonical_financials c"
                 " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
                 " WHERE c.ticker=? AND c.statement_type=? AND c.value_usd IS NOT NULL",
@@ -713,6 +1006,12 @@ def load_statement(ticker: str, statement_type: str, view: str = "annual",
             # Quarterly BS view contains true quarterly periods only; do not
             # mix fiscal year-end comparative snapshots into it.
             continue
+        try:
+            source_value = str(row["source"] or "").upper()
+        except Exception:
+            source_value = ""
+        if source_value == "YAHOO_Q" or "YAHOO_Q" in source_value:
+            form = "YAHOO_Q"
         flags = row["quality_flags"] or ""
         period_forms.setdefault(row["period_end_date"], []).append(form)
         if "6K_HTML_UNAUDITED" in flags:
@@ -902,14 +1201,22 @@ def load_statement(ticker: str, statement_type: str, view: str = "annual",
             if key in pivot:
                 chart[items[key]] = pivot[key]
     elif statement_type == "BS":
-        if "cash_and_equivalents" in pivot or "short_term_investments" in pivot:
-            cash = pivot["cash_and_equivalents"] if "cash_and_equivalents" in pivot else 0.0
-            sti = pivot["short_term_investments"] if "short_term_investments" in pivot else 0.0
-            chart["Cash & ST Inv"] = cash + sti
+        if "cash_and_equivalents" in pivot:
+            if "short_term_investments" in pivot:
+                chart["Cash & ST Inv"] = pivot[
+                    ["cash_and_equivalents", "short_term_investments"]
+                ].sum(axis=1, skipna=False)
+            else:
+                chart["Cash & ST Inv"] = pivot["cash_and_equivalents"]
         if "short_term_debt" in pivot or "long_term_debt" in pivot:
-            std = pivot["short_term_debt"] if "short_term_debt" in pivot else 0.0
-            ltd = pivot["long_term_debt"] if "long_term_debt" in pivot else 0.0
-            chart["Total Debt"] = std + ltd
+            if "short_term_debt" in pivot and "long_term_debt" in pivot:
+                chart["Total Debt"] = pivot[
+                    ["short_term_debt", "long_term_debt"]
+                ].sum(axis=1, skipna=False)
+            else:
+                # Partial debt components: keep the column but never coerce a
+                # missing component to 0.0.
+                chart["Total Debt"] = pd.Series(float("nan"), index=pivot.index)
         if "total_equity" in pivot:
             chart["Stockholders' Equity"] = pivot["total_equity"]
     else:
@@ -1122,9 +1429,10 @@ def load_dual_series(ticker: str, statement_type: str, view: str,
             cash = local_value("BS", "cash_and_equivalents", period)
             short_debt = local_value("BS", "short_term_debt", period)
             long_debt = local_value("BS", "long_term_debt", period)
-            debt = None
-            if short_debt is not None or long_debt is not None:
-                debt = (short_debt or 0.0) + (long_debt or 0.0)
+            debt = (
+                short_debt + long_debt
+                if short_debt is not None and long_debt is not None else None
+            )
             equity = local_value("BS", "total_equity", period)
             if equity is None:
                 equity = value("BS", "total_equity", period)
@@ -1133,9 +1441,10 @@ def load_dual_series(ticker: str, statement_type: str, view: str,
             cash_usd = value("BS", "cash_and_equivalents", period)
             short_usd = value("BS", "short_term_debt", period)
             long_usd = value("BS", "long_term_debt", period)
-            debt_usd = None
-            if short_usd is not None or long_usd is not None:
-                debt_usd = (short_usd or 0.0) + (long_usd or 0.0)
+            debt_usd = (
+                short_usd + long_usd
+                if short_usd is not None and long_usd is not None else None
+            )
             cash_usd_values.append(
                 cash_usd / 1_000_000.0 if cash_usd is not None else None
             )
@@ -1481,10 +1790,18 @@ def model_metric_cards(valuation: dict) -> list[tuple[str, str]]:
         return [
             (BDC_CAPITAL_MODEL_LABEL, "P/B & Yield"),
             ("P/B", format_metric(valuation.get("pb_ratio"), "ratio")),
+            ("Net Investment Income (NII)",
+             format_enterprise_value(valuation.get("net_interest_income"))),
+            ("NAV / Share",
+             format_metric(valuation.get("nav_per_share"), "price")),
             ("Dividend Yield (%)",
              format_metric(valuation.get("dividend_yield_pct"), "percent")),
             ("ROE (%)", format_metric(valuation.get("roe_pct"), "percent")),
             ("P/E", format_metric(valuation.get("trailing_pe"), "ratio")),
+            ("Portfolio Gains/Losses",
+             format_enterprise_value(valuation.get("portfolio_gains_losses_ttm"))),
+            ("Leverage (Debt/Equity)",
+             format_metric(valuation.get("bdc_leverage_ratio"), "ratio")),
         ]
     if model in {"bank", "insurance"}:
         cards = [
@@ -1657,6 +1974,20 @@ def ingest_ticker(ticker: str, force_refresh: bool = False) -> tuple[dict, dict]
     """Single-ticker unified refresh: SEC filings then market + dividends."""
     normalized = str(ticker or "").strip().upper()
     stats = pipeline_registry_sec(normalized, force_refresh=force_refresh)
+    if isinstance(stats, dict) and not (
+        os.environ.get("STOCK_APP_SKIP_ADR_SYNC") == "1"
+        or os.environ.get("STOCK_APP_SKIP_YAHOO_SNAPSHOT") == "1"
+    ):
+        try:
+            adr_result = ingestor.auto_sync_adr(
+                normalized, force=bool(force_refresh)
+            )
+            if adr_result and not adr_result.get("skipped"):
+                stats["adr_sync"] = adr_result
+        except Exception as exc:
+            stats["adr_sync"] = {
+                "ok": False, "error": f"{type(exc).__name__}: {exc}",
+            }
     if isinstance(stats, dict):
         gate = str(stats.get("gate") or "").strip().upper()
         deferred = bool(product_summary.ingest_summaries_deferred())
@@ -1718,7 +2049,8 @@ def ingest_ticker(ticker: str, force_refresh: bool = False) -> tuple[dict, dict]
 
 STOCK_ANALYSIS_TAB_LABELS = [
     "Overview", "งบการเงิน", "เจาะลึกรายได้และมาร์จิ้น",
-    "Valuation Engine", "ข่าว", "AI Analysis", "📄 Export PDF",
+    "Valuation Engine", "ข่าว", "AI Analysis",
+    "สถานะข้อมูล", "📄 Export PDF",
 ]
 STOCK_ACTIVE_TAB_KEY = "stock_analysis_active_tab"
 
@@ -1737,6 +2069,89 @@ def invalidate_ticker_caches() -> None:
         cached_ai_preview_context.clear()
     except Exception:
         pass
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_data_health_rows() -> list:
+    """Snapshot Data Health — read-only เหนือ DB + calc_engine (cache 5 นาที)."""
+    from src import data_health
+    return data_health.data_health_rows()
+
+
+def render_data_health_page() -> None:
+    """แท็บ 'สถานะข้อมูล' — audit read-only (ไม่เขียน DB / ไม่แตะสูตร)."""
+    from src import data_health
+
+    st.markdown("### 🩺 สถานะข้อมูล (Data Health)")
+    st.caption(
+        "อ่านอย่างเดียวจาก `data/stock_analysis.db` + `calc_engine` (ค่า live) — "
+        "หน้านี้ไม่มีการเขียน/แก้ไขข้อมูลใด ๆ"
+    )
+    rows = cached_data_health_rows()
+    kpi = data_health.data_health_kpi(rows)
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("ทั้งหมด", kpi["total"])
+    c2.metric("OK", kpi["ok"])
+    c3.metric("ตาม design", kpi["design"])
+    c4.metric("ต้องตรวจสอบ", kpi["check"])
+
+    col_filter, col_search, col_refresh = st.columns([2, 2, 1])
+    with col_filter:
+        category_filter = st.selectbox(
+            "หมวด",
+            ["ทั้งหมด", "ต้องตรวจสอบ", "อาจหลุด Sync", "Tag หาย", "DEGRADED"],
+            key="data_health_filter",
+        )
+    with col_search:
+        search = st.text_input("ค้นหา Ticker / บริษัท", key="data_health_search")
+    with col_refresh:
+        st.write("")
+        if st.button("Refresh", key="data_health_refresh",
+                     help="คำนวณสถานะใหม่จาก DB (ไม่อัปเดตข้อมูล SEC)"):
+            cached_data_health_rows.clear()
+            st.rerun()
+
+    frame = data_health.data_health_frame(rows)
+    if category_filter == "ต้องตรวจสอบ":
+        frame = [r for r in frame if r["หมวด"] in data_health.CHECK_CATEGORIES]
+    elif category_filter == "อาจหลุด Sync":
+        frame = [r for r in frame if r["หมวด"] == data_health.CATEGORY_SYNC]
+    elif category_filter == "Tag หาย":
+        frame = [r for r in frame if r["หมวด"] == data_health.CATEGORY_TAG]
+    elif category_filter == "DEGRADED":
+        frame = [r for r in frame if r["DEGRADED"] != "-"]
+    if search.strip():
+        token = search.strip().upper()
+        frame = [
+            r for r in frame
+            if token in r["Ticker"] or token in str(r["บริษัท"]).upper()
+        ]
+
+    st.dataframe(frame, hide_index=True, use_container_width=True)
+
+    # รายละเอียด + คำสั่งแนะนำ (ไม่มีปุ่ม write/re-ingest ในรอบนี้)
+    detail_options = [
+        r["ticker"] for r in rows
+        if r["category"] in data_health.CHECK_CATEGORIES
+    ]
+    selected = st.selectbox(
+        "ดูรายละเอียด / คำสั่งแนะนำ",
+        ["—"] + detail_options,
+        key="data_health_detail",
+    )
+    if selected and selected != "—":
+        row = next((r for r in rows if r["ticker"] == selected), None)
+        if row is not None:
+            st.markdown(f"**{row['ticker']} — {row['category']}**")
+            st.markdown(row["note"])
+            if row["recommend"] and row["recommend"] != "—":
+                st.code(row["recommend"], language="bash")
+            with st.expander("รายละเอียดเต็ม"):
+                st.json(
+                    {k: v for k, v in row.items() if k != "recommend"},
+                    expanded=False,
+                )
 
 
 def activate_loaded_ticker(ticker: str, state=None) -> str:
@@ -2135,6 +2550,38 @@ def build_stage3_ai_queue(
     return queue, reasons
 
 
+def auto_sync_adr_for_display(ticker: str, session_state=None, force: bool = False) -> dict | None:
+    """Background ADR sync on stock page open (once per session per ticker).
+
+    Skipped in offline UI tests (STOCK_APP_SKIP_YAHOO_SNAPSHOT/ADR_SYNC).
+    """
+    if os.environ.get("STOCK_APP_SKIP_ADR_SYNC") == "1" or os.environ.get(
+        "STOCK_APP_SKIP_YAHOO_SNAPSHOT"
+    ) == "1":
+        return None
+    ticker = str(ticker or "").strip().upper()
+    if not ticker:
+        return None
+    flag = f"_adr_auto_synced_{ticker}"
+    if session_state is not None and not force:
+        try:
+            if session_state.get(flag):
+                return None
+            session_state[flag] = True
+        except Exception:
+            pass
+    try:
+        result = ingestor.auto_sync_adr(ticker, force=bool(force))
+    except Exception as exc:
+        return {"ok": False, "ticker": ticker, "errors": [f"{type(exc).__name__}: {exc}"]}
+    if result.get("updated") or result.get("gate") == "20F_TRIGGER":
+        try:
+            invalidate_ticker_caches()
+        except Exception:
+            pass
+    return result
+
+
 def refresh_all_tickers(
     tickers: list[str], progress_callback=None, process_ai: bool = True,
     db_path=None, record_history: bool = True,
@@ -2297,9 +2744,26 @@ def refresh_all_tickers(
             if not sec_up_to_date and not pipeline_error and isinstance(stats, dict):
                 if stats.get("errors"):
                     sec_ticker_error = True
+            stage2_message = f"Stage 2/3 — SEC: {sec_message}"
+            if not (
+                os.environ.get("STOCK_APP_SKIP_ADR_SYNC") == "1"
+                or os.environ.get("STOCK_APP_SKIP_YAHOO_SNAPSHOT") == "1"
+            ):
+                try:
+                    adr_result = ingestor.auto_sync_adr(
+                        ticker,
+                        force=not sec_up_to_date,
+                        db_path=db_path,
+                    )
+                    if isinstance(stats, dict) and adr_result and adr_result.get("gate"):
+                        stats["adr_sync"] = adr_result
+                    if isinstance(adr_result, dict) and adr_result.get("remark"):
+                        stage2_message += f" · ADR {adr_result.get('gate')} · Remark: {adr_result.get('remark')}"
+                except Exception as exc:
+                    if isinstance(stats, dict):
+                        stats["adr_sync"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             if sec_ticker_error:
                 sec_error_count += 1
-            stage2_message = f"Stage 2/3 — SEC: {sec_message}"
             logs.append(stage2_message)
             _emit_phase1_progress(
                 progress_callback, index, total, ticker, stage2_message
@@ -4962,6 +5426,37 @@ def render_refresh_sec_button() -> None:
     st.rerun()
 
 
+def render_market_overview_company_status() -> None:
+    """Market Overview company status matrix driven by Core TTM only."""
+    st.subheader("สถานะหลักของหุ้น (Core TTM)")
+    st.caption(
+        "สถานะหลักประเมินจาก Core TTM: Revenue / Net Income / Diluted EPS — "
+        "บรรทัดรอง (Operating Income / FCF / ratios) ไม่ทำให้บริษัทติด DEGRADED"
+    )
+    rows: list[dict] = []
+    for company in load_companies():
+        ticker = str(company.get("ticker") or "").strip().upper()
+        if not ticker:
+            continue
+        status_map = load_metric_status_map(ticker)
+        core = classify_core_ttm_status(status_map)
+        core_text = " · ".join(
+            f"{FALLBACK_METRIC_LABELS.get(name, name)}: {info.get('status')}"
+            for name, info in (core.get("core_metrics") or {}).items()
+        )
+        secondary_count = int(core.get("secondary_count") or 0)
+        rows.append({
+            "Ticker": ticker,
+            "สถานะหลัก": core.get("status") or "NA",
+            "Core TTM": core_text,
+            "หมายเหตุบรรทัดรอง": f"{secondary_count} รายการ" if secondary_count else "-",
+        })
+    if not rows:
+        st.info("ยังไม่มีข้อมูลหุ้นในระบบ")
+        return
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+
 def render_market_overview() -> None:
     st.title("Market Overview")
     st.caption("ภาพรวมตลาดล่าสุด · Yahoo Finance ticker strip (cache 1 ชั่วโมง)")
@@ -4971,6 +5466,7 @@ def render_market_overview() -> None:
     latest = load_latest_macro()
     render_sentiment_gauges(latest)
     render_market_heatmap()
+    render_market_overview_company_status()
 
 
 RANKING_SORT_FIELDS = {
@@ -6395,6 +6891,22 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
         valuation = cached_default_valuation(ticker)
     if valuation is None:
         return
+    status_map = load_metric_status_map(ticker)
+    quality_badges = load_data_quality_badges(ticker)
+    negative_equity = any(str(b).startswith("Negative Equity") for b in quality_badges)
+    try:
+        _remark_conn = get_connection()
+        try:
+            adr_ttm_remark = ingestor.ttm_source_remark(_remark_conn, ticker)
+        finally:
+            _remark_conn.close()
+    except Exception:
+        adr_ttm_remark = None
+    if not adr_ttm_remark:
+        for _entry in status_map.values():
+            if _entry.get("remark"):
+                adr_ttm_remark = _entry.get("remark")
+                break
     # ------------------------------------------- Zone 2: multiples/quality
     st.markdown("### ภาพรวมหุ้น (Overview) — Valuation Multiples & Quality Ratios")
 
@@ -6432,7 +6944,80 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
     )
 
     st.markdown("**[SEC EDGAR]**")
-    sec_cards = [
+    st.markdown("**TTM Valuation (12M Rolling)**")
+    st.caption(
+        "ตัวคูณ TTM ใช้เฉพาะงบ 12 เดือนล่าสุดที่ครบจริง (QUARTERS/HALVES) — "
+        "หาก metric เป็น FY_PROXY/DEGRADED จะแสดง N/A; ดู Last Audited FY Reference ด้านล่าง"
+    )
+    if quality_badges:
+        st.caption("Data quality: " + " · ".join(quality_badges))
+    as_reported_lines: list[str] = []
+    for _metric_name, _entry in status_map.items():
+        _as_rec = _entry.get("as_reported") or {}
+        if not _as_rec and (_entry.get("latest_audited_fy") or _entry.get("latest_reported_interim")):
+            _as_rec = {
+                "latest_audited_fy": _entry.get("latest_audited_fy"),
+                "latest_reported_interim": _entry.get("latest_reported_interim"),
+            }
+        for _line in format_as_reported_fallback_lines(_metric_name, _as_rec):
+            if _line not in as_reported_lines:
+                as_reported_lines.append(_line)
+    if as_reported_lines:
+        st.markdown(
+            "**As-Reported Fallback (FY / Interim จาก SQL — ไม่ใช้ในสูตร Valuation 12 เดือน)**"
+        )
+        for _line in as_reported_lines:
+            st.caption(_line)
+    primary_fallback_lines, secondary_fallback_lines = split_fallback_reason_lines(status_map)
+    if primary_fallback_lines:
+        st.warning(
+            "**Fallback Reason (Core TTM):** " + " · ".join(primary_fallback_lines)
+        )
+    if secondary_fallback_lines:
+        with st.expander(
+            f"หมายเหตุบรรทัดข้อมูลย่อย ({len(secondary_fallback_lines)} รายการ)"
+        ):
+            for _line in secondary_fallback_lines:
+                st.caption(_line)
+
+    def _decorate_card(card, metric_name=None):
+        label = card[0]
+        existing_caption = card[3] if len(card) > 3 else None
+        entry = status_map.get(metric_name)
+        status_caption = format_metric_status_badge(entry) if metric_name else ""
+        if negative_equity and label in ("P/B", "ROE (%)"):
+            status_caption = "Negative Equity — quarantined (N/A)"
+        remark_caption = ""
+        if adr_ttm_remark and (
+            metric_name in ("ttm_eps_diluted", "ttm_revenue", "ttm_fcf")
+            or str(label).upper().startswith("TTM")
+        ):
+            remark_caption = f"Remark: {adr_ttm_remark}"
+        as_reported_caption = ""
+        if entry and metric_name in ("ttm_eps_diluted", "ttm_revenue", "ttm_fcf"):
+            _rec = entry.get("as_reported") or {
+                "latest_audited_fy": entry.get("latest_audited_fy"),
+                "latest_reported_interim": entry.get("latest_reported_interim"),
+            }
+            _lines = format_as_reported_fallback_lines(metric_name, _rec)
+            if _lines:
+                as_reported_caption = " / ".join(_lines)
+        caption_text = " · ".join(
+            text for text in (
+                existing_caption, status_caption, remark_caption, as_reported_caption
+            ) if text
+        )
+        if not caption_text:
+            return card
+        custom_help = card[2] if len(card) > 2 else None
+        return (label, card[1], custom_help, caption_text)
+
+    sec_metric_names = (
+        "ttm_eps_diluted", "ev_ebitda", None, "ttm_revenue", "ttm_fcf",
+        "roic", "roe", "debt_to_equity", None, None,
+        "ttm_fcf", "ttm_fcf", "dividend_yield_pct", None,
+    )
+    raw_sec_cards = [
         ("Trailing P/E", format_metric(valuation.get("trailing_pe"), "ratio")),
         ("EV/EBITDA", format_metric(valuation.get("ev_to_ebitda"), "ratio")),
         ("P/B", format_metric(valuation.get("pb_ratio"), "ratio")),
@@ -6447,6 +7032,10 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
         ("FCF Margin (%)", format_metric(valuation.get("fcf_margin_pct"), "percent")),
         ("Dividend Yield (%)", format_metric(valuation.get("dividend_yield_pct"), "percent")),
         ("Enterprise Value", format_enterprise_value(valuation.get("enterprise_value"))),
+    ]
+    sec_cards = [
+        _decorate_card(card, metric_name)
+        for card, metric_name in zip(raw_sec_cards, sec_metric_names)
     ]
     for row_start in range(0, len(sec_cards), 5):
         sec_row_columns = st.columns(5, gap="small")
@@ -6483,19 +7072,103 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
     ]
     _fill_metric_columns(extra_columns, extra_cards)
 
+    _fy_ref = valuation.get("last_audited_fy") or {}
+    _fy_label = _fy_ref.get("fiscal_year_label") or _fy_ref.get("label")
+    if _fy_ref.get("available") and _fy_label:
+        st.markdown(f"**Last Audited FY Reference — {_fy_label}**")
+        st.caption(
+            "อ้างอิงงบปีล่าสุดที่ตรวจสอบแล้ว (Period End "
+            f"{_fy_ref.get('period_end') or 'N/A'}) — แยกจาก TTM Valuation และไม่ใช้ในสูตร TTM 12 เดือน"
+        )
+        _fy_eps = _fy_ref.get("eps_diluted")
+        _fy_cards = [
+            (
+                f"Revenue ({_fy_label})",
+                format_enterprise_value(_fy_ref.get("revenue")),
+                None,
+                f"Period end {_fy_ref.get('period_end') or 'N/A'} · Audited FY",
+            ),
+            (
+                f"Net Income ({_fy_label})",
+                format_enterprise_value(_fy_ref.get("net_income")),
+                None,
+                f"Period end {_fy_ref.get('period_end') or 'N/A'} · Audited FY",
+            ),
+            (
+                f"Diluted EPS ({_fy_label})",
+                f"{float(_fy_eps):,.2f}" if _fy_eps is not None else "N/A",
+                None,
+                f"Period end {_fy_ref.get('period_end') or 'N/A'} · Audited FY",
+            ),
+            (
+                f"FCF ({_fy_label})",
+                format_enterprise_value(_fy_ref.get("fcf")),
+                None,
+                "Audited FY reference — ไม่ใช้ใน TTM Valuation",
+            ),
+            (
+                f"FY P/E ({_fy_label})",
+                format_metric(_fy_ref.get("fy_pe"), "ratio"),
+                None,
+                f"Price / FY EPS · {_fy_label}",
+            ),
+            (
+                f"FY P/S ({_fy_label})",
+                format_metric(_fy_ref.get("fy_ps"), "ratio"),
+                None,
+                f"Market Cap / FY Revenue · {_fy_label}",
+            ),
+            (
+                f"FY P/FCF ({_fy_label})",
+                format_metric(_fy_ref.get("fy_pfcf"), "ratio"),
+                None,
+                f"Market Cap / FY FCF · {_fy_label}",
+            ),
+        ]
+        for _fy_row_start in range(0, len(_fy_cards), 5):
+            _fy_columns = st.columns(5, gap="small")
+            _fill_metric_columns(
+                _fy_columns, _fy_cards[_fy_row_start:_fy_row_start + 5], definitions
+            )
+    else:
+        st.markdown("**Last Audited FY Reference — N/A**")
+        st.caption("ไม่พบข้อมูลงบรายปีล่าสุดใน SQLite — แยกจาก TTM Valuation")
+
     model = valuation.get("capital_model")
     if valuation.get("is_bdc") or is_bdc_company(ticker):
         st.markdown(f"**{BDC_CAPITAL_MODEL_LABEL}**")
     model_cards = model_metric_cards(valuation)
     if model_cards:
-        for row_start in range(0, len(model_cards), 5):
+        model_metric_map = {
+            "Trailing P/E": "ttm_eps_diluted", "P/E": "ttm_eps_diluted",
+            "ROE (%)": "roe", "ROIC (%)": "roic",
+            "D/E Ratio": "debt_to_equity",
+            "Interest Coverage (x)": "interest_coverage",
+            "Net Investment Income (NII)": "net_investment_income",
+            "NAV / Share": "nav_per_share",
+            "Portfolio Gains/Losses": "portfolio_gains_losses",
+            "Leverage (Debt/Equity)": "bdc_leverage_ratio",
+            "FCF Yield (%)": "ttm_fcf",
+        }
+        decorated_model_cards = [
+            _decorate_card(card, model_metric_map.get(card[0]))
+            for card in model_cards
+        ]
+        for row_start in range(0, len(decorated_model_cards), 5):
             model_row_columns = st.columns(5, gap="small")
             _fill_metric_columns(
-                model_row_columns, model_cards[row_start:row_start + 5], definitions
+                model_row_columns,
+                decorated_model_cards[row_start:row_start + 5],
+                definitions,
             )
     if model == "unclassified":
         st.warning("Unclassified: ระงับการให้คะแนนอัตโนมัติ — แสดงเฉพาะตัวเลขดิบจาก SEC")
-    elif valuation.get("dcf_value") is None:
+    elif valuation.get("dcf_value") is None and valuation.get("notes", {}).get("dcf_value") == TTM_FCFF_INCOMPLETE_WARNING:
+        st.info(
+            "DCF TTM (legacy FCF) แสดง N/A เพราะ ttm_fcf เป็น FY_PROXY/DEGRADED — "
+            "ดู Last Audited FY Reference หรือ DCF Adjusted FCFF (TTM / Normalized 3Y)"
+        )
+    elif valuation.get("dcf_value") is None and valuation.get("notes", {}).get("dcf_value") == "MODEL_NOT_MEANINGFUL":
         st.info(f"DCF ถูกปิดสำหรับโมเดล {format_capital_model(model)} ตามเกณฑ์ Capital Model")
 
     with st.container(key="overview_yahoo_section"):
@@ -6578,6 +7251,9 @@ def render_valuation(ticker: str) -> None:
     )
 
     st.subheader("Valuation Engine")
+    valuation_quality_badges = load_data_quality_badges(ticker)
+    if valuation_quality_badges:
+        st.caption("Data quality: " + " · ".join(valuation_quality_badges))
     st.markdown(
         """
         <style>
@@ -6690,7 +7366,14 @@ def render_valuation(ticker: str) -> None:
             "ระบบใช้ EV/EBITDA หรือ Gordon Growth DDM เป็นโมเดลหลัก; "
             "WACC / K_e / K_d / Adjusted FCFF ด้านล่างเป็นข้อมูลอ้างอิงเพื่อการตรวจสอบเท่านั้น"
         )
-    if "FY_PROXY" in warnings or dcf_fair.get("fcf_source") == "FY_PROXY":
+    if TTM_FCFF_INCOMPLETE_WARNING in warnings or dcf_fair.get("ttm_fcff_incomplete"):
+        st.warning(
+            "TTM FCFF ไม่ครบ 12 เดือนล่าสุด (องค์ประกอบ FCFF เป็น FY_PROXY) — "
+            "DCF mode TTM แสดง N/A; ดู Last Audited FY Reference หรือเลือก Normalized 3Y"
+        )
+    elif selected_mode == "ttm" and (
+        "FY_PROXY" in warnings or dcf_fair.get("fcf_source") == "FY_PROXY"
+    ):
         st.warning(
             "ข้อมูล TTM ยังเป็น FY_PROXY (ไม่มีไตรมาสครบ 4 ไตรมาส) — "
             "ผลลัพธ์ DCF ใช้ข้อมูลรายปีเป็น Proxy"
@@ -6701,6 +7384,31 @@ def render_valuation(ticker: str) -> None:
         st.warning("WACC <= Terminal Growth — ไม่สามารถคำนวณ Terminal Value ได้")
     if "MISSING_DATA" in warnings and model != "utility":
         st.warning("Missing Data: ไม่สามารถคำนวณ WACC/ข้อมูลต้นทุนได้ครบ")
+    _fy_ref = valuation.get("last_audited_fy") or {}
+    _fy_label = _fy_ref.get("fiscal_year_label") or _fy_ref.get("label")
+    if _fy_ref.get("available") and _fy_label:
+        st.markdown(f"**Last Audited FY Reference — {_fy_label}**")
+        st.caption(
+            "แยกจาก TTM DCF — ใช้ประกอบเท่านั้น ไม่นำไปคำนวณ TTM (Period End "
+            f"{_fy_ref.get('period_end') or 'N/A'})"
+        )
+        _fy_eps = _fy_ref.get("eps_diluted")
+        _fy_metric_cards = [
+            (f"Revenue ({_fy_label})", format_enterprise_value(_fy_ref.get("revenue"))),
+            (f"Net Income ({_fy_label})", format_enterprise_value(_fy_ref.get("net_income"))),
+            (f"Diluted EPS ({_fy_label})",
+             f"{float(_fy_eps):,.2f}" if _fy_eps is not None else "N/A"),
+            (f"FCF ({_fy_label})", format_enterprise_value(_fy_ref.get("fcf"))),
+            (f"FY P/E ({_fy_label})", format_metric(_fy_ref.get("fy_pe"), "ratio")),
+            (f"FY P/S ({_fy_label})", format_metric(_fy_ref.get("fy_ps"), "ratio")),
+            (f"FY P/FCF ({_fy_label})", format_metric(_fy_ref.get("fy_pfcf"), "ratio")),
+        ]
+        for _fy_row_start in range(0, len(_fy_metric_cards), 5):
+            _fy_columns = st.columns(5, gap="small", vertical_alignment="bottom")
+            for _col, (_label, _value) in zip(
+                _fy_columns, _fy_metric_cards[_fy_row_start:_fy_row_start + 5]
+            ):
+                _col.metric(_label, _value)
     scenarios = dcf_fair.get("scenarios") or []
     scenario_labels = {
         "Bear": "Bear (อนุรักษนิยม)", "Base": "Base (กรณีฐาน)",
@@ -10681,6 +11389,92 @@ def render_news_tab(ticker: str) -> None:
                 )
 
 
+AI_STORED_WARNING_PREFIX = "⚠️ รายงาน AI ที่บันทึกไว้ไม่สมบูรณ์ (INCOMPLETE LEGACY REPORT)"
+
+
+def _stored_ai_context_has_mda(context: str | None) -> bool:
+    """Check stored context_snapshot actually contains usable MD&A prose."""
+    text = str(context or "")
+    if not text.strip():
+        return False
+    marker = None
+    start = -1
+    for candidate in ("### MD&A\n", "### MD&A\r\n", "## MD&A\n", "## MD&A\r\n"):
+        pos = text.find(candidate)
+        if pos >= 0:
+            marker = candidate
+            start = pos + len(candidate)
+            break
+    if marker is None:
+        fallback = text.find("## 4) MD&A")
+        if fallback < 0:
+            return False
+        start = text.find("\n", fallback)
+        if start < 0:
+            return False
+        start += 1
+    end = len(text)
+    for end_marker in ("\n### Risk Factors", "\n## Risk Factors",
+                       "\n### Risk Factors\n"):
+        pos = text.find(end_marker, start)
+        if pos >= 0:
+            end = min(end, pos)
+    section = text[start:end].strip()
+    if not section:
+        return False
+    if ("ไม่พบหัวข้อ MD&A" in section or "ไม่พบเนื้อหา MD&A" in section
+            or section in ("N/A", "-", "ไม่พบ")):
+        return False
+    return True
+
+
+def validate_stored_ai_analysis(record: dict | None) -> dict:
+    """Validate a stored legacy ai_analyses record before display.
+
+    Checks all 1)–10) sections, hardened markdown tables, and whether the
+    stored context snapshot contains real MD&A prose (not a placeholder).
+    """
+    record = record if isinstance(record, dict) else {}
+    markdown = (record.get("analysis_markdown")
+                or record.get("markdown")
+                or record.get("report_markdown") or "")
+    context = (record.get("context_snapshot") or record.get("context") or "")
+    validation = validate_ai_analysis_report(str(markdown))
+    has_mda_context = _stored_ai_context_has_mda(context)
+    issues: list[str] = []
+    missing = validation.get("missing_sections") or []
+    if missing:
+        issues.append(
+            "ขาดหัวข้อ " + ", ".join(f"{num})" for num in missing)
+        )
+    table_issues = validation.get("table_issues") or []
+    if table_issues:
+        first = table_issues[0]
+        issues.append(
+            f"ตาราง Markdown ไม่สมบูรณ์ ({len(table_issues)} จุด "
+            f"เช่นบรรทัด {first.get('line')}: {first.get('reason')})"
+        )
+    if not has_mda_context:
+        issues.append("ไม่มี MD&A context ใน snapshot ที่บันทึกไว้")
+    is_complete = bool(validation.get("is_complete")) and has_mda_context
+    warning = ""
+    if not is_complete:
+        warning = (
+            f"{AI_STORED_WARNING_PREFIX} — " + " | ".join(issues)
+            + " — กรุณาสร้างรายงานใหม่ (Regenerate) ก่อนใช้งาน"
+        )
+    return {
+        "sections_found": validation.get("sections_found") or [],
+        "missing_sections": missing,
+        "table_issues": table_issues,
+        "tables_valid": bool(validation.get("tables_valid")),
+        "has_mda_context": has_mda_context,
+        "issues": issues,
+        "is_complete": is_complete,
+        "warning": warning,
+    }
+
+
 def _latest_ai_card(conn, ticker: str, provider: str, label: str, context: str) -> None:
     latest = get_latest_ai_analysis(conn, ticker, provider)
     if latest is None:
@@ -10691,6 +11485,13 @@ def _latest_ai_card(conn, ticker: str, provider: str, label: str, context: str) 
         f"งวด SEC: {latest.get('filing_period_end') or 'N/A'} · "
         f"{latest.get('created_at')}"
     )
+    stored_validation = validate_stored_ai_analysis(latest)
+    if not stored_validation["is_complete"]:
+        st.warning(stored_validation["warning"])
+        st.caption(
+            "Legacy/incomplete stored report detected — "
+            "please Regenerate the analysis for complete sections, tables and MD&A context."
+        )
     st.markdown(str(latest.get("analysis_markdown") or ""))
     with st.expander(f"Context Prompt — {label}"):
         st.code(context or str(latest.get("context_snapshot") or ""), language="markdown")
@@ -10857,7 +11658,7 @@ def _set_ai_progress(progress_bar, pct, label: str = "",
 def _count_ai_sections(text: str) -> int:
     found = set()
     for match in re.finditer(
-        r"(?m)^\s*(?:#{1,6}\s*)?(?:\*\*)?(10|[1-9])\s*[.)](?:\*\*)?\s+",
+        r"(?m)^(?:#{1,6}[ \t]+)?(?:\*\*)?(10|[1-9])[.)](?:\*\*)?[ \t]+\S",
         text or "",
     ):
         found.add(int(match.group(1)))
@@ -10877,7 +11678,7 @@ def _stream_with_progress(stream, progress_bar, start_pct: float = 60,
             found_sections = {
                 int(match.group(1))
                 for match in re.finditer(
-                    r"(?m)^\s*(?:#{1,6}\s*)?(?:\*\*)?(10|[1-9])\s*[.)](?:\*\*)?\s+",
+                    r"(?m)^(?:#{1,6}[ \t]+)?(?:\*\*)?(10|[1-9])[.)](?:\*\*)?[ \t]+\S",
                     full_text,
                 )
                 if int(match.group(1)) in set(required)
@@ -10920,7 +11721,22 @@ def _render_ai_result_card(result: dict) -> None:
             st.warning(
                 "ผลวิเคราะห์นี้ไม่สมบูรณ์ — ระบบแนบคำเตือนไว้ท้ายข้อความแล้ว"
             )
-        st.markdown(str(result.get("markdown") or ""))
+        stored_validation = None
+        if ("analysis_markdown" in result or "context_snapshot" in result
+                or result.get("is_legacy") or result.get("is_stored")):
+            stored_validation = validate_stored_ai_analysis({
+                "analysis_markdown": result.get("analysis_markdown")
+                or result.get("markdown") or "",
+                "context_snapshot": result.get("context_snapshot")
+                or result.get("context") or "",
+            })
+            if not stored_validation["is_complete"]:
+                st.warning(stored_validation["warning"])
+                st.caption(
+                    "Legacy/incomplete stored report detected — "
+                    "please Regenerate the analysis for complete sections, tables and MD&A context."
+                )
+        st.markdown(str(result.get("markdown") or result.get("analysis_markdown") or ""))
         for exchange in result.get("followups", []) or []:
             st.divider()
             st.markdown(f"**Follow-up:** {exchange.get('question')}")
@@ -11047,6 +11863,32 @@ def render_ai_analysis_tab(ticker: str) -> None:
         except Exception as exc:
             st.info(f"ไม่สามารถสร้าง Context ได้: {type(exc).__name__}: {exc}")
 
+    try:
+        stored_conn = get_connection()
+        try:
+            stored_analyses = list_ai_analyses(stored_conn, ticker)
+        finally:
+            stored_conn.close()
+    except Exception:
+        stored_analyses = []
+    if stored_analyses:
+        with st.expander("🗂️ ผลวิเคราะห์ AI ที่บันทึกไว้ (Stored History)", expanded=False):
+            for stored_record in stored_analyses[:10]:
+                stored_validation = validate_stored_ai_analysis(stored_record)
+                st.markdown(
+                    f"**{str(stored_record.get('provider') or 'N/A')} · "
+                    f"{stored_record.get('model_name') or 'N/A'} · "
+                    f"{stored_record.get('created_at') or 'N/A'}**"
+                )
+                if not stored_validation["is_complete"]:
+                    st.warning(stored_validation["warning"])
+                else:
+                    st.caption(
+                        "✅ ผ่านการตรวจสอบครบ 10 ข้อ / ตาราง Markdown / MD&A context"
+                    )
+                with st.expander("แสดงรายงานที่บันทึกไว้ (Stored Report)", expanded=False):
+                    st.markdown(str(stored_record.get("analysis_markdown") or ""))
+
     workspace_key = f"ai_workspace_{ticker}"
     workspace = st.session_state.get(workspace_key)
     if not isinstance(workspace, dict):
@@ -11102,6 +11944,7 @@ def render_ai_analysis_tab(ticker: str) -> None:
                 "markdown": markdown,
                 "followups": [],
                 "elapsed_seconds": total_sec,
+                "context_snapshot": context,
             }
             workspace[provider_key] = result
             st.session_state[workspace_key] = workspace
@@ -11214,6 +12057,7 @@ def render_ai_analysis_tab(ticker: str) -> None:
                 "is_complete": bool(report.get("is_complete")),
                 "warnings": list(report.get("warnings") or []),
                 "phase_count": int(report.get("phase_count") or 4),
+                "context_snapshot": context,
             }
             workspace[provider_key] = result
             st.session_state[workspace_key] = workspace
@@ -11845,6 +12689,7 @@ def render_stock_analysis() -> None:
         return
 
     ticker = selected
+    auto_sync_adr_for_display(ticker, st.session_state)
     badges = load_ticker_badges(ticker)
     if badges is None:
         st.error("ไม่พบข้อมูลบริษัทใน DB")
@@ -11879,7 +12724,7 @@ def render_stock_analysis() -> None:
         st.rerun()
 
     (tab_overview, tab_financials, tab_revenue, tab_valuation,
-     tab_news, tab_ai, tab_export_pdf) = st.tabs(
+     tab_news, tab_ai, tab_data_health, tab_export_pdf) = st.tabs(
         STOCK_ANALYSIS_TAB_LABELS,
         default="Overview",
         key=STOCK_ACTIVE_TAB_KEY,
@@ -11982,6 +12827,17 @@ def render_stock_analysis() -> None:
         )
         with st.container(key="overview_compact"):
             render_company_identity(ticker, badges["company_name"])
+            _overview_core = badges.get("core_ttm_status") or classify_core_ttm_status(
+                load_metric_status_map(ticker)
+            )
+            _core_detail = " · ".join(
+                f"{FALLBACK_METRIC_LABELS.get(_name, _name)}: {_info.get('status')}"
+                for _name, _info in (_overview_core.get("core_metrics") or {}).items()
+            )
+            st.markdown(
+                f"**สถานะหลัก (Core TTM): {_overview_core.get('status') or 'NA'}**"
+                + (f" — {_core_detail}" if _core_detail else "")
+            )
 
             other_flags = [
                 flag for flag in badges["quality_flags"]
@@ -12062,6 +12918,9 @@ def render_stock_analysis() -> None:
     with tab_ai:
         render_compact_company_identity(ticker, badges["company_name"], badges["capital_model"])
         render_ai_analysis_tab(ticker)
+
+    with tab_data_health:
+        render_data_health_page()
 
     with tab_export_pdf:
         render_compact_company_identity(ticker, badges["company_name"], badges["capital_model"])

@@ -1173,10 +1173,10 @@ def main() -> int:
     finally:
         context_conn.close()
     check("AI context: D&A + company-level EBITDA included",
-          "Company-level EBITDA (USD): 51.59B" in avgo_context
-          and "Depreciation & Amortization (D&A, USD): 8.78B" in avgo_context
-          and "Company-level EBITDA (USD): 15.24B" in nee_context
-          and "Depreciation & Amortization (D&A, USD): 6.58B" in nee_context,
+          "Company-level EBITDA (USD): 51.58B" in avgo_context
+          and "Depreciation & Amortization (D&A, USD): 8.76B" in avgo_context
+          and "Company-level EBITDA (USD): 15.05B" in nee_context
+          and "Depreciation & Amortization (D&A, USD): 6.40B" in nee_context,
           str((avgo_context[:500], nee_context[:500])))
     check("AI context: utility WACC/CapEx read-only context + disabled DCF",
           "WACC (read-only audit): 6.35%" in nee_context
@@ -1225,7 +1225,7 @@ def main() -> int:
     check("AI context: exact Fair Value dollar fields + buy-zone thresholds",
           "DCF Fair Value: 127.60" in avgo_context
           and "Model DCF: 125.55" in avgo_context
-          and "Relative / DDM Fair Value: 122.26" in avgo_context
+          and "Relative / DDM Fair Value: 122.23" in avgo_context
           and "Benjamin Graham Fair Value: 140.95" in avgo_context
           and "Graham Revised: 221.50" in avgo_context
           and "Target Buy Price / Buy Zone thresholds:" in avgo_context

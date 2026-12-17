@@ -23,7 +23,7 @@ DATA_DIR = PROJECT_ROOT / "data"
 DEFAULT_DB_PATH = DATA_DIR / "stock_analysis.db"
 
 # ตรงกับ PRAGMA user_version ในสเปก (§3); bump เมื่อ schema เปลี่ยน
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 # ---------------------------------------------------------------------------
 # DDL — คัดลอกจาก specs/01_Technical_Spec.md §5 (ทุกคอลัมน์ / PK / CHECK / FK)
@@ -117,6 +117,10 @@ CREATE TABLE IF NOT EXISTS canonical_financials (
     ingested_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     accounting_standard TEXT CHECK (accounting_standard IN ('US_GAAP','IFRS')),
     filed_date         TEXT,
+    source             TEXT,                              -- SEC_20F / SEC_10Q / SEC_6K / YAHOO_Q (ADR provenance)
+    status             TEXT NOT NULL DEFAULT 'ACTIVE'
+                       CHECK (status IN ('ACTIVE','SUPERSEDED')),
+    remark             TEXT,                              -- e.g. Yahoo Quarterly / SEC 6-K + Yahoo OCF
     CHECK (
         (statement_type = 'BS' AND period_type = 'I'
             AND period_start_date IS NULL AND duration_days IS NULL)
@@ -136,7 +140,7 @@ CREATE TABLE IF NOT EXISTS fundamental_metrics (
     period_end_date TEXT NOT NULL,
     capital_model   TEXT NOT NULL,
     metric_value    REAL,
-    status          TEXT NOT NULL CHECK (status IN ('OK','NA','DEGRADED')),
+    status          TEXT NOT NULL CHECK (status IN ('OK','NA','DEGRADED','SUPERSEDED')),
     na_reason       TEXT,
     inputs_json     TEXT NOT NULL,
     engine_version  TEXT NOT NULL,
@@ -293,6 +297,17 @@ CREATE TABLE IF NOT EXISTS ai_analyses (
     created_at        TEXT NOT NULL
 );
 
+-- §5.3.1 adr_sync_state — ADR / Foreign Private Issuer incremental sync state
+CREATE TABLE IF NOT EXISTS adr_sync_state (
+    ticker               TEXT NOT NULL PRIMARY KEY,
+    fye_mmdd             TEXT,
+    sec_format_type      TEXT CHECK (sec_format_type IN ('10Q_XBRL','6K_HTML','6K_IMAGE') OR sec_format_type IS NULL),
+    last_20f_accession   TEXT,
+    last_20f_period_end  TEXT,
+    last_sec_check_at    DATETIME,
+    last_yahoo_sync_at   DATETIME
+);
+
 -- §5.7 Indexes (ขั้นต่ำ)
 CREATE INDEX IF NOT EXISTS ix_sec_filings_period ON sec_filings(ticker, period_end_date DESC, period_type);
 CREATE INDEX IF NOT EXISTS ix_cf_series          ON canonical_financials(ticker, statement_type, line_item, period_end_date DESC);
@@ -401,8 +416,39 @@ ACCOUNTING_STANDARD_BY_TICKER = {
 }
 
 
-def accounting_standard_for(ticker: str, security_type: str = "US") -> str:
-    """Resolve the reporting framework without relying on source_taxonomy alone."""
+def infer_accounting_standard_from_taxonomies(taxonomies) -> str | None:
+    """Infer US_GAAP vs IFRS from actual ingested XBRL taxonomy namespaces.
+
+    Returns None when there is no decisive us-gaap vs ifrs-full signal so the
+    caller can fall back to the static registry.
+    """
+    if taxonomies is None:
+        return None
+    counts = {"us-gaap": 0, "ifrs-full": 0}
+    for raw in taxonomies:
+        key = str(raw or "").strip().lower()
+        if key == "ifrs":
+            key = "ifrs-full"
+        if key in counts:
+            counts[key] += 1
+    if counts["ifrs-full"] and not counts["us-gaap"]:
+        return "IFRS"
+    if counts["us-gaap"] and not counts["ifrs-full"]:
+        return "US_GAAP"
+    if counts["ifrs-full"] > counts["us-gaap"]:
+        return "IFRS"
+    if counts["us-gaap"] > counts["ifrs-full"]:
+        return "US_GAAP"
+    return None
+
+
+def accounting_standard_for(
+    ticker: str, security_type: str = "US", taxonomies=None
+) -> str:
+    """Resolve reporting framework: actual taxonomy first, static map fallback."""
+    inferred = infer_accounting_standard_from_taxonomies(taxonomies)
+    if inferred is not None:
+        return inferred
     key = (ticker or "").strip().upper()
     if key in ACCOUNTING_STANDARD_BY_TICKER:
         return ACCOUNTING_STANDARD_BY_TICKER[key]
@@ -595,6 +641,59 @@ def _migrate_frozen_spec_columns(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_adr_columns(conn: sqlite3.Connection) -> None:
+    """Add Round-4 ADR provenance/status columns and backfill existing rows."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS adr_sync_state (
+            ticker               TEXT NOT NULL PRIMARY KEY,
+            fye_mmdd             TEXT,
+            sec_format_type      TEXT CHECK (sec_format_type IN ('10Q_XBRL','6K_HTML','6K_IMAGE') OR sec_format_type IS NULL),
+            last_20f_accession   TEXT,
+            last_20f_period_end  TEXT,
+            last_sec_check_at    DATETIME,
+            last_yahoo_sync_at   DATETIME
+        )
+        """
+    )
+    canonical_cols = {
+        row[1] for row in conn.execute("PRAGMA table_info(canonical_financials)")
+    }
+    if canonical_cols:
+        if "source" not in canonical_cols:
+            conn.execute("ALTER TABLE canonical_financials ADD COLUMN source TEXT")
+        if "status" not in canonical_cols:
+            conn.execute(
+                "ALTER TABLE canonical_financials ADD COLUMN status TEXT NOT NULL"
+                " DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','SUPERSEDED'))"
+            )
+        if "remark" not in canonical_cols:
+            conn.execute("ALTER TABLE canonical_financials ADD COLUMN remark TEXT")
+        # Backfill ADR provenance from the owning filing form. Never overwrite
+        # a source already set by a newer pipeline run.
+        conn.execute(
+            """
+            UPDATE canonical_financials
+            SET source = (
+                SELECT CASE
+                    WHEN UPPER(REPLACE(f.form_type, '/A', '')) IN ('20-F','40-F') THEN 'SEC_20F'
+                    WHEN UPPER(REPLACE(f.form_type, '/A', '')) IN ('10-Q') THEN 'SEC_10Q'
+                    WHEN UPPER(REPLACE(f.form_type, '/A', '')) IN ('6-K') THEN 'SEC_6K'
+                    ELSE NULL
+                END
+                FROM sec_filings f
+                WHERE f.filing_id = canonical_financials.filing_id
+            )
+            WHERE source IS NULL
+              AND ticker IN (SELECT ticker FROM companies WHERE security_type='ADR')
+            """
+        )
+        conn.execute(
+            "UPDATE canonical_financials SET status='ACTIVE'"
+            " WHERE status IS NULL OR status=''"
+        )
+
+
 def _migrate_technical_columns(conn: sqlite3.Connection) -> None:
     """Add Yahoo technical indicator display columns to existing market_daily."""
     market_cols = {row[1] for row in conn.execute("PRAGMA table_info(market_daily)")}
@@ -662,6 +761,60 @@ def _migrate_dividend_columns(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_metric_status_superseded(conn: sqlite3.Connection) -> bool:
+    """H4 (Round 5.0): rebuild fundamental_metrics ให้ status รับ 'SUPERSEDED'
+    (mark แถว metric งวดเก่าแทนการเก็บสองแถว active — กัน TTM ซ้อนสองงวด)."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='fundamental_metrics'"
+    ).fetchone()
+    if row and "'SUPERSEDED'" in (row[0] or ""):
+        return False
+
+    # ปิด implicit transaction ที่อาจค้างจาก ALTER-based migrations ก่อนหน้า
+    # (BEGIN IMMEDIATE ไม่ได้ถ้ามี TX เปิดอยู่ — เกิดกับ DB ที่มีข้อมูลจริง)
+    try:
+        conn.commit()
+    except Exception:
+        pass
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DROP TABLE IF EXISTS fundamental_metrics_new")
+        conn.execute(
+            """
+            CREATE TABLE fundamental_metrics_new (
+                metric_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticker          TEXT NOT NULL REFERENCES companies(ticker) ON DELETE CASCADE,
+                metric_name     TEXT NOT NULL,
+                as_of_date      TEXT NOT NULL,
+                period_end_date TEXT NOT NULL,
+                capital_model   TEXT NOT NULL,
+                metric_value    REAL,
+                status          TEXT NOT NULL CHECK (status IN ('OK','NA','DEGRADED','SUPERSEDED')),
+                na_reason       TEXT,
+                inputs_json     TEXT NOT NULL,
+                engine_version  TEXT NOT NULL,
+                computed_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                UNIQUE (ticker, metric_name, as_of_date, period_end_date, engine_version)
+            )
+            """
+        )
+        conn.execute("INSERT INTO fundamental_metrics_new SELECT * FROM fundamental_metrics")
+        conn.execute("DROP TABLE fundamental_metrics")
+        conn.execute("ALTER TABLE fundamental_metrics_new RENAME TO fundamental_metrics")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_metrics_asof "
+            "ON fundamental_metrics(ticker, as_of_date DESC)"
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+    return True
+
+
 def init_db(db_path: str | Path | None = None) -> Path:
     """สร้าง schema (12 ตาราง) ถ้ายังไม่มี แล้วคืน path ของไฟล์ DB
 
@@ -676,8 +829,10 @@ def init_db(db_path: str | Path | None = None) -> Path:
         _migrate_revenue_segments_timing_constraint(conn)
         _migrate_showcase_source_columns(conn)
         _migrate_frozen_spec_columns(conn)
+        _migrate_adr_columns(conn)
         _migrate_dividend_columns(conn)
         _migrate_technical_columns(conn)
+        _migrate_metric_status_superseded(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
     finally:

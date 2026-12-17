@@ -100,8 +100,8 @@ def main() -> int:
     finally:
         conn.close()
     print(f"schema contract (ingestor ↔ SQLite): {counts}")
-    check("schema: 6 ตาราง / จำนวนคอลัมน์ตรงสเปก (23/17/26/12/30/6)",
-          counts == {"companies": 23, "sec_filings": 17, "canonical_financials": 26,
+    check("schema: 6 ตาราง / จำนวนคอลัมน์ตรงสเปก (23/17/29/12/30/6)",
+          counts == {"companies": 23, "sec_filings": 17, "canonical_financials": 29,
                      "fundamental_metrics": 12, "market_daily": 30, "macro_rates": 6},
           str(counts))
 
@@ -268,6 +268,10 @@ def main() -> int:
               and metric_rows["JPM"]["ttm_fcf"][2] == "MODEL_NOT_MEANINGFUL")
         check("JPM: roe = OK", metric_rows["JPM"]["roe"][1] == "OK")
         check("TSM: 3Y EPS CAGR คำนวณได้", metric_rows["TSM"]["eps_cagr_3y"][1] == "OK")
+        # Round 5.1 (Step 1): parity รันเฉพาะ registry pipeline (ไม่รัน ADR sync)
+        # → หลัง reset TSM ไม่มีแถว Q เลย → FY_PROXY เป็นค่าที่ถูกต้องใน scope นี้;
+        # ADR sync (แยกขั้นตอน) จะ backfill quarters จาก Yahoo และคืน QUARTERS
+        # ภายหลัง — อย่าแก้ pin นี้ให้เป็น QUARTERS
         check("TSM: ttm_method = FY_PROXY", run1["TSM"].get("ttm_method") == "FY_PROXY")
         check("GFS: ROE คำนวณได้ (OK/DEGRADED จาก FY proxy)",
               metric_rows["GFS"]["roe"][0] is not None

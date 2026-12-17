@@ -74,7 +74,7 @@
 | Precision | REAL (double, ~15–16 หลัก) เพียงพอต่อมูลค่าถึง 1e12; ปัดเศษเฉพาะตอนแสดงผล |
 | Idempotency | ทุก write เป็น UPSERT ด้วย natural key (§5.8) |
 | Transaction | TX-A งบ SEC = 1 filing ต่อ 1 transaction (atomic) · TX-B market · TX-C macro · TX-D metric snapshot |
-| Schema version | `PRAGMA user_version = 12` / `SCHEMA_VERSION = 12` + `src/database.py::SCHEMA_SQL` เป็น source of truth |
+| Schema version | `PRAGMA user_version = 13` / `SCHEMA_VERSION = 13` + `src/database.py::SCHEMA_SQL` เป็น source of truth |
 
 ---
 
@@ -262,6 +262,10 @@ CREATE TABLE canonical_financials (
     ingested_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     accounting_standard TEXT CHECK (accounting_standard IN ('US_GAAP','IFRS')),
     filed_date         TEXT,                              -- provenance: sec_filings.filed_date
+    source             TEXT,                              -- SEC_20F / SEC_10Q / SEC_6K / YAHOO_Q (ADR provenance)
+    status             TEXT NOT NULL DEFAULT 'ACTIVE'
+                       CHECK (status IN ('ACTIVE','SUPERSEDED')),
+    remark             TEXT,                              -- Yahoo Quarterly / SEC 6-K + Yahoo OCF
     CHECK (
         (statement_type = 'BS' AND period_type = 'I'
             AND period_start_date IS NULL AND duration_days IS NULL)
@@ -270,6 +274,16 @@ CREATE TABLE canonical_financials (
             AND period_start_date IS NOT NULL AND duration_days IS NOT NULL)
     ),
     UNIQUE (ticker, statement_type, line_item, period_type, period_end_date)
+);
+
+CREATE TABLE adr_sync_state (
+    ticker               TEXT NOT NULL PRIMARY KEY,
+    fye_mmdd             TEXT,
+    sec_format_type      TEXT CHECK (sec_format_type IN ('10Q_XBRL','6K_HTML','6K_IMAGE') OR sec_format_type IS NULL),
+    last_20f_accession   TEXT,
+    last_20f_period_end  TEXT,
+    last_sec_check_at    DATETIME,
+    last_yahoo_sync_at   DATETIME
 );
 ```
 
@@ -291,7 +305,7 @@ CREATE TABLE fundamental_metrics (
     period_end_date TEXT NOT NULL,        -- งวดการเงินที่ใช้ anchor (TTM window end)
     capital_model   TEXT NOT NULL,
     metric_value    REAL,
-    status          TEXT NOT NULL CHECK (status IN ('OK','NA','DEGRADED')),
+    status          TEXT NOT NULL CHECK (status IN ('OK','NA','DEGRADED','SUPERSEDED')),
     na_reason       TEXT,                 -- NULL เมื่อ OK
     inputs_json     TEXT NOT NULL,        -- {"price":..,"eps_ttm":..,"rf":..,"params":{...},"sources":{...}}
     engine_version  TEXT NOT NULL,        -- bump เมื่อสูตรเปลี่ยน
@@ -971,3 +985,5 @@ Fixture ขั้นต่ำ: 1) บริษัท US calendar FY (เช่�
 | 0.33.0 | 2026-12-14 | Frozen Spec v1.0 ingestion/canonical: interest_paid, intangible_capex, lease liabilities, IFRS interest-income tags, accounting_standard + filed_date (schema v10) |
 
 | 1.1.0 | 2026-12-14 | v1.1 / v0.33.0: synced spec with schema v12 (13 tables: dividend_history, macro_ohlc, ticker_assumptions, revenue_segments, product_showcase, segment_kpis, ai_analyses + technical indicator columns); ERD summary updated; raw SEC filings streamed on-demand (no data/raw persistence); BDC / Specialty Finance labeling |
+
+| 1.2.0 | 2026-12-17 | v1.2 / Round 5.0 (schema v13): fundamental_metrics.status CHECK รับ 'SUPERSEDED' (rebuild migration) — mark แถว metric งวดเก่าแทนการเก็บสองงวด active (กัน TTM ซ้อน); C1 FX window เฉลี่ยเฉพาะ [start..end] + FX_PARENT_WINDOW fallback; H3 network นอก BEGIN IMMEDIATE; H2 bank/BDC/reit ไม่ได้ FCFF DCF |

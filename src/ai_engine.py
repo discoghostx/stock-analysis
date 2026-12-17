@@ -110,7 +110,7 @@ AI_ANALYSIS_PHASE_SPECS = (
     },
 )
 AI_ANALYSIS_SECTION_HEADING_RE = re.compile(
-    r"(?m)^\s*(?:#{1,6}\s*)?(?:\*\*)?(10|[1-9])\s*[.)](?:\*\*)?\s+"
+    r"(?m)^(?:#{1,6}[ \t]+)?(?:\*\*)?(10|[1-9])[.)](?:\*\*)?[ \t]+\S"
 )
 AI_ANALYSIS_INCOMPLETE_PREFIX = "⚠️ คำตอบไม่สมบูรณ์ (INCOMPLETE)"
 
@@ -780,43 +780,123 @@ def _has_required_sections(text: str, sections) -> bool:
 
 
 def validate_markdown_tables(text: str) -> list[dict[str, Any]]:
-    """Return issues for markdown tables that are unclosed or end mid-row."""
+    """Return issues for markdown tables that are broken or truncated.
+
+    Detects missing closing pipes, truncated rows (fewer cells than the
+    header), extra/column mismatches, missing or malformed separator rows,
+    and cut-off trailing/empty cells.
+    """
     lines = str(text or "").splitlines()
     blocks: list[list[tuple[int, str]]] = []
     current: list[tuple[int, str]] = []
     for line_no, raw in enumerate(lines, start=1):
-        if raw.strip().startswith("|"):
-            current.append((line_no, raw.strip()))
+        stripped = raw.strip()
+        if stripped.startswith("|"):
+            current.append((line_no, stripped))
         elif current:
             blocks.append(current)
             current = []
     if current:
         blocks.append(current)
 
+    # (separator validation below handles alignment colons)
+
+    def _is_separator_row(row: str) -> bool:
+        if not row.startswith("|"):
+            return False
+        inner = row.strip("|").strip()
+        if not inner or "-" not in inner:
+            return False
+        cells = [cell.strip() for cell in inner.split("|")]
+        return bool(cells) and all(
+            cell and re.fullmatch(r":?-{1,}:?", cell) for cell in cells
+        )
+
     issues: list[dict[str, Any]] = []
     for block in blocks:
+        if not block:
+            continue
+        header_line_no, header_row = block[0]
         header_cells = (
-            block[0][1][1:-1].split("|")
-            if block[0][1].startswith("|") and block[0][1].endswith("|")
+            header_row[1:-1].split("|")
+            if header_row.startswith("|") and header_row.endswith("|")
             else None
         )
-        for line_no, row in block:
+        if len(block) == 1:
+            issues.append({
+                "line": header_line_no,
+                "reason": "truncated_table",
+                "text": header_row[:220],
+            })
+            continue
+        second_line_no, second_row = block[1]
+        if not _is_separator_row(second_row):
+            issues.append({
+                "line": second_line_no,
+                "reason": "missing_separator",
+                "text": second_row[:220],
+            })
+        elif header_cells is not None:
+            separator_cells = second_row[1:-1].split("|")
+            if len(separator_cells) != len(header_cells):
+                issues.append({
+                    "line": second_line_no,
+                    "reason": "separator_column_mismatch",
+                    "expected_columns": len(header_cells),
+                    "actual_columns": len(separator_cells),
+                    "text": second_row[:220],
+                })
+        for index, (line_no, row) in enumerate(block):
+            if index == 1 and _is_separator_row(row):
+                continue
             if not row.startswith("|") or not row.endswith("|"):
                 issues.append({
                     "line": line_no,
                     "reason": "row_not_closed",
                     "text": row[:220],
                 })
-                continue
-            cells = row[1:-1].split("|")
-            if header_cells is not None and len(cells) != len(header_cells):
+                if not row.startswith("|"):
+                    continue
+                row_for_cells = row + "|"
+            else:
+                row_for_cells = row
+            cells = row_for_cells[1:-1].split("|")
+            stripped_cells = [cell.strip() for cell in cells]
+            if not stripped_cells or all(not cell for cell in stripped_cells):
                 issues.append({
                     "line": line_no,
-                    "reason": "column_count_mismatch",
+                    "reason": "empty_row",
+                    "text": row[:220],
+                })
+                continue
+            if header_cells is not None and len(cells) != len(header_cells):
+                reason = ("truncated_row" if len(cells) < len(header_cells)
+                          else "column_count_mismatch")
+                issues.append({
+                    "line": line_no,
+                    "reason": reason,
                     "expected_columns": len(header_cells),
                     "actual_columns": len(cells),
                     "text": row[:220],
                 })
+            # Cut-off cell detection: trailing empty cell / unclosed emphasis.
+            if index >= 2:
+                if stripped_cells and stripped_cells[-1] == "":
+                    issues.append({
+                        "line": line_no,
+                        "reason": "cut_off_cell",
+                        "cell": len(stripped_cells),
+                        "text": row[:220],
+                    })
+                for cell_index, cell in enumerate(stripped_cells, start=1):
+                    if cell.count("**") % 2 == 1 or cell.count("`") % 2 == 1:
+                        issues.append({
+                            "line": line_no,
+                            "reason": "cut_off_cell",
+                            "cell": cell_index,
+                            "text": row[:220],
+                        })
+                        break
     return issues
 
 

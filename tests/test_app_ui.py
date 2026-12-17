@@ -335,9 +335,11 @@ def main() -> int:
           app.load_ttm_label("AVGO").startswith("อิง Rolling 4Q: Q")
           and "–" in app.load_ttm_label("AVGO"),
           app.load_ttm_label("AVGO"))
-    check("TTM label: FY_PROXY (TSM/ASML/NOK)",
-          app.load_ttm_label("TSM").startswith("อิงงบรายปีล่าสุด (FY Proxy):")
-          and app.load_ttm_label("ASML").startswith("อิงงบรายปีล่าสุด (FY Proxy):")
+    check("TTM label: Rolling 4Q (TSM/ASML) / FY_PROXY (NOK)",
+          app.load_ttm_label("TSM").startswith("อิง Rolling 4Q: Q4/2025 – Q3/2026")
+          and "Remark: SEC 6-K + Yahoo OCF" in app.load_ttm_label("TSM")
+          and app.load_ttm_label("ASML").startswith("อิง Rolling 4Q: Q4/2025 – Q3/2026")
+          and "Remark: Yahoo Quarterly" in app.load_ttm_label("ASML")
           and app.load_ttm_label("NOK").startswith("อิงงบรายปีล่าสุด (FY Proxy):"),
           str({t: app.load_ttm_label(t) for t in ("TSM", "ASML", "NOK")}))
 
@@ -3918,12 +3920,13 @@ def main() -> int:
         top_level_tabs = [
             label for label in all_tab_labels if label not in financial_submenus
         ]
-        check("render Stock Analysis: 6 tabs + 4 financial sub-menus + AI sub-tabs + Export PDF",
+        check("render Stock Analysis: 7 tabs + 4 financial sub-menus + AI sub-tabs + Export PDF",
               top_level_tabs[:6] ==
               ["Overview", "งบการเงิน", "เจาะลึกรายได้และมาร์จิ้น",
                "Valuation Engine", "ข่าว", "AI Analysis"]
               and "🖥️ Local AI" in all_tab_labels
               and "☁️ DeepSeek API" in all_tab_labels
+              and "สถานะข้อมูล" in all_tab_labels
               and "📄 Export PDF" in all_tab_labels,
               str(all_tab_labels))
         check("งบการเงิน: 4 sub-menus exact order (IS, BS, CF, Dividends+Buybacks vs FCF)",
@@ -4862,9 +4865,9 @@ def main() -> int:
                   and "x" in str(item.value) for item in at.caption),
               str([item.value for item in at.caption][:12]))
         check("Valuation: EV/EBITDA reference EBITDA + D&A USD",
-              any("Company-level EBITDA (USD): $51.59B" in value
+              any("Company-level EBITDA (USD): $51.58B" in value
                   for value in caption_values)
-              and any("D&A (depreciation_amortization, USD): $8.78B" in value
+              and any("D&A (depreciation_amortization, USD): $8.76B" in value
                       for value in caption_values)
               and not any("Segment Adjusted EBITDA" in value
                           for value in caption_values),
@@ -5334,9 +5337,9 @@ def main() -> int:
         check("Stock Analysis: มีหมายเหตุ 6-K* ใต้ quarterly",
               any("6-K*" in item.value and "สอบบัญชี" in item.value for item in at.info),
               str([item.value for item in at.info]))
-        check("Stock Analysis: แสดงสถานะข้อมูล FY_PROXY เป็นภาษาไทย",
-              any("สถานะข้อมูล" in item.value for item in at.caption),
-              str([item.value for item in at.caption][:5]))
+        check("Stock Analysis: แสดง Remark ของ TTM บนหน้า TSM",
+              any("Remark: SEC 6-K + Yahoo OCF" in item.value for item in at.caption),
+              str([item.value for item in at.caption][:8]))
         check("Stock Analysis: ไม่มีป้าย Quality flags FY_PROXY_TTM",
               not any("FY_PROXY_TTM" in item.value for item in at.warning),
               str([item.value for item in at.warning]))

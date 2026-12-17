@@ -49,7 +49,7 @@ from src.database import (  # noqa: E402
 )
 
 SPEC_PATH = ROOT / "specs" / "01_Technical_Spec.md"
-EXPECTED_TABLE_COUNT = 13
+EXPECTED_TABLE_COUNT = 14
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")

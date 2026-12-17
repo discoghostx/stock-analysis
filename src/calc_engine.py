@@ -20,19 +20,25 @@ import math
 import os
 import re
 import sqlite3
+import types
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Sequence
 
+import calendar
 import pandas as pd
 
 from src.database import DEFAULT_DB_PATH, get_connection
 from src.canonical import (
     convert_amount_usd,
+    filter_segment_aggregate_rows,
+    fy_proxy_within_horizon,
     geography_member_level,
     is_non_operating_segment_name,
     normalize_geography_member,
+    TTM_FY_SCALE_MIN,
+    TTM_FY_SCALE_MAX,
 )
 
 ERP_DEFAULT = 0.05
@@ -66,6 +72,7 @@ CAPITAL_MODEL_LABELS = {
     "asset_light": "Asset Light",
     "asset_heavy": "Asset Heavy",
     "bank": "Bank",
+    "bdc": "BDC / Specialty Finance",
     "reit": "REIT",
     "utility": "Utility",
     "insurance": "Insurance",
@@ -76,26 +83,89 @@ BDC_TICKERS = frozenset({"ARCC", "MAIN", "OBDC"})
 BDC_SIC_CODES = frozenset({"6199", "6726"})
 BDC_CAPITAL_MODEL_LABEL = "BDC / Specialty Finance (Justified P/B & Yield)"
 
+# Round 4.6 — transparent as-reported fallback & lag tagging.
+FY_PROXY_LAG_TAG = "ตัวเลขยังไม่อัปเดตงวดระหว่างปี"
+AS_REPORTED_METRIC_SPECS = {
+    "ttm_eps_diluted": ("IS", "eps_diluted", "per_share"),
+    "ttm_revenue": ("IS", "revenue", "currency_amount"),
+    "ttm_net_income": ("IS", "net_income", "currency_amount"),
+    "ttm_operating_income": ("IS", "operating_income", "currency_amount"),
+    "ttm_fcf": ("CF", "fcf", "currency_amount"),
+}
+AS_REPORTED_METRIC_LABELS = {
+    "ttm_eps_diluted": "Diluted EPS",
+    "ttm_revenue": "Revenue",
+    "ttm_net_income": "Net Income",
+    "ttm_operating_income": "Operating Income",
+    "ttm_fcf": "Free Cash Flow",
+}
+_PERIOD_LENGTH_LABELS = {"Q": "3M", "H": "6M", "9M": "9M"}
+
+# Round 4.6b — concise human-readable fallback reasons for TTM 12M failures.
+FALLBACK_REASON_ADVICE = (
+    "แนะนำดู Audited FY ล่าสุด (ตัวเลขยังไม่อัปเดตงวดระหว่างปี) "
+    "หรือ Operating Income ประกอบ"
+)
+FALLBACK_REASON_SCALE = "ไม่ผ่านเกณฑ์สเกลตัวเลขเทียบงบปี (0.2x–5.0x)"
+FALLBACK_REASON_HALVES = "ไม่เปิดเผยรายไตรมาส (บริษัทรายงานเฉพาะ 6M/FY)"
+# Round 4.7 — strict temporal consistency for TTM valuation.
+TTM_INCOMPLETE_REASON = "TTM_INCOMPLETE_USE_LAST_AUDITED_FY"
+TTM_FCFF_INCOMPLETE_WARNING = "TTM_FCFF_INCOMPLETE"
+# Round 4.6c — company primary status is driven only by core TTM metrics;
+# secondary TTM/ratio lines are reported separately and never brand the company.
+CORE_TTM_METRICS = ("ttm_revenue", "ttm_net_income", "ttm_eps_diluted")
+SECONDARY_TTM_METRICS = ("ttm_operating_income", "ttm_fcf")
+FALLBACK_METRIC_LABELS = {
+    **AS_REPORTED_METRIC_LABELS,
+    "roe": "ROE",
+    "roic": "ROIC",
+    "gross_margin": "Gross Margin",
+    "operating_margin": "Operating Margin",
+    "net_margin": "Net Margin",
+    "interest_coverage": "Interest Coverage",
+    "debt_to_equity": "Debt to Equity",
+    "eps_cagr_3y": "EPS CAGR 3Y",
+    "revenue_cagr_3y": "Revenue CAGR 3Y",
+}
+
 
 def is_bdc_company(ticker: str | None = None, sic_code: str | None = None,
-                   sic_description: str | None = None) -> bool:
+                   sic_description: str | None = None,
+                   company_name: str | None = None) -> bool:
     """Detect Business Development Companies (BDC / specialty finance)."""
     ticker_text = str(ticker or "").strip().upper()
     if ticker_text in BDC_TICKERS:
         return True
     if str(sic_code or "").strip() in BDC_SIC_CODES:
         return True
-    description = str(sic_description or "").strip().lower()
+    description = f"{sic_description or ''} {company_name or ''}".strip().lower()
     return any(token in description for token in
-               ("business development", "bdc", "specialty finance"))
+               ("business development", "bdc", "specialty finance",
+                "capital corp", "investment corp"))
+
+
+def _is_bdc_canonical_profile(conn, ticker: str) -> bool:
+    """Rule-based BDC profile from canonical statements (no ticker branches)."""
+    rows = conn.execute(
+        "SELECT DISTINCT line_item FROM canonical_financials"
+        " WHERE ticker=? AND value_usd IS NOT NULL",
+        (ticker.upper(),),
+    ).fetchall()
+    items = {str(row[0]) for row in rows if row and row[0]}
+    investment = {"interest_income", "dividend_income", "pik_interest",
+                  "portfolio_gains_losses"}
+    industrial = {"revenue", "gross_profit", "operating_income", "cost_of_revenue"}
+    return bool(items & investment) and not bool(items & industrial)
 
 
 def format_capital_model(model_key: str | None, ticker: str | None = None,
                          sic_code: str | None = None,
-                         sic_description: str | None = None) -> str:
+                         sic_description: str | None = None,
+                         company_name: str | None = None) -> str:
     """Human-readable Capital Model label for the UI; raw keys stay unchanged."""
     if is_bdc_company(ticker=ticker, sic_code=sic_code,
-                      sic_description=sic_description):
+                      sic_description=sic_description,
+                      company_name=company_name):
         return BDC_CAPITAL_MODEL_LABEL
     if model_key is None or str(model_key).strip() == "":
         return "N/A"
@@ -259,6 +329,18 @@ class StockValuation:
     notes: dict[str, str] = field(default_factory=dict)
     is_bdc: bool = False
     capital_model_label: str | None = None
+    nav_per_share: float | None = None
+    portfolio_gains_losses_ttm: float | None = None
+    distribution_yield_pct: float | None = None
+    bdc_leverage_ratio: float | None = None
+    debt_component_flags: list[str] = field(default_factory=list)
+    cash_missing: bool = False
+    ttm_remark: str | None = None
+    as_reported_fallback: dict = field(default_factory=dict)
+    fallback_reasons: dict = field(default_factory=dict)
+    last_audited_fy: dict = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+    na_reasons: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -951,6 +1033,24 @@ def _adjusted_fcff_parts(conn, ticker: str, mode: str, tax: dict,
         flags.append(paid_source)
     if received_source not in ("interest_income_ocf", "interest_income_missing_zero"):
         flags.append(received_source)
+    component_methods = {
+        "ocf": ocf.get("method"),
+        "capex": capex.get("method"),
+        "intangible_capex": intangible.get("method") if intangible else None,
+        "stock_based_comp": sbc.get("method") if sbc else None,
+        "interest_paid": paid.get("method") if paid else None,
+        "interest_income": received.get("method") if received else None,
+        "interest_expense": interest_expense.get("method") if interest_expense else None,
+    }
+    # Required FCFF base components must be a real rolling 12M (QUARTERS).
+    # Optional normalization adjustments may legitimately be zero/missing.
+    ttm_fcff_incomplete = bool(
+        mode == "ttm"
+        and (
+            component_methods.get("ocf") == "FY_PROXY"
+            or component_methods.get("capex") == "FY_PROXY"
+        )
+    )
     return {
         "fcff": fcff,
         "ocf": _f(ocf.get("value_usd")),
@@ -968,6 +1068,8 @@ def _adjusted_fcff_parts(conn, ticker: str, mode: str, tax: dict,
         "fx_fcf": _f(ocf.get("fx_to_usd")),
         "fx_balance": _f(paid.get("fx_to_usd")) if paid else None,
         "fcf_method": ocf.get("method"),
+        "component_methods": component_methods,
+        "ttm_fcff_incomplete": ttm_fcff_incomplete,
         "flags": list(dict.fromkeys(flags)),
     }
 
@@ -1044,7 +1146,7 @@ def _normalized_adjusted_fcff(conn, ticker: str, tax: dict, years: int = 3) -> d
 
 def _latest_bs_meta(conn, ticker: str, line_item: str, offset: int = 0) -> dict | None:
     row = conn.execute(
-        "SELECT value_usd, source_tag, fx_to_usd, period_end_date"
+        "SELECT value_usd, source_tag, source_taxonomy, fx_to_usd, period_end_date"
         " FROM canonical_financials WHERE ticker=? AND statement_type='BS'"
         " AND line_item=? AND period_type='I' AND value_usd IS NOT NULL"
         " ORDER BY period_end_date DESC LIMIT 1 OFFSET ?",
@@ -1055,9 +1157,83 @@ def _latest_bs_meta(conn, ticker: str, line_item: str, offset: int = 0) -> dict 
     return {
         "value_usd": _f(row["value_usd"]),
         "source_tag": row["source_tag"],
+        "source_taxonomy": row["source_taxonomy"] if "source_taxonomy" in row.keys() else None,
         "fx_to_usd": _f(row["fx_to_usd"]),
         "period_end_date": row["period_end_date"],
     }
+
+
+def _net_debt_cash_meta(conn, ticker: str, company=None) -> tuple[dict | None, str | None]:
+    """Cash component สำหรับ net-debt (Round 5.2, อนุมัติ 2026-12-17)
+
+    หลัก: BS ``cash_and_equivalents``. ธนาคารหลายรายติดป้าย cash บนงบดุลด้วย
+    tag เฉพาะของตัวเอง (custom taxonomy) ซึ่ง canonical layer ไม่รับเข้า
+    (เช่น MUFG ใช้ ``mufg:CashAndDueFromBanksIncludingSpecificRestrictedCash``)
+    หรือไม่ติดป้าย cash มาตรฐานเลย (เช่น JPM ใช้ ``CashAndDueFromBanks``
+    ที่ไม่อยู่ใน mapping) — แถว BS จึงหาย/ค้างเก่า
+
+    Fallback (เฉพาะ bank archetype): ใช้ยอดปลายงวดจากงบกระแสเงินสด
+    ``ending_cash`` (ASU 2016-18 combined cash — รวม restricted cash/RCE)
+    ซึ่งเป็นตัวเลข cash มาตรฐานและครบถ้วนที่สุดของธนาคาร
+
+    Returns (meta, flag) — flag ไม่เป็น None เมื่อ fallback ทำงานจริงเท่านั้น
+    ผู้เรียกต้อง surface flag ให้ consumer รู้ว่าเลขนี้มี restricted cash ปน
+    และที่มาคือ CashFlowStatement
+    """
+    cash_meta = _latest_bs_meta(conn, ticker, "cash_and_equivalents")
+    capital_model = str(company["capital_model"] or "") if company is not None else ""
+    if normalize_capital_model(capital_model) != "bank":
+        return cash_meta, None
+    stale = cash_meta is None
+    if cash_meta is not None:
+        cash_d = _ar_as_date(cash_meta["period_end_date"])
+        row = conn.execute(
+            "SELECT MAX(period_end_date) AS d FROM canonical_financials"
+            " WHERE ticker=? AND statement_type='BS' AND period_type='I'"
+            " AND value_usd IS NOT NULL",
+            (ticker.upper(),),
+        ).fetchone()
+        latest_bs_d = _ar_as_date(row["d"]) if row is not None else None
+        stale = (
+            cash_d is None or latest_bs_d is None
+            or (latest_bs_d - cash_d).days > 365
+        )
+    if not stale:
+        return cash_meta, None
+    row = conn.execute(
+        "SELECT value_usd, source_tag, source_taxonomy, fx_to_usd, period_end_date"
+        " FROM canonical_financials WHERE ticker=? AND statement_type='CF'"
+        " AND line_item='ending_cash' AND value_usd IS NOT NULL"
+        " ORDER BY period_end_date DESC, (period_type='Y') DESC LIMIT 1",
+        (ticker.upper(),),
+    ).fetchone()
+    if row is None:
+        return cash_meta, None
+    meta = {
+        "value_usd": _f(row["value_usd"]),
+        "source_tag": row["source_tag"],
+        "source_taxonomy": row["source_taxonomy"] if "source_taxonomy" in row.keys() else None,
+        "fx_to_usd": _f(row["fx_to_usd"]),
+        "period_end_date": row["period_end_date"],
+    }
+    return meta, "CASH_FROM_CF_ENDING_CASH_INCL_RESTRICTED"
+
+
+def _sum_debt_components(
+    short_debt: float | None, long_debt: float | None
+) -> tuple[float | None, list[str]]:
+    """Combine ST + LT debt without coercing a missing component to 0.0.
+
+    An explicit reported ``0.0`` is a real value (distinct from None/missing).
+    A partial pair is flagged and total debt stays None.
+    """
+    if short_debt is None and long_debt is None:
+        return None, ["DEBT_COMPONENTS_MISSING"]
+    if short_debt is None:
+        return None, ["DEBT_PARTIAL_COMPONENTS", "SHORT_TERM_DEBT_MISSING"]
+    if long_debt is None:
+        return None, ["DEBT_PARTIAL_COMPONENTS", "LONG_TERM_DEBT_MISSING"]
+    return float(short_debt) + float(long_debt), []
 
 
 def _lease_debt_amount(company, finance_lease: dict | None,
@@ -1065,6 +1241,15 @@ def _lease_debt_amount(company, finance_lease: dict | None,
     if finance_lease is None or finance_lease.get("value_usd") is None:
         return 0.0, "no_lease_record"
     standard = str(company["accounting_standard"] or "") if company is not None else ""
+    # Prefer the actual ingested lease taxonomy over a possibly stale registry
+    # accounting_standard (dynamic IFRS vs US GAAP inference).
+    lease_taxonomy = str(finance_lease.get("source_taxonomy") or "").strip().lower()
+    if lease_taxonomy == "ifrs":
+        lease_taxonomy = "ifrs-full"
+    if lease_taxonomy == "ifrs-full":
+        standard = "IFRS"
+    elif lease_taxonomy == "us-gaap":
+        standard = "US_GAAP"
     value = _f(finance_lease.get("value_usd")) or 0.0
     if standard == "IFRS":
         return value, "ifrs16_treat_as_debt"
@@ -1110,36 +1295,60 @@ def _wacc_bundle(conn, ticker: str, valuation, tax: dict) -> dict:
     assumptions = valuation.dcf_assumptions or {}
     short_current = _latest_bs_meta(conn, ticker, "short_term_debt")
     long_current = _latest_bs_meta(conn, ticker, "long_term_debt")
-    cash_current = _latest_bs_meta(conn, ticker, "cash_and_equivalents")
+    cash_current, cash_fb_flag = _net_debt_cash_meta(conn, ticker, company)
     finance_current = _latest_bs_meta(conn, ticker, "finance_lease_liability")
     short_prior = _latest_bs_meta(conn, ticker, "short_term_debt", 1)
     long_prior = _latest_bs_meta(conn, ticker, "long_term_debt", 1)
     finance_prior = _latest_bs_meta(conn, ticker, "finance_lease_liability", 1)
 
     flags: list[str] = []
+    if cash_fb_flag:
+        flags.append(cash_fb_flag)
+    # Round 5.1 (Step 4): staleness ขององค์ประกอบงบดุลเทียบงบดุลล่าสุด (>365 วัน)
+    _bs_metas = [m for m in (short_current, long_current, cash_current) if m]
+    _bs_dates = [
+        _ar_as_date(m["period_end_date"]) for m in _bs_metas
+        if _ar_as_date(m["period_end_date"]) is not None
+    ]
+    if _bs_dates:
+        _latest_bs_d = max(_bs_dates)
+        if (cash_current and _ar_as_date(cash_current["period_end_date"])
+                and (_latest_bs_d - _ar_as_date(cash_current["period_end_date"])).days > 365):
+            flags.append("STALE_CASH_COMPONENT")
+        if any(
+            m and _ar_as_date(m["period_end_date"])
+            and (_latest_bs_d - _ar_as_date(m["period_end_date"])).days > 365
+            for m in (short_current, long_current)
+        ):
+            flags.append("STALE_DEBT_COMPONENT")
     if short_current is None and long_current is None:
         debt_current = None
-        flags.append("debt_missing")
+        flags.extend(["debt_missing", "DEBT_COMPONENTS_MISSING"])
+    elif short_current is None or long_current is None:
+        debt_current = None
+        flags.append("debt_partial_components")
+        flags.append(
+            "short_term_debt_missing" if short_current is None
+            else "long_term_debt_missing"
+        )
     else:
-        debt_current = (short_current.get("value_usd") if short_current else 0.0) or 0.0
-        debt_current += (long_current.get("value_usd") if long_current else 0.0) or 0.0
+        debt_current = float(short_current.get("value_usd") or 0.0)
+        debt_current += float(long_current.get("value_usd") or 0.0)
         lease_current, lease_policy = _lease_debt_amount(company, finance_current, long_current)
         debt_current += lease_current
         flags.append(lease_policy)
     cash = cash_current.get("value_usd") if cash_current else None
+    if cash is None:
+        flags.append("cash_missing")
     net_cash = (cash - debt_current) if cash is not None and debt_current is not None else None
     lease_prior, lease_policy_prior = _lease_debt_amount(company, finance_prior, long_prior)
-    prior_values = [
-        short_prior.get("value_usd") if short_prior else None,
-        long_prior.get("value_usd") if long_prior else None,
-        lease_prior if finance_prior else None,
-    ]
-    debt_prior = (sum(v for v in prior_values if v is not None)
-                  if any(v is not None for v in prior_values) else None)
-    if debt_prior is None:
+    if short_prior is None or long_prior is None:
         debt_prior = debt_current
         flags.append("debt_prior_missing_used_current")
     else:
+        debt_prior = float(short_prior.get("value_usd") or 0.0)
+        debt_prior += float(long_prior.get("value_usd") or 0.0)
+        debt_prior += lease_prior if finance_prior else 0.0
         flags.append(lease_policy_prior)
 
     market_cap = _f(market["market_cap_usd"]) if market is not None else None
@@ -1349,154 +1558,214 @@ def dcf_relative_growth(base_growth_pct: float) -> dict:
 
 def calculate_dcf_fair_value(ticker: str, conn=None, mode: str | None = None,
                              db_path: str | Path | None = None) -> dict:
-    """Adjusted-FCFF DCF with actual WACC, tax split, lease policy and audit trail."""
+    """Adjusted-FCFF DCF with actual WACC, tax split, lease policy and audit trail.
+
+    Round 5.1 (Step 2): Single Source of Truth — `_value_stock` คำนวณ unified DCF
+    ด้วย default mode ไว้แล้ว (เก็บใน `valuation._dcf_unified`) ถ้าเรียกด้วย mode
+    เดิมจะคืนจาก cache โดยไม่คำนวณซ้ำ.
+    """
     ticker = ticker.upper()
     owns_conn = conn is None
     if conn is None:
         conn = _open(db_path)
     try:
         valuation = _value_stock(conn, ticker, ValuationParams())
+        cached = getattr(valuation, "_dcf_unified", None)
+        if cached is not None and cached.get("mode") == (mode or cached.get("mode")):
+            return cached
         company = _company(conn, ticker)
-        model = normalize_capital_model(company["capital_model"] if company else valuation.capital_model)
-        selected_mode = mode or ("normalized_3y" if model == "asset_heavy" else "ttm")
-        tax = _normalized_tax_profile(conn, ticker, 5)
-        normalized = _normalized_adjusted_fcff(conn, ticker, tax, 3)
-        ttm = _adjusted_fcff_parts(conn, ticker, "ttm", tax)
-        base_parts = normalized if selected_mode == "normalized_3y" else (
-            {"value": ttm.get("fcff") if ttm else None,
-             "parts": [ttm] if ttm else [], "years": 1,
-             "flags": ttm.get("flags", []) if ttm else ["fcff_missing"]}
-        )
-        base_fcf = _f(base_parts.get("value"))
-        if base_fcf is None:
-            base_fcf = None
-
-        growth_decimal = valuation.eps_cagr_3y
-        if growth_decimal is None:
-            growth_decimal = valuation.eps_cagr_5y
-        base_growth = min(max((growth_decimal * 100.0) if growth_decimal is not None else 10.0,
-                              5.0), 18.0)
-        relative_growth = dcf_relative_growth(base_growth)
-        base_growth = relative_growth["base_growth_pct"]
-        bear_growth = relative_growth["bear_growth_pct"]
-        bull_growth = relative_growth["bull_growth_pct"]
-        wacc_bundle = _wacc_bundle(conn, ticker, valuation, tax)
-        shares_bundle = _shares_zero(conn, ticker, company)
-        net_cash = wacc_bundle.get("net_cash")
-        shares_0 = shares_bundle.get("shares_0")
-        wacc = _f(wacc_bundle.get("wacc"))
-        price = valuation.price
-        warnings: list[str] = []
-        if valuation.ttm_method == "FY_PROXY":
-            warnings.append("FY_PROXY")
-        if selected_mode == "ttm" and ttm and ttm.get("fcf_method") == "FY_PROXY":
-            warnings.append("FCF_FY_PROXY")
-        warnings.extend(dcf_wacc_warnings(wacc))
-
-        scenarios = []
-        utility_model = model == "utility"
-        for name, growth, terminal, offset in (
-            ("Bear", bear_growth, 2.0, 1.5),
-            ("Base", base_growth, 2.5, 0.0),
-            ("Bull", bull_growth, 3.0, -1.5),
-        ):
-            scenario_wacc = None if wacc is None else wacc + offset / 100.0
-            if scenario_wacc is not None and scenario_wacc <= terminal / 100.0:
-                scenario_wacc = None
-                 
-            if utility_model:
-                value, reason = None, "MODEL_NOT_MEANINGFUL"
-            else:
-                value, reason = _fcff_equity_value(
-                    base_fcf, net_cash, shares_0, growth / 100.0,
-                    terminal / 100.0, scenario_wacc, 5,
-                )
-            scenarios.append({
-                "name": name, "growth_pct": growth,
-                "wacc_pct": scenario_wacc * 100.0 if scenario_wacc is not None else None,
-                "terminal_pct": terminal, "years": 5,
-                "fair_value": value,
-                "margin_of_safety_pct": margin_of_safety(value, price),
-                "reason": reason,
-            })
-        base = next(row for row in scenarios if row["name"] == "Base")
-        base_wacc = wacc
-        warnings.extend(dcf_wacc_warnings(base_wacc))
-
-        details = {
-            "wacc": base_wacc,
-            "cost_of_equity": wacc_bundle.get("cost_of_equity"),
-            "cost_of_debt": wacc_bundle.get("cost_of_debt"),
-            "ke": wacc_bundle.get("cost_of_equity"),
-            "kd": wacc_bundle.get("cost_of_debt"),
-            "tax_wacc": tax.get("tax_wacc"),
-            "tax_interest": tax.get("tax_interest"),
-            "tax_sbc": tax.get("tax_sbc"),
-            "tax_wacc_source": tax.get("tax_wacc_source"),
-            "tax_interest_source": tax.get("tax_interest_source"),
-            "normalized_etr": tax.get("normalized_etr"),
-            "normalized_etr_years": tax.get("normalized_etr_years"),
-            "shares_0": shares_0,
-            "ending_basic_shares": shares_bundle.get("ending_basic"),
-            "diluted_wa_shares": shares_bundle.get("diluted_wa"),
-            "shares_source": shares_bundle.get("source"),
-            "net_cash": net_cash,
-            "market_cap": wacc_bundle.get("market_cap"),
-            "debt_current": wacc_bundle.get("debt_current"),
-            "debt_prior": wacc_bundle.get("debt_prior"),
-            "interest_expense": wacc_bundle.get("interest_expense"),
-            "risk_free": wacc_bundle.get("risk_free"),
-            "beta": wacc_bundle.get("beta"),
-            "erp": wacc_bundle.get("erp"),
-            "fx_fcf": (base_parts.get("parts") or [{}])[0].get("fx_fcf") if base_parts.get("parts") else None,
-            "fx_balance": wacc_bundle.get("fx_balance"),
-            "interest_source": (base_parts.get("parts") or [{}])[0].get("interest_source") if base_parts.get("parts") else None,
-            "interest_income_source": (base_parts.get("parts") or [{}])[0].get("interest_income_source") if base_parts.get("parts") else None,
-            "capex_scope": (base_parts.get("parts") or [{}])[0].get("capex_scope") if base_parts.get("parts") else None,
-            "fcf_method": (base_parts.get("parts") or [{}])[0].get("fcf_method") if base_parts.get("parts") else None,
-            "flags": list(dict.fromkeys(
-                list(base_parts.get("flags", [])) + list(tax.get("tax_flags", []))
-                + list(wacc_bundle.get("flags", [])) + list(shares_bundle.get("flags", []))
-                + warnings
-            )),
-        }
-        warnings = list(dict.fromkeys(warnings))
-        audit = _dcf_audit_breakdown(
-            base_fcf, shares=shares_0,
-            growth=base["growth_pct"] / 100.0,
-            terminal_growth=base["terminal_pct"] / 100.0,
-            discount=base_wacc, years=5, net_cash=net_cash,
-            details=details,
-            allow_nonpositive=utility_model,
-        )
-        return {
-            "ticker": ticker, "capital_model": model, "mode": selected_mode,
-            "ttm_real_fcf": valuation.real_fcf_ttm,
-            "normalized_3y_real_fcf": _normalized_real_fcf(conn, ticker, 3),
-            "ttm_fcff": ttm.get("fcff") if ttm else None,
-            "normalized_3y_fcff": normalized.get("value"),
-            "base_fcf": base_fcf,
-            "growth_pct": base_growth, "bear_growth_pct": bear_growth,
-            "bull_growth_pct": bull_growth,
-            "wacc_pct": base_wacc * 100.0 if base_wacc is not None else None,
-            "ke_pct": (wacc_bundle.get("cost_of_equity") or 0) * 100.0 if wacc_bundle.get("cost_of_equity") is not None else None,
-            "kd_pct": (wacc_bundle.get("cost_of_debt") or 0) * 100.0 if wacc_bundle.get("cost_of_debt") is not None else None,
-            "tax_wacc_pct": (tax.get("tax_wacc") or 0) * 100.0,
-            "tax_interest_pct": (tax.get("tax_interest") or 0) * 100.0,
-            "tax_sbc_pct": (tax.get("tax_sbc") or 0) * 100.0,
-            "tax_wacc_source": tax.get("tax_wacc_source"),
-            "tax_interest_source": tax.get("tax_interest_source"),
-            "shares_0": shares_0, "net_cash": net_cash,
-            "scenarios": scenarios, "fair_value": base["fair_value"],
-            "audit": audit, "warnings": warnings,
-            "ttm_method": valuation.ttm_method,
-            "fcf_source": "FY_PROXY" if valuation.ttm_method == "FY_PROXY" else "QUARTERS",
-            "source": "Adjusted FCFF (Normalized 3Y)" if selected_mode == "normalized_3y"
-                      else "Adjusted FCFF (TTM)",
-        }
+        return _dcf_fair_value_impl(conn, ticker, valuation, company, mode)
     finally:
         if owns_conn:
             conn.close()
+
+
+def _dcf_fair_value_impl(conn, ticker: str, valuation, company=None,
+                         mode: str | None = None) -> dict:
+    """แกนคำนวณ Adjusted-FCFF DCF — รับ valuation ที่คำนวณแล้ว (Round 5.1: กัน
+    infinite recursion เมื่อ _value_stock เรียกกลับ ใช้ valuation.price /
+    ttm_method / eps_cagr_3y / eps_cagr_5y / cagr_5y / real_fcf_ttm เท่านั้น)."""
+    ticker = ticker.upper()
+    model = normalize_capital_model(company["capital_model"] if company else valuation.capital_model)
+    # H2 (Round 5.0): bank/insurance/BDC/reit ไม่ได้ FCFF DCF — กันค่า Fair Value
+    # ที่ไม่มีความหมายเชิงวิธีการหลุดเข้า AI context / PDF / การ์ด Valuation
+    # (utility ยังผ่านเข้าไปเพื่อให้ AI context ได้ wacc_pct/ke_pct/kd_pct audit)
+    if model not in DCF_MODELS and model != "utility":
+        return {
+            "fair_value": None,
+            "base_fcf": None,
+            "wacc_pct": None,
+            "ke_pct": None,
+            "kd_pct": None,
+            "normalized_3y_fcff": None,
+            "margin_of_safety_pct": None,
+            "scenarios": [],
+            "audit": {},
+            "reason": "MODEL_NOT_MEANINGFUL",
+            "warnings": ["MODEL_NOT_MEANINGFUL"],
+        }
+    selected_mode = mode or ("normalized_3y" if model == "asset_heavy" else "ttm")
+    tax = _normalized_tax_profile(conn, ticker, 5)
+    normalized = _normalized_adjusted_fcff(conn, ticker, tax, 3)
+    ttm = _adjusted_fcff_parts(conn, ticker, "ttm", tax)
+    ttm_fcff_incomplete = bool(
+        selected_mode == "ttm"
+        and ttm
+        and (
+            ttm.get("fcf_method") == "FY_PROXY"
+            or ttm.get("ttm_fcff_incomplete")
+        )
+    )
+    base_parts = normalized if selected_mode == "normalized_3y" else (
+        {"value": ttm.get("fcff") if ttm else None,
+         "parts": [ttm] if ttm else [], "years": 1,
+         "flags": ttm.get("flags", []) if ttm else ["fcff_missing"]}
+    )
+    base_fcf = _f(base_parts.get("value"))
+    if ttm_fcff_incomplete:
+        base_fcf = None
+
+    growth_decimal = valuation.eps_cagr_3y
+    if growth_decimal is None:
+        growth_decimal = getattr(valuation, "eps_cagr_5y", None)
+    if growth_decimal is None:
+        growth_decimal = (valuation.cagr_5y or {}).get("eps_diluted")
+    base_growth = min(max((growth_decimal * 100.0) if growth_decimal is not None else 10.0,
+                          5.0), 18.0)
+    relative_growth = dcf_relative_growth(base_growth)
+    base_growth = relative_growth["base_growth_pct"]
+    bear_growth = relative_growth["bear_growth_pct"]
+    bull_growth = relative_growth["bull_growth_pct"]
+    wacc_bundle = _wacc_bundle(conn, ticker, valuation, tax)
+    shares_bundle = _shares_zero(conn, ticker, company)
+    net_cash = wacc_bundle.get("net_cash")
+    shares_0 = shares_bundle.get("shares_0")
+    wacc = _f(wacc_bundle.get("wacc"))
+    price = valuation.price
+    warnings: list[str] = []
+    if ttm_fcff_incomplete:
+        warnings.append(TTM_FCFF_INCOMPLETE_WARNING)
+    if valuation.ttm_method == "FY_PROXY" and selected_mode != "ttm":
+        warnings.append("FY_PROXY")
+    if (
+        selected_mode == "ttm"
+        and ttm
+        and ttm.get("fcf_method") == "FY_PROXY"
+        and not ttm_fcff_incomplete
+    ):
+        warnings.append("FCF_FY_PROXY")
+    warnings.extend(dcf_wacc_warnings(wacc))
+
+    scenarios = []
+    utility_model = model == "utility"
+    for name, growth, terminal, offset in (
+        ("Bear", bear_growth, 2.0, 1.5),
+        ("Base", base_growth, 2.5, 0.0),
+        ("Bull", bull_growth, 3.0, -1.5),
+    ):
+        scenario_wacc = None if wacc is None else wacc + offset / 100.0
+        if scenario_wacc is not None and scenario_wacc <= terminal / 100.0:
+            scenario_wacc = None
+                 
+        if utility_model:
+            value, reason = None, "MODEL_NOT_MEANINGFUL"
+        elif ttm_fcff_incomplete:
+            value, reason = None, TTM_FCFF_INCOMPLETE_WARNING
+        else:
+            value, reason = _fcff_equity_value(
+                base_fcf, net_cash, shares_0, growth / 100.0,
+                terminal / 100.0, scenario_wacc, 5,
+            )
+        scenarios.append({
+            "name": name, "growth_pct": growth,
+            "wacc_pct": scenario_wacc * 100.0 if scenario_wacc is not None else None,
+            "terminal_pct": terminal, "years": 5,
+            "fair_value": value,
+            "margin_of_safety_pct": margin_of_safety(value, price),
+            "reason": reason,
+        })
+    base = next(row for row in scenarios if row["name"] == "Base")
+    base_wacc = wacc
+    warnings.extend(dcf_wacc_warnings(base_wacc))
+
+    details = {
+        "wacc": base_wacc,
+        "cost_of_equity": wacc_bundle.get("cost_of_equity"),
+        "cost_of_debt": wacc_bundle.get("cost_of_debt"),
+        "ke": wacc_bundle.get("cost_of_equity"),
+        "kd": wacc_bundle.get("cost_of_debt"),
+        "tax_wacc": tax.get("tax_wacc"),
+        "tax_interest": tax.get("tax_interest"),
+        "tax_sbc": tax.get("tax_sbc"),
+        "tax_wacc_source": tax.get("tax_wacc_source"),
+        "tax_interest_source": tax.get("tax_interest_source"),
+        "normalized_etr": tax.get("normalized_etr"),
+        "normalized_etr_years": tax.get("normalized_etr_years"),
+        "shares_0": shares_0,
+        "ending_basic_shares": shares_bundle.get("ending_basic"),
+        "diluted_wa_shares": shares_bundle.get("diluted_wa"),
+        "shares_source": shares_bundle.get("source"),
+        "net_cash": net_cash,
+        "market_cap": wacc_bundle.get("market_cap"),
+        "debt_current": wacc_bundle.get("debt_current"),
+        "debt_prior": wacc_bundle.get("debt_prior"),
+        "interest_expense": wacc_bundle.get("interest_expense"),
+        "risk_free": wacc_bundle.get("risk_free"),
+        "beta": wacc_bundle.get("beta"),
+        "erp": wacc_bundle.get("erp"),
+        "fx_fcf": (base_parts.get("parts") or [{}])[0].get("fx_fcf") if base_parts.get("parts") else None,
+        "fx_balance": wacc_bundle.get("fx_balance"),
+        "interest_source": (base_parts.get("parts") or [{}])[0].get("interest_source") if base_parts.get("parts") else None,
+        "interest_income_source": (base_parts.get("parts") or [{}])[0].get("interest_income_source") if base_parts.get("parts") else None,
+        "capex_scope": (base_parts.get("parts") or [{}])[0].get("capex_scope") if base_parts.get("parts") else None,
+        "fcf_method": (base_parts.get("parts") or [{}])[0].get("fcf_method") if base_parts.get("parts") else None,
+        "flags": list(dict.fromkeys(
+            list(base_parts.get("flags", [])) + list(tax.get("tax_flags", []))
+            + list(wacc_bundle.get("flags", [])) + list(shares_bundle.get("flags", []))
+            + warnings
+        )),
+    }
+    warnings = list(dict.fromkeys(warnings))
+    audit = _dcf_audit_breakdown(
+        base_fcf, shares=shares_0,
+        growth=base["growth_pct"] / 100.0,
+        terminal_growth=base["terminal_pct"] / 100.0,
+        discount=base_wacc, years=5, net_cash=net_cash,
+        details=details,
+        allow_nonpositive=utility_model,
+    )
+    return {
+        "ticker": ticker, "capital_model": model, "mode": selected_mode,
+        "ttm_real_fcf": valuation.real_fcf_ttm,
+        "normalized_3y_real_fcf": _normalized_real_fcf(conn, ticker, 3),
+        "ttm_fcff": None if ttm_fcff_incomplete else (ttm.get("fcff") if ttm else None),
+        "normalized_3y_fcff": normalized.get("value"),
+        "base_fcf": base_fcf,
+        "growth_pct": base_growth, "bear_growth_pct": bear_growth,
+        "bull_growth_pct": bull_growth,
+        "wacc_pct": base_wacc * 100.0 if base_wacc is not None else None,
+        "ke_pct": (wacc_bundle.get("cost_of_equity") or 0) * 100.0 if wacc_bundle.get("cost_of_equity") is not None else None,
+        "kd_pct": (wacc_bundle.get("cost_of_debt") or 0) * 100.0 if wacc_bundle.get("cost_of_debt") is not None else None,
+        "tax_wacc_pct": (tax.get("tax_wacc") or 0) * 100.0,
+        "tax_interest_pct": (tax.get("tax_interest") or 0) * 100.0,
+        "tax_sbc_pct": (tax.get("tax_sbc") or 0) * 100.0,
+        "tax_wacc_source": tax.get("tax_wacc_source"),
+        "tax_interest_source": tax.get("tax_interest_source"),
+        "shares_0": shares_0, "net_cash": net_cash,
+        "scenarios": scenarios, "fair_value": base["fair_value"],
+        "audit": audit, "warnings": warnings,
+        "ttm_method": valuation.ttm_method,
+        "ttm_fcff_incomplete": ttm_fcff_incomplete,
+        "fcf_source": (
+            "TTM_INCOMPLETE" if ttm_fcff_incomplete and selected_mode == "ttm"
+            else (
+                "QUARTERS" if selected_mode == "ttm"
+                else ("FY_PROXY" if valuation.ttm_method == "FY_PROXY" else "QUARTERS")
+            )
+        ),
+        "source": "Adjusted FCFF (Normalized 3Y)" if selected_mode == "normalized_3y"
+                  else "Adjusted FCFF (TTM)",
+    }
 
 
 _PRICE_HISTORY_CACHE: dict[str, dict[str, float]] = {}
@@ -1612,11 +1881,13 @@ def historical_median_multiples(conn, ticker: str, years: int = 5,
                 shares = _latest_fy(conn, ticker, "IS", "shares_diluted_wa")
             if shares and shares > 0:
                 market_cap = price * (shares / ratio)
-                debt = (row.get("short_term_debt") or 0.0) + (row.get("long_term_debt") or 0.0)
+                short_annual = row.get("short_term_debt")
+                long_annual = row.get("long_term_debt")
+                debt, _debt_flags = _sum_debt_components(short_annual, long_annual)
                 cash = row.get("cash_and_equivalents")
                 op_income = row.get("operating_income")
                 da = row.get("depreciation_amortization")
-                if cash is not None and op_income is not None and da is not None:
+                if debt is not None and cash is not None and op_income is not None and da is not None:
                     ebitda = op_income + da
                     if ebitda > 0:
                         ev = (market_cap + debt - cash) / ebitda
@@ -2027,17 +2298,715 @@ def _latest_market(conn, ticker: str) -> sqlite3.Row | None:
 def _latest_metric(conn, ticker: str, name: str) -> dict:
     row = conn.execute(
         "SELECT metric_value, status, na_reason, inputs_json FROM fundamental_metrics"
-        " WHERE ticker=? AND metric_name=? ORDER BY computed_at DESC, rowid DESC LIMIT 1",
+        " WHERE ticker=? AND metric_name=?"
+        " AND (status IS NULL OR status != 'SUPERSEDED')"
+        " ORDER BY computed_at DESC, rowid DESC LIMIT 1",
         (ticker.upper(), name),
     ).fetchone()
     if row is None:
         return {"value": None, "status": None, "na_reason": "MISSING", "inputs_json": None}
+    status = row["status"]
+    na_reason = row["na_reason"]
+    value = _f(row["metric_value"])
+    # Enforce status gates at the read boundary as well as the write boundary:
+    # suppressed metrics must never leak into valuation cards or AI context.
+    if status == "NA" or na_reason == "MODEL_NOT_MEANINGFUL":
+        value = None
     return {
-        "value": _f(row["metric_value"]),
-        "status": row["status"],
-        "na_reason": row["na_reason"],
+        "value": value,
+        "status": status,
+        "na_reason": na_reason,
         "inputs_json": row["inputs_json"],
     }
+
+
+def _metric_inputs_payload(metric: dict | None) -> dict:
+    if not metric:
+        return {}
+    raw = metric.get("inputs_json")
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _metric_ttm_method(metric: dict | None) -> str | None:
+    """Return the TTM method stored on a metric (top-level or nested)."""
+    if not metric:
+        return None
+    for key in ("ttm_method", "method"):
+        value = metric.get(key)
+        if value:
+            return str(value).strip().upper()
+    payload = _metric_inputs_payload(metric)
+    for key in ("ttm_method", "method"):
+        value = payload.get(key)
+        if value:
+            return str(value).strip().upper()
+    nested = payload.get("ttm")
+    if isinstance(nested, dict):
+        for key in ("ttm_method", "method"):
+            value = nested.get(key)
+            if value:
+                return str(value).strip().upper()
+    return None
+
+
+def _metric_is_proxy_or_degraded(metric: dict | None) -> bool:
+    if not metric:
+        return False
+    status = str(metric.get("status") or "").strip().upper()
+    return status == "DEGRADED" or _metric_ttm_method(metric) == "FY_PROXY"
+
+
+def _metric_is_strict_ttm(metric: dict | None) -> bool:
+    """True only for a real 12M rolling metric (QUARTERS/HALVES, not proxy)."""
+    if not metric or metric.get("value") is None:
+        return False
+    status = str(metric.get("status") or "").strip().upper()
+    if status in {"DEGRADED", "NA"}:
+        return False
+    method = _metric_ttm_method(metric)
+    if method in {"FY_PROXY", "FY_FALLBACK", "NA"}:
+        return False
+    if method is not None and method not in {"QUARTERS", "HALVES"}:
+        return False
+    return True
+
+
+def _ar_get(row, key: str, default=None):
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        if key in row.keys():
+            return row[key]
+    except Exception:
+        pass
+    return getattr(row, key, default)
+
+
+def _ar_as_date(value) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _ar_as_float(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(number) or math.isinf(number):
+        return None
+    return number
+
+
+def _ar_prior_year_date(base: date) -> date | None:
+    try:
+        return base.replace(year=base.year - 1)
+    except ValueError:
+        return base.replace(year=base.year - 1, day=28)
+
+
+def _ar_period_label(period_type: str | None) -> str:
+    key = str(period_type or "").upper()
+    return _PERIOD_LENGTH_LABELS.get(key, key or "N/A")
+
+
+def _ar_tag_for_year(fiscal_year: int | None) -> str:
+    if fiscal_year is None:
+        return f"{FY_PROXY_LAG_TAG} (FY N/A)"
+    return f"{FY_PROXY_LAG_TAG} (FY{fiscal_year})"
+
+
+def build_as_reported_fallback(
+    rows: Sequence[object],
+    metric_name: str,
+    *,
+    status: str | None = None,
+    ttm_method: str | None = None,
+    ttm_period_end: str | None = None,
+) -> dict:
+    """Build as-reported FY / latest-interim display values (no annualization).
+
+    Values are taken verbatim from canonical SQL rows / CanonicalFacts in USD;
+    they are never multiplied by 2 or 4 and are explicitly flagged as
+    valuation-ineligible for the 12-month TTM formula.
+    """
+    status_text = str(status or "").upper()
+    method_text = str(ttm_method or "").upper()
+    needs_fallback = status_text in ("NA", "DEGRADED") or method_text == "FY_PROXY"
+    result: dict = {
+        "metric": metric_name,
+        "ttm_status": status,
+        "ttm_method": ttm_method,
+        "ttm_period_end": ttm_period_end,
+        "needs_fallback": bool(needs_fallback),
+        "valuation_eligible": False,
+        "lag_tag": None,
+        "fy_reference": None,
+        "latest_audited_fy": None,
+        "latest_reported_interim": None,
+    }
+    spec = AS_REPORTED_METRIC_SPECS.get(metric_name)
+    if not needs_fallback:
+        return result
+    if spec is None:
+        # Ratio metrics (ROE/ROIC/margins) still carry the explicit lag tag
+        # when their TTM base is FY_PROXY; only direct line items have values.
+        if method_text == "FY_PROXY":
+            anchor_date = _ar_as_date(ttm_period_end)
+            fy_year = anchor_date.year if anchor_date else None
+            result["lag_tag"] = FY_PROXY_LAG_TAG
+            result["fy_reference"] = {
+                "fiscal_year": fy_year,
+                "period_end": anchor_date.isoformat() if anchor_date else ttm_period_end,
+                "tag": _ar_tag_for_year(fy_year),
+            }
+        return result
+
+    statement_type, line_item, unit_kind = spec
+    eligible: list[tuple[object, float, date]] = []
+    for row in rows or ():
+        if _ar_get(row, "statement_type") != statement_type:
+            continue
+        if _ar_get(row, "line_item") != line_item:
+            continue
+        if str(_ar_get(row, "status", "ACTIVE") or "ACTIVE").upper() == "SUPERSEDED":
+            continue
+        value = _ar_as_float(_ar_get(row, "value_usd"))
+        period_end = _ar_as_date(_ar_get(row, "period_end_date"))
+        if value is None or period_end is None:
+            continue
+        eligible.append((row, value, period_end))
+
+    annual = [
+        (row, value, end) for row, value, end in eligible
+        if str(_ar_get(row, "period_type") or "").upper() == "Y"
+    ]
+    latest_fy: dict | None = None
+    if annual:
+        fy_row, fy_value, fy_end = max(
+            annual,
+            key=lambda item: (
+                item[2],
+                0 if str(_ar_get(item[0], "source") or "").upper() == "YAHOO_Q" else 1,
+            ),
+        )
+        fy_year_raw = _ar_get(fy_row, "fiscal_year")
+        try:
+            fy_year = int(fy_year_raw) if fy_year_raw is not None else fy_end.year
+        except (TypeError, ValueError):
+            fy_year = fy_end.year
+        source = _ar_get(fy_row, "source")
+        fy_tag = _ar_tag_for_year(fy_year)
+        latest_fy = {
+            "display_name": (
+                "Latest Audited FY EPS (Diluted)"
+                if metric_name == "ttm_eps_diluted"
+                else f"Latest Audited FY {AS_REPORTED_METRIC_LABELS.get(metric_name, metric_name)}"
+            ),
+            "value": fy_value,
+            "period_end": fy_end.isoformat(),
+            "fiscal_year": fy_year,
+            "fiscal_period": "FY",
+            "source": source,
+            "unit": unit_kind,
+            "lag_tag": FY_PROXY_LAG_TAG,
+            "tag": fy_tag,
+            "valuation_eligible": False,
+        }
+        result["latest_audited_fy"] = latest_fy
+        result["lag_tag"] = FY_PROXY_LAG_TAG
+        result["fy_reference"] = {
+            "fiscal_year": fy_year,
+            "period_end": fy_end.isoformat(),
+            "source": source,
+            "tag": fy_tag,
+        }
+    elif method_text == "FY_PROXY":
+        anchor_date = _ar_as_date(ttm_period_end)
+        fy_year = anchor_date.year if anchor_date else None
+        result["lag_tag"] = FY_PROXY_LAG_TAG
+        result["fy_reference"] = {
+            "fiscal_year": fy_year,
+            "period_end": anchor_date.isoformat() if anchor_date else ttm_period_end,
+            "tag": _ar_tag_for_year(fy_year),
+        }
+
+    interims = [
+        (row, value, end) for row, value, end in eligible
+        if str(_ar_get(row, "period_type") or "").upper() in ("Q", "H", "9M")
+    ]
+    if interims:
+        i_row, i_value, i_end = max(interims, key=lambda item: item[2])
+        ptype = str(_ar_get(i_row, "period_type") or "").upper()
+        label = _ar_period_label(ptype)
+        prior_value = None
+        prior_end = None
+        yoy_pct = None
+        target = _ar_prior_year_date(i_end)
+        if target is not None:
+            prior_candidates = [
+                (row, value, end) for row, value, end in eligible
+                if str(_ar_get(row, "period_type") or "").upper() == ptype
+                and end != i_end
+                and abs((end - target).days) <= 20
+            ]
+            if prior_candidates:
+                p_row, prior_value, prior_end = max(prior_candidates, key=lambda item: item[2])
+                if prior_value is not None and abs(prior_value) > 1e-12:
+                    yoy_pct = (i_value - prior_value) / abs(prior_value) * 100.0
+        duration_raw = _ar_get(i_row, "duration_days")
+        try:
+            duration_days = int(duration_raw) if duration_raw is not None else None
+        except (TypeError, ValueError):
+            duration_days = None
+        source = _ar_get(i_row, "source")
+        i_start = _ar_as_date(_ar_get(i_row, "period_start_date"))
+        result["latest_reported_interim"] = {
+            "display_name": f"Latest Reported Interim ({label})",
+            "value": i_value,
+            "period_type": ptype,
+            "period_label": label,
+            "duration_days": duration_days,
+            "period_start": i_start.isoformat() if i_start else None,
+            "period_end": i_end.isoformat(),
+            "fiscal_year": _ar_get(i_row, "fiscal_year"),
+            "fiscal_period": _ar_get(i_row, "fiscal_period"),
+            "source": source,
+            "unit": unit_kind,
+            "prior_value": prior_value,
+            "prior_period_end": prior_end.isoformat() if prior_end else None,
+            "yoy_pct": yoy_pct,
+            "tag": f"Latest Reported Interim ({label})",
+            "note": (
+                "ค่าจริงตามงวดที่รายงาน (ไม่คูณ 2/4) — ใช้ดูแนวโน้ม/Margin/YoY "
+                "เทียบงวดเดียวกันปีก่อนใน SQL; ไม่ใช้ในสูตร Valuation 12 เดือน"
+            ),
+            "valuation_eligible": False,
+        }
+    return result
+
+
+def _canonical_rows_for_as_reported(
+    conn, ticker: str, statement_type: str, line_item: str
+) -> list[dict]:
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(canonical_financials)")}
+    except Exception:
+        return []
+    if "value_usd" not in cols:
+        return []
+    status_expr = "status" if "status" in cols else "'ACTIVE' AS status"
+    source_expr = "source" if "source" in cols else "NULL AS source"
+    try:
+        rows = conn.execute(
+            "SELECT statement_type, line_item, period_type, period_start_date,"
+            " period_end_date, duration_days, fiscal_year, fiscal_period,"
+            f" value_usd, {source_expr}, {status_expr}"
+            " FROM canonical_financials"
+            " WHERE ticker=? AND statement_type=? AND line_item=?"
+            " AND value_usd IS NOT NULL",
+            (ticker.upper(), statement_type, line_item),
+        ).fetchall()
+    except Exception:
+        return []
+    return [dict(row) for row in rows]
+
+
+def as_reported_fallback_for_ticker(
+    conn, ticker: str, metric_names: Sequence[str] | None = None
+) -> dict[str, dict]:
+    """Return as-reported fallback records for metrics that are NA/DEGRADED/FY_PROXY."""
+    ticker = str(ticker or "").upper()
+    names = tuple(metric_names or AS_REPORTED_METRIC_SPECS.keys())
+    out: dict[str, dict] = {}
+    for name in names:
+        metric = _latest_metric(conn, ticker, name)
+        status = metric.get("status")
+        na_reason = str(metric.get("na_reason") or "").upper()
+        if na_reason == "MODEL_NOT_MEANINGFUL":
+            continue
+        payload: dict = {}
+        if metric.get("inputs_json"):
+            try:
+                payload = json.loads(metric["inputs_json"])
+            except (TypeError, ValueError):
+                payload = {}
+        method = payload.get("ttm_method")
+        period_end = payload.get("ttm_period_end")
+        if str(status or "").upper() not in ("NA", "DEGRADED") and str(method or "").upper() != "FY_PROXY":
+            continue
+        spec = AS_REPORTED_METRIC_SPECS.get(name)
+        rows = (
+            _canonical_rows_for_as_reported(conn, ticker, spec[0], spec[1])
+            if spec else []
+        )
+        record = build_as_reported_fallback(
+            rows, name, status=status, ttm_method=method, ttm_period_end=period_end
+        )
+        record["ttm_value"] = metric.get("value")
+        for key in ("fallback_code", "fallback_reason", "fallback_advice", "fallback_message"):
+            if payload.get(key):
+                record[key] = payload[key]
+        if (record.get("latest_audited_fy")
+                or record.get("latest_reported_interim")
+                or record.get("lag_tag")):
+            out[name] = record
+    return out
+
+
+def _fb_is_active(row) -> bool:
+    return str(_ar_get(row, "status", "ACTIVE") or "ACTIVE").upper() != "SUPERSEDED"
+
+
+def _fb_sub_months(base: date, months: int) -> date:
+    total = base.year * 12 + (base.month - 1) - months
+    year, month_index = divmod(total, 12)
+    month = month_index + 1
+    source_last = calendar.monthrange(base.year, base.month)[1]
+    target_last = calendar.monthrange(year, month)[1]
+    day = target_last if base.day == source_last else min(base.day, target_last)
+    return date(year, month, day)
+
+
+def _fb_expected_quarter_ends(anchor: date) -> list[date]:
+    return sorted(_fb_sub_months(anchor, offset) for offset in (9, 6, 3, 0))
+
+
+def _fb_fiscal_year_end_month(facts: Sequence[object]) -> int:
+    annual_ends = [
+        _ar_as_date(_ar_get(row, "period_end_date"))
+        for row in facts or ()
+        if _fb_is_active(row)
+        and str(_ar_get(row, "period_type") or "").upper() == "Y"
+        and str(_ar_get(row, "statement_type") or "").upper() in ("IS", "CF")
+    ]
+    annual_ends = [end for end in annual_ends if end is not None]
+    if annual_ends:
+        return max(annual_ends).month
+    return 12
+
+
+def _fb_quarter_label(period_end: date, fye_month: int, rows: Sequence[object]) -> str:
+    for row in rows or ():
+        end = _ar_as_date(_ar_get(row, "period_end_date"))
+        if end is not None and abs((end - period_end).days) <= 10:
+            fp = str(_ar_get(row, "fiscal_period") or "").upper().strip()
+            if fp in ("Q1", "Q2", "Q3", "Q4"):
+                return fp
+    month_diff = (fye_month - period_end.month) % 12
+    quarter = 4 - (month_diff // 3)
+    quarter = max(1, min(4, quarter))
+    return f"Q{quarter}"
+
+
+def _fb_metric_flow_info(
+    metric_name: str, facts: Sequence[object], ttm_period_end: str | None
+) -> dict:
+    spec = AS_REPORTED_METRIC_SPECS.get(metric_name)
+    if spec:
+        statement_type, line_item, _unit = spec
+        label = FALLBACK_METRIC_LABELS.get(metric_name, metric_name)
+    else:
+        statement_type = None
+        line_item = None
+        label = FALLBACK_METRIC_LABELS.get(metric_name, metric_name)
+
+    active_flow = [
+        row for row in facts or ()
+        if _fb_is_active(row)
+        and str(_ar_get(row, "statement_type") or "").upper() in ("IS", "CF")
+        and str(_ar_get(row, "period_type") or "").upper() in ("Q", "H", "9M", "Y")
+    ]
+    flow_ends = [
+        end for end in (_ar_as_date(_ar_get(r, "period_end_date")) for r in active_flow)
+        if end is not None
+    ]
+    anchor = _ar_as_date(ttm_period_end)
+    if flow_ends:
+        latest_flow = max(flow_ends)
+        if anchor is None or latest_flow > anchor:
+            anchor = latest_flow
+    relevant = [
+        row for row in active_flow
+        if statement_type is None
+        or str(_ar_get(row, "statement_type") or "").upper() == statement_type
+    ]
+    q_rows = [
+        row for row in relevant
+        if str(_ar_get(row, "period_type") or "").upper() == "Q"
+    ]
+    h_rows = [
+        row for row in relevant
+        if str(_ar_get(row, "period_type") or "").upper() == "H"
+    ]
+    target_rows = [
+        row for row in active_flow
+        if statement_type is not None
+        and str(_ar_get(row, "statement_type") or "").upper() == statement_type
+        and line_item is not None
+        and _ar_get(row, "line_item") == line_item
+    ]
+    target_q_values: list[tuple[date, float | None]] = []
+    for row in target_rows:
+        if str(_ar_get(row, "period_type") or "").upper() != "Q":
+            continue
+        end = _ar_as_date(_ar_get(row, "period_end_date"))
+        if end is None:
+            continue
+        target_q_values.append((end, _ar_as_float(_ar_get(row, "value_usd"))))
+
+    fye_month = _fb_fiscal_year_end_month(facts)
+    expected = _fb_expected_quarter_ends(anchor) if anchor is not None else []
+    have = 0
+    missing: list[str] = []
+    if expected:
+        for exp in expected:
+            matches = [
+                value for end, value in target_q_values
+                if abs((end - exp).days) <= 12
+            ]
+            if any(value is not None for value in matches):
+                have += 1
+            else:
+                missing.append(_fb_quarter_label(exp, fye_month, relevant))
+    return {
+        "label": label,
+        "anchor": anchor.isoformat() if anchor else None,
+        "expected_count": len(expected),
+        "available_count": have,
+        "missing_labels": missing,
+        "has_q": bool(q_rows),
+        "has_h": bool(h_rows),
+        "has_target_q": bool(target_q_values),
+    }
+
+
+def _fb_gate_reason(gate_errors: Sequence[str] | None) -> dict | None:
+    for raw in gate_errors or ():
+        text = str(raw or "").upper()
+        if "GATE4_SCALE_REJECTED" in text or "MKT_CAP" in text:
+            code = "MKT_CAP" if ("MKT_CAP" in text and "GATE4_SCALE_REJECTED" not in text) else "GATE4_SCALE_REJECTED"
+            return {"code": code, "reason": FALLBACK_REASON_SCALE}
+        if "GATE4_INCOMPLETE_12M" in text:
+            return {
+                "code": "GATE4_INCOMPLETE_12M",
+                "reason": "ขาดข้อมูล: งบระหว่างกาลยังไม่ครบ 12 เดือน (ไม่ครบ 4 ไตรมาส)",
+            }
+    return None
+
+
+def build_fallback_reason(
+    metric_name: str,
+    status: str | None,
+    na_reason: str | None,
+    ttm_method: str | None,
+    facts: Sequence[object],
+    *,
+    ttm_period_end: str | None = None,
+    gate_errors: Sequence[str] | None = None,
+) -> dict | None:
+    """Return concise human-readable reason + advice for TTM 12M failures."""
+    status_text = str(status or "").upper()
+    na_text = str(na_reason or "").upper()
+    method_text = str(ttm_method or "").upper()
+    if na_text == "MODEL_NOT_MEANINGFUL":
+        return None
+    if status_text not in ("NA", "DEGRADED") and method_text != "FY_PROXY":
+        return None
+    # Point-in-time / annual CAGR metrics are not TTM 12M fallbacks.
+    if method_text in ("POINT_IN_TIME", "ANNUAL"):
+        return None
+    # For pure NA/NA derived ratios (no TTM method), only core TTM metrics
+    # receive a fallback reason; this avoids noise on ratios with no input.
+    if status_text == "NA" and method_text in ("", "NA") and metric_name not in AS_REPORTED_METRIC_SPECS:
+        return None
+
+    advice = FALLBACK_REASON_ADVICE
+    gate = _fb_gate_reason(gate_errors)
+    info = _fb_metric_flow_info(metric_name, facts, ttm_period_end)
+    label = str(info.get("label") or metric_name)
+    extra: dict = {
+        "fallback_line": label,
+        "fallback_missing_periods": info.get("missing_labels") or [],
+        "fallback_available_periods": info.get("available_count"),
+        "fallback_required_periods": info.get("expected_count") or 4,
+    }
+    if gate is not None:
+        code = gate["code"]
+        reason = gate["reason"]
+    else:
+        missing = list(info.get("missing_labels") or [])
+        have = int(info.get("available_count") or 0)
+        has_q = bool(info.get("has_q"))
+        has_h = bool(info.get("has_h"))
+        if missing and have < 4 and has_q:
+            periods_text = ", ".join(missing[:4])
+            reason = f"ขาดข้อมูล: {label} งวด {periods_text} (มี {have}/4 ไตรมาส)"
+            code = "MISSING_INPUT"
+        elif not has_q and (has_h or method_text == "FY_PROXY" or status_text == "DEGRADED"):
+            reason = FALLBACK_REASON_HALVES
+            code = "HALVES"
+        elif missing and have < 4 and status_text == "NA":
+            periods_text = ", ".join(missing[:4])
+            reason = f"ขาดข้อมูล: {label} งวด {periods_text} (มี {have}/4 ไตรมาส)"
+            code = "MISSING_INPUT"
+        elif status_text == "NA":
+            reason = f"ขาดข้อมูล: {label} (ไม่มีข้อมูลที่จำเป็นครบ 4 ไตรมาส)"
+            code = "MISSING_INPUT"
+        elif has_q and missing:
+            periods_text = ", ".join(missing[:4])
+            reason = f"ขาดข้อมูล: {label} งวด {periods_text} (มี {have}/4 ไตรมาส)"
+            code = "MISSING_INPUT"
+        elif has_q and have >= 4:
+            # All quarters present yet TTM fell back: scale/audit guard.
+            reason = FALLBACK_REASON_SCALE
+            code = "GATE4_SCALE_REJECTED"
+        else:
+            reason = FALLBACK_REASON_HALVES
+            code = "HALVES"
+    message = f"{reason} {advice}"
+    return {
+        "code": code,
+        "reason": reason,
+        "advice": advice,
+        "message": message,
+        **extra,
+    }
+
+
+def classify_core_ttm_status(metrics: dict[str, dict] | None) -> dict:
+    """Derive the company's primary TTM status from core metrics only.
+
+    Core TTM = ``ttm_revenue``, ``ttm_net_income``, ``ttm_eps_diluted``.
+    A secondary line (operating income, FCF, ratios) can be DEGRADED/NA
+    without turning the company status into DEGRADED.
+    """
+    metrics = metrics or {}
+    core: dict[str, dict] = {}
+    for name in CORE_TTM_METRICS:
+        entry = metrics.get(name)
+        if not isinstance(entry, dict):
+            core[name] = {
+                "status": "MISSING",
+                "ttm_method": None,
+                "period_end": None,
+            }
+            continue
+        core[name] = {
+            "status": str(entry.get("status") or "NA").upper() or "NA",
+            "ttm_method": entry.get("ttm_method"),
+            "period_end": entry.get("ttm_period_end") or entry.get("period_end"),
+        }
+    core_statuses = [str(info["status"]) for info in core.values()]
+    degraded_core = [
+        name for name, info in core.items() if str(info["status"]) == "DEGRADED"
+    ]
+    not_ok_core = [
+        name for name, info in core.items() if str(info["status"]) != "OK"
+    ]
+    if degraded_core:
+        primary = "DEGRADED"
+    elif all(status == "OK" for status in core_statuses):
+        primary = "OK"
+    else:
+        primary = "NA"
+    secondary_degraded: list[str] = []
+    secondary_fallback: list[str] = []
+    secondary_fy_proxy: list[str] = []
+    for name, entry in sorted(metrics.items()):
+        if name in CORE_TTM_METRICS or not isinstance(entry, dict):
+            continue
+        status = str(entry.get("status") or "").upper()
+        method = str(entry.get("ttm_method") or "").upper()
+        if status == "DEGRADED":
+            secondary_degraded.append(name)
+        if status == "DEGRADED" or method == "FY_PROXY" or entry.get("fallback_message"):
+            secondary_fallback.append(name)
+        if method == "FY_PROXY":
+            secondary_fy_proxy.append(name)
+    periods = sorted({
+        str(info.get("period_end")) for info in core.values()
+        if info.get("period_end")
+    })
+    return {
+        "status": primary,
+        "core_metrics": core,
+        "core_degraded": degraded_core,
+        "core_not_ok": not_ok_core,
+        "core_period_end": periods[-1] if periods else None,
+        "secondary_degraded": secondary_degraded,
+        "secondary_fallback": secondary_fallback,
+        "secondary_fy_proxy": secondary_fy_proxy,
+        "secondary_count": len(secondary_fallback),
+    }
+
+
+def fallback_reasons_for_ticker(
+    conn, ticker: str, metric_names: Sequence[str] | None = None
+) -> dict[str, dict]:
+    """Read concise fallback reason payloads for a ticker's latest metrics."""
+    ticker = str(ticker or "").upper()
+    if metric_names is None:
+        try:
+            names = [
+                str(row[0]) for row in conn.execute(
+                    "SELECT DISTINCT metric_name FROM fundamental_metrics WHERE ticker=?",
+                    (ticker,),
+                ).fetchall()
+            ]
+        except Exception:
+            names = []
+    else:
+        names = list(metric_names)
+    out: dict[str, dict] = {}
+    for name in names:
+        metric = _latest_metric(conn, ticker, name)
+        payload: dict = {}
+        if metric.get("inputs_json"):
+            try:
+                payload = json.loads(metric["inputs_json"])
+            except (TypeError, ValueError):
+                payload = {}
+        message = str(payload.get("fallback_message") or "").strip()
+        reason = str(payload.get("fallback_reason") or "").strip()
+        advice = str(payload.get("fallback_advice") or "").strip()
+        if not message and reason:
+            message = f"{reason} {advice or FALLBACK_REASON_ADVICE}".strip()
+        if not message:
+            continue
+        out[name] = {
+            "metric": name,
+            "code": payload.get("fallback_code"),
+            "reason": reason or message,
+            "advice": advice or FALLBACK_REASON_ADVICE,
+            "message": message,
+            "status": metric.get("status"),
+            "ttm_method": payload.get("ttm_method"),
+            "ttm_period_end": payload.get("ttm_period_end"),
+            "line": payload.get("fallback_line"),
+            "missing_periods": payload.get("fallback_missing_periods") or [],
+            "available_periods": payload.get("fallback_available_periods"),
+            "required_periods": payload.get("fallback_required_periods"),
+        }
+    return out
 
 
 BALANCE_SHEET_SUPPLEMENTAL_ITEMS = (
@@ -2417,12 +3386,14 @@ def _latest_macro(conn, series_code: str) -> float | None:
 def _net_debt(conn, ticker: str) -> tuple[float | None, str | None]:
     short_debt = _latest_bs(conn, ticker, "short_term_debt")
     long_debt = _latest_bs(conn, ticker, "long_term_debt")
-    cash = _latest_bs(conn, ticker, "cash_and_equivalents")
-    if short_debt is None and long_debt is None:
-        return None, "DEBT_MISSING"
+    cash_meta, cash_flag = _net_debt_cash_meta(conn, ticker, _company(conn, ticker))
+    cash = _f(cash_meta["value_usd"]) if cash_meta else None
+    total_debt, debt_flags = _sum_debt_components(short_debt, long_debt)
+    if total_debt is None:
+        return None, (debt_flags[0] if debt_flags else "DEBT_MISSING")
     if cash is None:
         return None, "CASH_MISSING"
-    return (short_debt or 0.0) + (long_debt or 0.0) - cash, None
+    return total_debt - cash, (cash_flag or None)
 
 
 def _non_adr_share_denominator_override(
@@ -2434,7 +3405,7 @@ def _non_adr_share_denominator_override(
     Only applies to US 10-K/10-Q filers (not 20-F/40-F/6-K ADR filers such as
     TSM/ASML/NOK, and never to Bank/BDC logic such as JPM/ARCC). When Yahoo's
     market_daily.shares_outstanding reflects one share class and diverges by
-    more than 15% from both total diluted shares and market_cap / price, use
+    more than 3% from both total diluted shares and market_cap / price, use
     total diluted shares (fallback market_cap / price) for per-share valuation.
     """
     try:
@@ -2488,16 +3459,17 @@ def _non_adr_share_denominator_override(
         ]
         if not references or market_shares <= 0:
             return None
-        # Must diverge >15% from every available reference; if either total
+        # Must diverge >3% from every available reference; if either total
         # diluted shares or market_cap/price agrees, this is not a single-class
-        # share-count mismatch (e.g. INTC buyback timing, META at -13%).
+        # share-count mismatch (e.g. INTC/IONQ/TMDX where current market shares
+        # already match market_cap/price).
         for reference in references:
-            if abs(market_shares / reference - 1.0) <= 0.15:
+            if abs(market_shares / reference - 1.0) <= 0.03:
                 return None
         target = diluted_total or market_cap_per_share
         if target is None or target <= 0:
             return None
-        if abs(market_shares - target) / max(market_shares, target) <= 0.15:
+        if abs(market_shares - target) / max(market_shares, target) <= 0.03:
             return None
         return target
     except sqlite3.Error:
@@ -2522,11 +3494,13 @@ def _shares_for_valuation(conn, ticker: str, company: sqlite3.Row, market: sqlit
 
 def _market_cap_shares(conn, ticker: str, company: sqlite3.Row,
                        market: sqlite3.Row | None) -> float | None:
-    """Diluted shares (ordinary → ADS via ADR ratio) for market cap only."""
-    diluted = _latest_fy(conn, ticker, "IS", "shares_diluted_wa")
-    ratio = _f(company["adr_ratio"]) or 1.0
-    if diluted is not None and diluted > 0:
-        return diluted / ratio
+    """Current market share count aligned with the latest price.
+
+    Uses ``_shares_for_valuation`` (current market shares, with the non-ADR
+    multi-class override applied) rather than stale prior-FY diluted shares, so
+    market cap (= price × shares) matches the price date. ADR rules stay inside
+    ``_shares_for_valuation``.
+    """
     return _shares_for_valuation(conn, ticker, company, market)
 
 
@@ -2599,33 +3573,417 @@ def _split_eps_series(conn, ticker: str) -> dict[int, float]:
     return result
 
 
-def _rolling_ttm_value(conn, ticker: str, statement_type: str,
-                       line_item: str) -> float | None:
+def _canonical_status_filter(conn, alias: str = "") -> str:
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(canonical_financials)")}
+    except Exception:
+        cols = set()
+    if "status" not in cols:
+        return ""
+    prefix = f"{alias}." if alias else ""
+    return f" AND COALESCE({prefix}status,'ACTIVE') != 'SUPERSEDED'"
+
+
+def _db_date(value) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
+
+
+def _db_match_prior(rows: list[dict], current: dict) -> dict | None:
+    end = current.get("period_end_date")
+    if end is None:
+        return None
+    try:
+        target = end.replace(year=end.year - 1)
+    except ValueError:
+        target = end.replace(year=end.year - 1, day=28)
+    matches = [
+        row for row in rows
+        if row is not current and row.get("period_end_date") is not None
+        and abs((row["period_end_date"] - target).days) <= 20
+        and row.get("value_usd") is not None
+    ]
+    if not matches:
+        return None
+    return max(matches, key=lambda row: row["period_end_date"])
+
+
+def _latest_flow_period_end(conn, ticker: str) -> date | None:
+    row = conn.execute(
+        "SELECT MAX(period_end_date) FROM canonical_financials"
+        " WHERE ticker=? AND statement_type IN ('IS','CF')"
+        " AND period_type IN ('Q','H','9M','Y')",
+        (ticker.upper(),),
+    ).fetchone()
+    return _db_date(row[0]) if row and row[0] else None
+
+
+def _cadence_ttm_entry(
+    rows: list[dict],
+    latest_flow_end: date | None = None,
+    line_item: str | None = None,
+) -> dict:
+    """DB-side cadence-aware TTM mirroring canonical.compute_ttm.
+
+    Direct 4-quarter (and 2x6M) windows may include SUPERSEDED boundary rows
+    (e.g. Q4'25 SUPERSEDED + Q1'26..Q3'26 ACTIVE). Per-metric completeness is
+    strict: every period in the window must carry a non-null value and the
+    window must end at the latest flow anchor, else YTD/FY_PROXY fallback.
+    TTM revenue QUARTERS/HALVES outside 0.5x–2.0x of latest SEC_20F FY revenue
+    falls back immediately to FY_PROXY/DEGRADED. FY_PROXY itself is rejected
+    when the annual period is older than 24 months vs the latest flow anchor.
+    """
+    def _is_active(row: dict) -> bool:
+        return str(row.get("status") or "ACTIVE").upper() != "SUPERSEDED"
+
+    def _latest_active_remark() -> str | None:
+        active_remarks = [
+            r for r in rows
+            if _is_active(r)
+            and r.get("period_end_date") is not None
+            and str(r.get("remark") or "").strip()
+        ]
+        if not active_remarks:
+            return None
+        latest = max(active_remarks, key=lambda r: r["period_end_date"])
+        return str(latest["remark"]).strip()
+
+    def _entry(value, method: str, period_end, remark=None) -> dict:
+        basis = (
+            "TTM" if method in ("QUARTERS", "HALVES", "YTD")
+            else ("FY_PROXY" if method == "FY_PROXY" else "NA")
+        )
+        return {
+            "value": value,
+            "method": method,
+            "period_basis": basis,
+            "is_proxy": method == "FY_PROXY",
+            "period_end": period_end.isoformat() if hasattr(period_end, "isoformat") else period_end,
+            "remark": remark if remark is not None else _latest_active_remark(),
+        }
+
+    def _apply_revenue_scale_guard(value, method: str, period_end) -> dict:
+        if line_item not in (None, "revenue") or method not in ("QUARTERS", "HALVES"):
+            return _entry(value, method, period_end)
+        if value is None:
+            return _entry(value, method, period_end)
+        fy_rows = [
+            r for r in rows
+            if r.get("period_type") == "Y"
+            and r.get("value_usd") is not None
+            and str(r.get("source") or "").upper() == "SEC_20F"
+        ]
+        if not fy_rows:
+            return _entry(value, method, period_end)
+        fy = max(fy_rows, key=lambda r: r["period_end_date"])
+        fy_value = float(fy["value_usd"])
+        if fy_value <= 0:
+            return _entry(value, method, period_end)
+        ratio = float(value) / fy_value
+        if ratio < TTM_FY_SCALE_MIN or ratio > TTM_FY_SCALE_MAX:
+            return _entry(fy_value, "FY_PROXY", fy["period_end_date"])
+        return _entry(value, method, period_end)
+
+    def _contiguous(window: list[dict]) -> bool:
+        for prev, cur in zip(window, window[1:]):
+            if not prev.get("period_end_date") or not cur.get("period_start_date"):
+                return False
+            gap = (cur["period_start_date"] - prev["period_end_date"]).days
+            if not (1 <= gap <= 10):
+                return False
+        return True
+
+    latest_anchor = latest_flow_end or max(
+        (r["period_end_date"] for r in rows if r.get("period_end_date")),
+        default=None,
+    )
+    active = [r for r in rows if _is_active(r) and r.get("value_usd") is not None]
+    # Priority 1: four contiguous standalone 3M quarters, allowing
+    # SUPERSEDED boundary rows inside the latest 12-month window.
+    all_quarters = sorted(
+        (r for r in rows
+         if r.get("period_type") == "Q"
+         and r.get("period_end_date") is not None),
+        key=lambda r: r["period_end_date"],
+    )
+    if len(all_quarters) >= 4:
+        window = all_quarters[-4:]
+        anchor_ok = latest_anchor is None or window[-1]["period_end_date"] == latest_anchor
+        if _contiguous(window) and anchor_ok and all(
+            row.get("value_usd") is not None for row in window
+        ):
+            return _apply_revenue_scale_guard(
+                sum(float(row["value_usd"]) for row in window),
+                "QUARTERS",
+                window[-1]["period_end_date"],
+            )
+    # Priority 2: standalone semi-annual (6M) pairs, including SUPERSEDED
+    # boundary halves from the prior fiscal year.
+    halves = sorted(
+        (r for r in rows
+         if r.get("period_type") == "H"
+         and r.get("period_end_date") is not None),
+        key=lambda r: r["period_end_date"],
+    )
+    if len(halves) >= 2:
+        window = halves[-2:]
+        anchor_ok = latest_anchor is None or window[-1]["period_end_date"] == latest_anchor
+        if _contiguous(window) and anchor_ok and all(
+            row.get("value_usd") is not None for row in window
+        ):
+            return _apply_revenue_scale_guard(
+                sum(float(row["value_usd"]) for row in window),
+                "HALVES",
+                window[-1]["period_end_date"],
+            )
+    for current_type in ("9M", "H"):
+        current_rows = sorted(
+            (r for r in active if r.get("period_type") == current_type),
+            key=lambda r: r["period_end_date"],
+        )
+        if not current_rows:
+            continue
+        current = current_rows[-1]
+        annuals = sorted(
+            (r for r in active if r.get("period_type") == "Y"
+             and r["period_end_date"] < current["period_end_date"]),
+            key=lambda r: r["period_end_date"],
+        )
+        if not annuals:
+            continue
+        annual = annuals[-1]
+        if (current["period_end_date"] - annual["period_end_date"]).days > 400:
+            continue
+        prior = _db_match_prior(
+            [r for r in rows if r.get("period_type") == current_type], current
+        )
+        if prior is not None:
+            value = (float(annual["value_usd"]) + float(current["value_usd"])
+                     - float(prior["value_usd"]))
+            return _entry(value, "YTD", current["period_end_date"])
+    active_q = sorted(
+        (r for r in active if r.get("period_type") == "Q"),
+        key=lambda r: r["period_end_date"],
+    )
+    annuals = sorted(
+        (r for r in active if r.get("period_type") == "Y"),
+        key=lambda r: r["period_end_date"],
+    )
+    if active_q and annuals:
+        current_q = active_q[-1]
+        annual = next(
+            (r for r in reversed(annuals)
+             if r["period_end_date"] < current_q["period_end_date"]), None
+        )
+        if annual is not None:
+            post_fy = [q for q in active_q if q["period_end_date"] > annual["period_end_date"]]
+            if 1 <= len(post_fy) <= 3:
+                first_q = post_fy[0]
+                q_start = first_q.get("period_start_date")
+                start_ok = (
+                    q_start is not None
+                    and 1 <= (q_start - annual["period_end_date"]).days <= 10
+                )
+                contiguous_ok = all(
+                    prev.get("period_end_date") is not None
+                    and cur.get("period_start_date") is not None
+                    and 1 <= (cur["period_start_date"] - prev["period_end_date"]).days <= 10
+                    for prev, cur in zip(post_fy, post_fy[1:])
+                )
+            else:
+                start_ok = False
+                contiguous_ok = False
+            if 1 <= len(post_fy) <= 3 and start_ok and contiguous_ok:
+                all_q = [r for r in rows if r.get("period_type") == "Q"]
+                prior_values = []
+                for q in post_fy:
+                    prior = _db_match_prior([r for r in all_q if r is not q], q)
+                    if prior is None:
+                        prior_values = []
+                        break
+                    prior_values.append(float(prior["value_usd"]))
+                if prior_values:
+                    value = (float(annual["value_usd"])
+                             + sum(float(q["value_usd"]) for q in post_fy)
+                             - sum(prior_values))
+                    return _entry(value, "YTD", post_fy[-1]["period_end_date"])
+    annual = sorted(
+        (r for r in active if r.get("period_type") == "Y"),
+        key=lambda r: r["period_end_date"],
+    )
+    if annual:
+        latest = annual[-1]
+        anchor = latest_flow_end or max(
+            (r["period_end_date"] for r in rows if r.get("period_end_date")),
+            default=None,
+        )
+        if not fy_proxy_within_horizon(latest["period_end_date"], anchor):
+            return _entry(None, "NA", None)
+        return _entry(float(latest["value_usd"]), "FY_PROXY", latest["period_end_date"])
+    return _entry(None, "NA", None)
+
+
+def _db_flow_rows(conn, ticker: str, statement_type: str, line_item: str) -> list[dict]:
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(canonical_financials)")}
+    except Exception:
+        columns = set()
+    status_sql = "status" if "status" in columns else "'ACTIVE' AS status"
+    remark_sql = "remark" if "remark" in columns else "NULL AS remark"
+    source_sql = "source" if "source" in columns else "NULL AS source"
     rows = conn.execute(
-        "SELECT value_usd, period_start_date, period_end_date FROM canonical_financials"
-        " WHERE ticker=? AND statement_type=? AND line_item=? AND period_type='Q'"
-        " AND value_usd IS NOT NULL ORDER BY period_end_date DESC LIMIT 4",
+        f"SELECT period_type, period_start_date, period_end_date, value_usd, {status_sql},"
+        f" {remark_sql}, {source_sql}"
+        " FROM canonical_financials WHERE ticker=? AND statement_type=? AND line_item=?"
+        " AND period_type IN ('Q','H','9M','Y')"
+        " ORDER BY period_end_date",
         (ticker.upper(), statement_type, line_item),
     ).fetchall()
-    if len(rows) != 4:
+    out = []
+    for row in rows:
+        d = dict(row)
+        value_raw = d.get("value_usd")
+        out.append({
+            "period_type": d.get("period_type"),
+            "period_start_date": _db_date(d.get("period_start_date")),
+            "period_end_date": _db_date(d.get("period_end_date")),
+            "value_usd": float(value_raw) if value_raw is not None else None,
+            "status": d.get("status") or "ACTIVE",
+            "remark": d.get("remark"),
+            "source": d.get("source"),
+        })
+    return out
+
+
+def _rolling_ttm_value(conn, ticker: str, statement_type: str,
+                       line_item: str) -> float | None:
+    entry = _cadence_ttm_entry(
+        _db_flow_rows(conn, ticker, statement_type, line_item),
+        latest_flow_end=_latest_flow_period_end(conn, ticker),
+        line_item=line_item,
+    )
+    if entry.get("value") is None or entry.get("method") in ("FY_PROXY", "NA"):
         return None
-    ordered = list(reversed(rows))
-    for previous, current in zip(ordered, ordered[1:]):
-        if previous["period_end_date"] is None or current["period_start_date"] is None:
-            return None
-        gap = (date.fromisoformat(current["period_start_date"])
-               - date.fromisoformat(previous["period_end_date"])).days
-        if not (1 <= gap <= 10):
-            return None
-    return sum(float(row["value_usd"]) for row in ordered)
+    return float(entry["value"])
+
+
+def _latest_fy_with_date(conn, ticker: str, statement_type: str,
+                         line_item: str) -> tuple[float | None, date | None]:
+    row = conn.execute(
+        "SELECT value_usd, period_end_date FROM canonical_financials"
+        " WHERE ticker=? AND statement_type=? AND line_item=? AND period_type='Y'"
+        " AND value_usd IS NOT NULL ORDER BY period_end_date DESC LIMIT 1",
+        (ticker.upper(), statement_type, line_item),
+    ).fetchone()
+    if not row:
+        return None, None
+    return _f(row[0]), _db_date(row[1])
 
 
 def _ttm_line(conn, ticker: str, statement_type: str, line_item: str) -> float | None:
-    """TTM if four contiguous quarters exist; otherwise latest FY."""
+    """TTM if cadence rules complete; otherwise recent FY within horizon."""
     value = _rolling_ttm_value(conn, ticker, statement_type, line_item)
     if value is not None:
         return value
-    return _latest_fy(conn, ticker, statement_type, line_item)
+    fy_value, fy_end = _latest_fy_with_date(conn, ticker, statement_type, line_item)
+    if fy_value is None:
+        return None
+    if not fy_proxy_within_horizon(fy_end, _latest_flow_period_end(conn, ticker)):
+        return None
+    return fy_value
+
+
+def _ttm_period_entry(conn, ticker: str, statement_type: str,
+                      line_item: str) -> dict:
+    """Cadence-aware TTM (3M/6M/9M) or latest FY, with method/period end."""
+    entry = _cadence_ttm_entry(
+        _db_flow_rows(conn, ticker, statement_type, line_item),
+        latest_flow_end=_latest_flow_period_end(conn, ticker),
+        line_item=line_item,
+    )
+    if entry.get("method") == "NA":
+        return {"value": None, "method": "NA", "period_end": None}
+    return entry
+
+
+def _annual_history_map(conn, ticker: str, statement_type: str,
+                        line_item: str) -> dict[str, float]:
+    rows = conn.execute(
+        "SELECT period_end_date, value_usd FROM canonical_financials"
+        " WHERE ticker=? AND statement_type=? AND line_item=? AND period_type='Y'"
+        " AND value_usd IS NOT NULL ORDER BY period_end_date",
+        (ticker.upper(), statement_type, line_item),
+    ).fetchall()
+    return {
+        str(row["period_end_date"])[:10]: float(row["value_usd"])
+        for row in rows
+    }
+
+
+def _paired_flow_values(conn, ticker: str, specs: Sequence[tuple[str, str]]) -> dict:
+    """Return values for flow items on one common period basis.
+
+    Preference order:
+      1. TTM from four contiguous quarters — only when every requested item has
+         the same QUARTERS period-end (or every item is FY_PROXY on the same
+         annual period-end).
+      2. Common fiscal year-end where every requested item has an annual value.
+      3. No pair available: values stay None (never mix TTM numerator with FY
+         denominator or vice versa).
+    """
+    entries = [
+        _ttm_period_entry(conn, ticker, stmt, item) for stmt, item in specs
+    ]
+    keys = [item for _, item in specs]
+    same_period_entries = [
+        entry for entry in entries
+        if entry.get("value") is not None
+        and entry.get("method") in ("QUARTERS", "HALVES", "YTD", "FY_PROXY")
+        and entry.get("period_end") is not None
+    ]
+    if len(same_period_entries) == len(entries):
+        methods = {entry["method"] for entry in entries}
+        periods = {str(entry["period_end"])[:10] for entry in entries}
+        if len(methods) == 1 and len(periods) == 1:
+            return {
+                "values": {
+                    key: float(entry["value"]) for key, entry in zip(keys, entries)
+                },
+                "method": next(iter(methods)),
+                "period_end": next(iter(periods)),
+            }
+    histories = [
+        _annual_history_map(conn, ticker, stmt, item) for stmt, item in specs
+    ]
+    common = set(histories[0]) if histories else set()
+    for history in histories[1:]:
+        common &= set(history)
+    anchor = _latest_flow_period_end(conn, ticker)
+    common = {
+        period for period in common
+        if fy_proxy_within_horizon(_db_date(period), anchor)
+    }
+    if common:
+        period_end = max(common)
+        return {
+            "values": {
+                key: float(history[period_end])
+                for key, history in zip(keys, histories)
+            },
+            "method": "FY_PROXY",
+            "period_end": period_end,
+        }
+    return {
+        "values": {key: None for key in keys},
+        "method": "NA",
+        "period_end": None,
+    }
 
 
 def _latest_bs_pair(conn, ticker: str, line_item: str) -> tuple[float | None, float | None]:
@@ -2680,9 +4038,9 @@ def _roiic_values(annual: dict[int, dict[str, float]]) -> tuple[float | None, fl
         long = values.get("long_term_debt")
         equity = values.get("total_equity")
         cash = values.get("cash_and_equivalents")
-        if equity is None or cash is None or (short is None and long is None):
+        if equity is None or cash is None or short is None or long is None:
             return None
-        return (short or 0.0) + (long or 0.0) + equity - cash
+        return short + long + equity - cash
 
     if not annual:
         return None, None
@@ -2771,7 +4129,7 @@ def _metric_reference(conn, ticker: str, metric_name: str, line_item: str) -> st
         row = conn.execute(
             "SELECT c.fiscal_year, c.fiscal_period, c.quality_flags, f.form_type"
             " FROM canonical_financials c LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
-            " WHERE c.ticker=? AND c.line_item=? AND c.period_end_date=? AND c.period_type='Q'"
+            " WHERE c.ticker=? AND c.line_item=? AND c.period_end_date=? AND c.period_type IN ('Q','H')"
             " ORDER BY CASE WHEN f.form_type='6-K' THEN 0 ELSE 1 END LIMIT 1",
             (ticker.upper(), line_item, anchor),
         ).fetchone()
@@ -2908,6 +4266,15 @@ def compute_segment_analysis(conn, ticker: str) -> dict:
         str(row.get("period_end") or ""), str(row.get("dimension_type") or ""),
         str(row.get("segment_name") or ""),
     ))
+    # Suppress parent/subtotal aggregates and overlapping broad geography rows
+    # even when legacy rows are already stored in SQLite.
+    rows, suppressed_rows = filter_segment_aggregate_rows(rows)
+    suppressed_by_dim_period: dict[tuple[str, str], list[dict]] = {}
+    for suppressed in suppressed_rows:
+        suppressed_by_dim_period.setdefault((
+            str(suppressed.get("dimension_type") or ""),
+            str(suppressed.get("period_end") or ""),
+        ), []).append(suppressed)
     # share of revenue within each period/dimension
     totals: dict[tuple, float] = {}
     for row in rows:
@@ -2992,6 +4359,7 @@ def compute_segment_analysis(conn, ticker: str) -> dict:
             "segment_ebitda_usd": _to_usd(ebitda),
             "pie_share_pct": None,
         })
+    overlap_suppressed_indices: set[int] = set()
     periods = sorted({row["period_end"] for row in output})
     annual_periods = sorted({row["period_end"] for row in output if row["period_type"] == "FY"})
     quarter_periods = sorted({row["period_end"] for row in output if row["period_type"].startswith("Q")})
@@ -3000,6 +4368,24 @@ def compute_segment_analysis(conn, ticker: str) -> dict:
     revenue_mix: dict[str, dict] = {}
     adjustments: list[dict] = []
     segment_orders: dict[str, list[str]] = {}
+    annual_revenue_usd: dict[str, float] = {}
+    try:
+        for revenue_row in conn.execute(
+            "SELECT period_end_date, value_usd FROM canonical_financials"
+            " WHERE ticker=? AND statement_type='IS' AND line_item='revenue'"
+            " AND period_type='Y' AND value_usd IS NOT NULL",
+            (ticker,),
+        ).fetchall():
+            end_key = str(revenue_row["period_end_date"] if hasattr(revenue_row, "keys") else revenue_row[0])[:10]
+            value_raw = revenue_row["value_usd"] if hasattr(revenue_row, "keys") else revenue_row[1]
+            value = _f(value_raw)
+            if end_key and value is not None and value > 0:
+                annual_revenue_usd[end_key] = float(value)
+    except Exception:
+        annual_revenue_usd = {}
+
+    UNDISCLOSED_RESIDUAL_LABEL = "Unallocated / Undisclosed (Residual)"
+
     for dimension in sorted({row["dimension_type"] for row in output}):
         fy_rows = [row for row in output
                    if row["dimension_type"] == dimension
@@ -3019,6 +4405,14 @@ def compute_segment_analysis(conn, ticker: str) -> dict:
             ),
         )
         segment_orders[dimension] = [row["segment_name"] for row in ordered_current]
+        for suppressed in suppressed_by_dim_period.get((dimension, str(latest)), []):
+            adjustments.append({
+                "dimension_type": dimension,
+                "segment_name": suppressed.get("segment_name"),
+                "revenue": suppressed.get("revenue"),
+                "period_end": latest,
+                "reason": suppressed.get("suppressed_reason") or "PARENT_SUBTOTAL",
+            })
         active = []
         for row in current:
             revenue = row.get("revenue")
@@ -3047,33 +4441,219 @@ def compute_segment_analysis(conn, ticker: str) -> dict:
                 str(row.get("segment_name") or ""),
             ),
         )
-        pie_total = sum(float(row["revenue"]) for row in active
-                        if row.get("revenue") is not None and row["revenue"] > 0)
-        for row in active:
-            row["pie_share_pct"] = (
-                float(row["revenue"]) / pie_total * 100.0 if pie_total > 0 else None
-            )
+        positive_active = [
+            row for row in active
+            if row.get("revenue") is not None and row["revenue"] > 0
+        ]
+        usd_values = [row.get("revenue_usd") for row in positive_active]
+        usd_complete = bool(positive_active) and all(
+            value is not None for value in usd_values
+        )
+        pie_uses_usd = bool(usd_complete and (
+            reporting_currency != "USD" or all(row.get("fx_to_usd") == 1.0
+                                               for row in positive_active)
+        ))
+        # Overlapping alternative disaggregations (e.g. multiple XBRL axes
+        # summing to the same consolidated revenue) would otherwise double
+        # count. Use the consolidated revenue as an anchor and keep one
+        # non-overlapping partition when active rows materially exceed it.
+        consolidated_for_overlap = annual_revenue_usd.get(str(latest)[:10])
+        if (pie_uses_usd and consolidated_for_overlap
+                and dimension != "GEOGRAPHY" and len(positive_active) >= 3):
+            total_usd_active = sum(float(row["revenue_usd"])
+                                   for row in positive_active)
+            if total_usd_active > consolidated_for_overlap * 1.75:
+                ordered_overlap = sorted(
+                    positive_active,
+                    key=lambda row: float(row["revenue_usd"]),
+                    reverse=True,
+                )
+                vals = [float(row["revenue_usd"]) for row in ordered_overlap]
+                target = float(consolidated_for_overlap)
+                tolerance = 0.05
+                best_indices: tuple[int, ...] | None = None
+                best_score: tuple | None = None
+                nodes = 0
+                node_cap = 120000
+                chosen_positions: list[int] = []
+
+                def _search_overlap(start: int, current: float) -> None:
+                    nonlocal best_indices, best_score, nodes
+                    nodes += 1
+                    if nodes > node_cap:
+                        return
+                    if chosen_positions and abs(current - target) <= target * tolerance:
+                        if len(chosen_positions) >= 2:
+                            matched_vals = [vals[pos] for pos in chosen_positions]
+                            score = (
+                                max(matched_vals),
+                                -len(chosen_positions),
+                                -abs(current - target),
+                            )
+                            if best_score is None or score > best_score:
+                                best_score = score
+                                best_indices = tuple(chosen_positions)
+                                if abs(current - target) <= 1e-6 and len(chosen_positions) == 2:
+                                    return
+                    if start >= len(ordered_overlap):
+                        return
+                    if current > target * (1.0 + tolerance) + 1e-6:
+                        return
+                    for pos in range(start, len(ordered_overlap)):
+                        value = vals[pos]
+                        if current + value > target * (1.0 + tolerance) + 1e-6:
+                            continue
+                        chosen_positions.append(pos)
+                        _search_overlap(pos + 1, current + value)
+                        chosen_positions.pop()
+                        if nodes > node_cap:
+                            return
+                        if (best_indices is not None
+                                and abs(sum(vals[p] for p in best_indices) - target)
+                                <= 1e-6 and len(best_indices) == 2):
+                            return
+
+                _search_overlap(0, 0.0)
+                if best_indices is not None and len(best_indices) < len(ordered_overlap):
+                    kept_overlap = [ordered_overlap[pos] for pos in best_indices]
+                    kept_ids = {id(row) for row in kept_overlap}
+                    for row in positive_active:
+                        if id(row) not in kept_ids:
+                            adjustments.append({
+                                "dimension_type": dimension,
+                                "segment_name": row.get("segment_name"),
+                                "revenue": row.get("revenue"),
+                                "period_end": latest,
+                                "reason": "OVERLAPPING_PARTITION",
+                            })
+                            for out_index, out_row in enumerate(output):
+                                if out_row is row:
+                                    overlap_suppressed_indices.add(out_index)
+                                    break
+                    positive_active = kept_overlap
+                    for out_row in output:
+                        if out_row in positive_active:
+                            out_row["pie_share_pct"] = None
+                    usd_values = [row.get("revenue_usd") for row in positive_active]
+                    pie_total = sum(float(value) for value in usd_values
+                                    if value is not None)
+                    pie_total_local = sum(float(row["revenue"])
+                                          for row in positive_active)
+                    kept_revenue_total = pie_total_local
+                    for out_row in output:
+                        if (out_row in positive_active and out_row.get("revenue") is not None
+                                and kept_revenue_total > 0):
+                            out_row["share_pct"] = (
+                                float(out_row["revenue"]) / kept_revenue_total * 100.0
+                            )
+                    active = sorted(
+                        positive_active,
+                        key=lambda row: (
+                            row.get("revenue") is None,
+                            -(float(row.get("revenue") or 0)),
+                            str(row.get("segment_name") or ""),
+                        ),
+                    )
+        pie_total_local = sum(float(row["revenue"]) for row in positive_active)
+        if pie_uses_usd:
+            usd_values = [row.get("revenue_usd") for row in positive_active]
+            pie_total = sum(float(value) for value in usd_values if value is not None)
+            pie_total_currency = "USD"
+        else:
+            pie_total = pie_total_local
+            pie_total_currency = reporting_currency or "LOCAL"
+        for row in positive_active:
+            if pie_uses_usd and row.get("revenue_usd") is not None and pie_total > 0:
+                row["pie_share_pct"] = (
+                    float(row["revenue_usd"]) / pie_total * 100.0
+                )
+            else:
+                row["pie_share_pct"] = (
+                    float(row["revenue"]) / pie_total * 100.0
+                    if pie_total > 0 else None
+                )
+        # Undisclosed residual: disclosed geography rows can legitimately sum
+        # to less than consolidated revenue (e.g. only select countries are
+        # tagged in XBRL). Label the gap explicitly in USD.
+        residual_row = None
+        if dimension == "GEOGRAPHY" and pie_uses_usd and pie_total > 0:
+            consolidated_usd = annual_revenue_usd.get(str(latest)[:10])
+            if consolidated_usd is not None and consolidated_usd > pie_total:
+                residual_usd = consolidated_usd - pie_total
+                if residual_usd > 0.02 * consolidated_usd:
+                    first_row = positive_active[0]
+                    fx_rate = _f(first_row.get("fx_to_usd")) or 1.0
+                    residual_local = residual_usd / fx_rate if fx_rate else None
+                    residual_row = {
+                        "ticker": ticker,
+                        "fiscal_year": first_row.get("fiscal_year"),
+                        "period_end": latest,
+                        "period_type": "FY",
+                        "dimension_type": dimension,
+                        "segment_name": UNDISCLOSED_RESIDUAL_LABEL,
+                        "revenue": residual_local,
+                        "cost_of_revenue": None,
+                        "operating_income": None,
+                        "segment_da": None,
+                        "source_tag": "UNDISCLOSED_RESIDUAL",
+                        "fx_to_usd": fx_rate,
+                        "revenue_usd": residual_usd,
+                        "cost_of_revenue_usd": None,
+                        "operating_income_usd": None,
+                        "segment_da_usd": None,
+                        "segment_ebitda": None,
+                        "segment_ebitda_usd": None,
+                        "gross_margin_pct": None,
+                        "operating_margin_pct": None,
+                        "yoy_pct": None,
+                        "cagr_3y_pct": None,
+                        "is_residual": True,
+                        "residual_reason": "UNDISCLOSED_RESIDUAL",
+                    }
+                    new_total = pie_total + residual_usd
+                    residual_row["pie_share_pct"] = residual_usd / new_total * 100.0
+                    for row in positive_active:
+                        if row.get("revenue_usd") is not None and new_total > 0:
+                            row["pie_share_pct"] = (
+                                float(row["revenue_usd"]) / new_total * 100.0
+                            )
+                    active = sorted(
+                        positive_active + [residual_row],
+                        key=lambda row: (
+                            row.get("revenue") is None,
+                            -(float(row.get("revenue") or 0)),
+                            str(row.get("segment_name") or ""),
+                        ),
+                    )
+                    pie_total = new_total
         revenue_mix[dimension] = {
             "period_end": latest,
             "rows": active,
             "pie_total": pie_total,
+            "pie_total_local": pie_total_local,
+            "pie_total_currency": pie_total_currency,
+            "residual_row": residual_row,
             "adjustments_eliminations": [
                 item for item in adjustments
                 if item["dimension_type"] == dimension
             ],
         }
+    visible_output = [
+        row for index, row in enumerate(output)
+        if index not in overlap_suppressed_indices
+    ]
     return {
         "ticker": ticker,
-        "rows": output,
+        "rows": visible_output,
         "periods": periods,
         "annual_periods": annual_periods,
         "latest_period": quarter_periods[-1] if quarter_periods else (periods[-1] if periods else None),
-        "geography": geography,
-        "geographic_mix": sort_geographic_rows([
-            row for row in geography
-            if row.get("period_end") == latest_fy.get("GEOGRAPHY")
-        ]),
-        "dimensions": sorted({row["dimension_type"] for row in output}),
+        "geography": [row for row in visible_output
+                      if row["dimension_type"] == "GEOGRAPHY"],
+        "geographic_mix": sort_geographic_rows(
+            revenue_mix.get("GEOGRAPHY", {}).get("rows", [])
+        ),
+        "dimensions": sorted({row["dimension_type"] for row in visible_output}),
         "latest_fy": latest_fy,
         "latest_fy_date": max(latest_fy.values()) if latest_fy else None,
         "latest_fy_rows": [row for part in revenue_mix.values() for row in part["rows"]],
@@ -3566,47 +5146,72 @@ def compute_financial_income_breakdown(conn, ticker: str) -> dict:
     )
     series_by_item = {item: _canonical_series(conn, ticker, item) for _, item in definitions}
     annual_by_item = {item: _annual_map(rows) for item, rows in series_by_item.items()}
-    annual_by_item["interest_expense"] = _annual_map(
-        _canonical_series(conn, ticker, "interest_expense")
-    )
-    annual_by_item["provision_credit_losses"] = _annual_map(
-        _canonical_series(conn, ticker, "provision_credit_losses")
-    )
-    annual_years = sorted({year for values in annual_by_item.values() for year in values})
+    # Expenses / contra-revenue are never income components. Keep them in
+    # separate maps so total_income and component shares only aggregate true
+    # revenue/income lines (NII/fees/dividends/PIK/portfolio gains).
+    expense_by_item = {
+        "interest_expense": _annual_map(
+            _canonical_series(conn, ticker, "interest_expense")
+        ),
+        "provision_credit_losses": _annual_map(
+            _canonical_series(conn, ticker, "provision_credit_losses")
+        ),
+    }
+    annual_years = sorted({
+        year
+        for values in (*annual_by_item.values(), *expense_by_item.values())
+        for year in values
+    })
     latest_year = annual_years[-1] if annual_years else None
-    total_by_year: dict[int, float] = {}
-    for year in annual_years:
-        positive = [
-            values.get(year, {}).get("value") for values in annual_by_item.values()
-            if values.get(year, {}).get("value") is not None
-            and values[year]["value"] > 0
+    total_by_year: dict[int, float | None] = {}
+    component_years = sorted({
+        year for values in annual_by_item.values() for year in values
+    })
+    latest_component_year = component_years[-1] if component_years else None
+    for year in component_years:
+        components = [
+            values[year]["value"] for values in annual_by_item.values()
+            if year in values and values[year].get("value") is not None
         ]
-        total_by_year[year] = sum(positive) if positive else None
+        total_by_year[year] = sum(components) if components else None
 
     components = []
+    total_latest = (
+        total_by_year.get(latest_component_year)
+        if latest_component_year is not None else None
+    )
     for label, item in definitions:
         annual = annual_by_item[item]
         quarters = _quarter_map(series_by_item[item])
         annual_values = {year: data["value"] for year, data in annual.items()}
-        latest_annual = annual_values.get(latest_year) if latest_year is not None else None
+        latest_annual = (
+            annual_values.get(latest_component_year)
+            if latest_component_year is not None else None
+        )
         latest_q_period = max(quarters) if quarters else None
         latest_quarter = quarters[latest_q_period]["value"] if latest_q_period else None
         if latest_annual is None and latest_quarter is None and not annual_values and not quarters:
             continue
-        prior_year = latest_year - 1 if latest_year is not None else None
+        prior_year = latest_component_year - 1 if latest_component_year is not None else None
         prior_annual = annual_values.get(prior_year)
         yoy = ((latest_annual / prior_annual - 1.0) * 100.0
                if latest_annual is not None and prior_annual not in (None, 0) else None)
-        prior_three = annual_values.get(latest_year - 3) if latest_year is not None else None
+        prior_three = (
+            annual_values.get(latest_component_year - 3)
+            if latest_component_year is not None else None
+        )
         cagr = (((latest_annual / prior_three) ** (1.0 / 3.0) - 1.0) * 100.0
                 if latest_annual is not None and prior_three is not None
                 and latest_annual > 0 and prior_three > 0 else None)
-        share = (latest_annual / total_by_year[latest_year] * 100.0
-                 if latest_annual is not None and total_by_year.get(latest_year) else None)
+        share = (latest_annual / total_latest * 100.0
+                 if latest_annual is not None and total_latest else None)
         components.append({
             "component": label, "line_item": item,
             "latest_annual": latest_annual, "latest_quarter": latest_quarter,
-            "latest_annual_period": annual[latest_year]["period_end_date"] if latest_year in annual else None,
+            "latest_annual_period": (
+                annual[latest_component_year]["period_end_date"]
+                if latest_component_year in annual else None
+            ),
             "latest_quarter_period": latest_q_period,
             "share_pct": share, "yoy_pct": yoy, "cagr_3y_pct": cagr,
             "annual_values": annual_values,
@@ -3618,14 +5223,28 @@ def compute_financial_income_breakdown(conn, ticker: str) -> dict:
     ))
 
     interest_annual = annual_by_item["interest_income"]
-    expense_annual = annual_by_item["interest_expense"] if "interest_expense" in annual_by_item else _annual_map(
-        _canonical_series(conn, ticker, "interest_expense")
+    expense_annual = expense_by_item["interest_expense"]
+    # Latest year may come from an expense-only year; fall back to the latest
+    # year that has interest income when necessary.
+    interest_latest_year = latest_year
+    if latest_year not in interest_annual:
+        available_interest_years = sorted(interest_annual)
+        interest_latest_year = available_interest_years[-1] if available_interest_years else None
+    latest_interest = (
+        interest_annual.get(interest_latest_year, {}).get("value")
+        if interest_latest_year is not None else None
     )
-    latest_interest = interest_annual.get(latest_year, {}).get("value") if latest_year is not None else None
-    latest_expense = expense_annual.get(latest_year, {}).get("value") if latest_year is not None else None
+    latest_expense = (
+        expense_annual.get(interest_latest_year, {}).get("value")
+        if interest_latest_year is not None else None
+    )
     nii = (latest_interest - latest_expense
            if latest_interest is not None and latest_expense is not None else None)
     total_income = total_by_year.get(latest_year) if latest_year is not None else None
+    if total_income is None and latest_component_year is not None:
+        total_income = total_by_year.get(latest_component_year)
+    if total_income is None and interest_latest_year is not None:
+        total_income = total_by_year.get(interest_latest_year)
     nii_margin = nii / total_income * 100.0 if nii is not None and total_income else None
 
     asset_rows = _annual_map(_canonical_series(conn, ticker, "total_assets", "BS"))
@@ -3637,7 +5256,7 @@ def compute_financial_income_breakdown(conn, ticker: str) -> dict:
                       if latest_asset is not None and prior_asset is not None else latest_asset)
     nim = nii / average_assets * 100.0 if nii is not None and average_assets else None
 
-    provision = annual_by_item.get("provision_credit_losses", {})
+    provision = expense_by_item.get("provision_credit_losses", {})
     gains = annual_by_item["portfolio_gains_losses"]
     return {
         "ticker": ticker,
@@ -3680,6 +5299,83 @@ def _context_pct(value) -> str:
         return f"{float(value):,.2f}%"
     except (TypeError, ValueError):
         return "N/A"
+
+
+def _as_reported_value_text(metric_name: str, value) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "N/A"
+    if metric_name == "ttm_eps_diluted":
+        return f"${number:,.2f}"
+    return f"{_context_money(number)} USD"
+
+
+def _as_reported_context_lines(metric_name: str, record: dict) -> list[str]:
+    label = AS_REPORTED_METRIC_LABELS.get(metric_name, metric_name)
+    lines: list[str] = []
+    fy = record.get("latest_audited_fy") or {}
+    if fy and fy.get("value") is not None:
+        fy_label = (
+            "EPS (Diluted)" if metric_name == "ttm_eps_diluted" else label
+        )
+        lines.append(
+            f"  - {label} — Latest Audited FY {fy_label} "
+            f"(FY{fy.get('fiscal_year')}, {fy.get('period_end')}): "
+            f"{_as_reported_value_text(metric_name, fy.get('value'))} — "
+            f"{fy.get('tag') or FY_PROXY_LAG_TAG} "
+            "[ไม่ใช้ในสูตร Valuation 12 เดือน]"
+        )
+    interim = record.get("latest_reported_interim") or {}
+    if interim and interim.get("value") is not None:
+        period_label = interim.get("period_label") or _ar_period_label(interim.get("period_type"))
+        line = (
+            f"  - {label} — Latest Reported Interim "
+            f"({period_label}, {interim.get('period_end')}): "
+            f"{_as_reported_value_text(metric_name, interim.get('value'))}"
+        )
+        if interim.get("yoy_pct") is not None:
+            line += (
+                f" · YoY {float(interim['yoy_pct']):+.2f}% "
+                f"vs {interim.get('prior_period_end') or 'N/A'}"
+            )
+        line += " · ไม่ใช้ในสูตร Valuation 12 เดือน"
+        lines.append(line)
+    if not lines and record.get("lag_tag"):
+        ref = record.get("fy_reference") or {}
+        lines.append(
+            f"  - {label} — {ref.get('tag') or FY_PROXY_LAG_TAG} "
+            "[ไม่ใช้ในสูตร Valuation 12 เดือน]"
+        )
+    return lines
+
+
+def _last_audited_fy_context_lines(reference: dict | None) -> list[str]:
+    ref = reference or {}
+    if not ref.get("available"):
+        return [
+            "### Last Audited FY Reference",
+            "- Last Audited FY Reference: N/A (ไม่มีข้อมูลงบรายปีใน SQLite)",
+        ]
+    fy_label = ref.get("fiscal_year_label") or ref.get("label") or "Last Audited FY"
+    eps = ref.get("eps_diluted")
+    eps_text = f"{float(eps):,.2f}" if eps is not None else "N/A"
+
+    def _ratio_text(value) -> str:
+        return f"{float(value):,.2f}" if value is not None else "N/A"
+
+    return [
+        f"### Last Audited FY Reference — {fy_label}",
+        f"- Fiscal Year: {fy_label} (Period End: {ref.get('period_end') or 'N/A'})",
+        f"- Revenue (FY): {_context_money(ref.get('revenue'))} USD",
+        f"- Net Income (FY): {_context_money(ref.get('net_income'))} USD",
+        f"- Diluted EPS (FY): {eps_text}",
+        f"- FCF (FY): {_context_money(ref.get('fcf'))} USD",
+        f"- FY P/E: {_ratio_text(ref.get('fy_pe'))}",
+        f"- FY P/S: {_ratio_text(ref.get('fy_ps'))}",
+        f"- FY P/FCF: {_ratio_text(ref.get('fy_pfcf'))}",
+        "- หมายเหตุ: Last Audited FY Reference แยกจาก TTM Valuation (12M Rolling) — ไม่ใช้ในสูตร TTM",
+    ]
 
 
 def _read_technical_context(conn, ticker: str):
@@ -3766,13 +5462,16 @@ def _balanced_sec_narrative_block(
     elif len(risk_source) < risk_budget:
         risk_budget = len(risk_source)
         mda_budget = available - risk_budget
+    # Single-stage sentence-aware truncation (sec_text returns full prose;
+    # no earlier 10k pre-truncation exists anymore).
     mda_out = truncate_narrative_text(mda_source, max(0, mda_budget))
     risk_out = truncate_narrative_text(risk_source, max(0, risk_budget))
     block = f"### MD&A\n{mda_out}\n### Risk Factors\n{risk_out}"
-    if len(block) + reserve <= limit:
-        block += SEC_NARRATIVE_TRUNCATION_NOTE
-    elif len(block) > limit:
-        # Extremely defensive final guard (should not happen with budgets).
+    if len(block) + reserve > limit:
+        # Defensive final guard — reserve space for the explicit note.
+        block = truncate_narrative_text(block, max(1, limit - reserve))
+    block = block + SEC_NARRATIVE_TRUNCATION_NOTE
+    if len(block) > limit:
         block = truncate_narrative_text(block, limit)
     return block
 
@@ -3823,6 +5522,13 @@ def _context_multi_year_section(
             "- Multi-Year Financial Performance: N/A (ไม่มีข้อมูลรายปีใน SQLite)",
         ]
 
+    model_row = conn.execute(
+        "SELECT capital_model FROM companies WHERE ticker=?", (ticker,)
+    ).fetchone()
+    financial_model = (
+        model_row is not None
+        and normalize_capital_model(str(model_row["capital_model"] or "")) in FINANCIAL_MODELS
+    )
     headers = [
         "Fiscal Year (FY)", "Period End", "Revenue",
         "Gross Profit & Margin %", "Operating Income & Margin %",
@@ -3871,13 +5577,13 @@ def _context_multi_year_section(
         real_fcf = (
             fcf - sbc if fcf is not None and sbc is not None else None
         )
-        debt_parts = [
-            d.get("short_term_debt"), d.get("long_term_debt")
-        ]
-        total_debt = (
-            sum(part for part in debt_parts if part is not None)
-            if any(part is not None for part in debt_parts) else None
-        )
+        if financial_model:
+            # FCF/Real FCF are suppressed (MODEL_NOT_MEANINGFUL) for banks/BDCs.
+            fcf = None
+            real_fcf = None
+        short_annual = d.get("short_term_debt")
+        long_annual = d.get("long_term_debt")
+        total_debt, _debt_flags = _sum_debt_components(short_annual, long_annual)
         cash = d.get("cash_and_equivalents")
         equity = d.get("total_equity")
         roe = (
@@ -4001,9 +5707,25 @@ def build_ai_analysis_context(conn, ticker: str, include_narrative: bool = True,
         "## 2) คุณภาพและความถูกแพงตามโมเดล",
         f"- Quality Score: {_context_pct(valuation.quality_score_pct)} ({valuation.quality_verdict or 'N/A'})",
         f"- Valuation Score: {_context_pct(valuation.valuation_score_pct)} ({valuation.valuation_verdict or 'N/A'})",
-        f"- TTM period end (latest 4 quarters): {valuation.ttm_period_end or 'N/A'}",
+        "",
+        "### TTM Valuation (12M Rolling)",
+        f"- TTM period end ({'FY_PROXY' if valuation.ttm_method == 'FY_PROXY' else 'latest 4 quarters'}): "
+        f"{valuation.ttm_period_end or 'N/A'}",
+        f"- TTM Method: {valuation.ttm_method or 'N/A'}",
+        *( [f"- TTM Warnings: {', '.join(valuation.warnings)}"] if valuation.warnings else [] ),
+        *(
+            ["- TTM NA Reasons: " + ", ".join(
+                f"{key}={reason}" for key, reason in (valuation.na_reasons or {}).items()
+            )]
+            if valuation.na_reasons else []
+        ),
+        *( [f"- TTM Remark: {valuation.ttm_remark}"] if valuation.ttm_remark else [] ),
         f"- Trailing P/E (TTM EPS as of {valuation.ttm_period_end or 'N/A'}): "
         f"{valuation.trailing_pe if valuation.trailing_pe is not None else 'N/A'}",
+        f"- P/S (TTM): {valuation.ps_ratio if valuation.ps_ratio is not None else 'N/A'}",
+        f"- P/FCF (TTM): {valuation.p_fcf if valuation.p_fcf is not None else 'N/A'}",
+        f"- Graham Fair Value (TTM): "
+        f"{valuation.graham_value if valuation.graham_value is not None else 'N/A'}",
         f"- EV/EBITDA: {valuation.ev_to_ebitda if valuation.ev_to_ebitda is not None else 'N/A'}",
         f"- Company-level EBITDA (USD): {_context_money(valuation.ebitda)}",
         f"- Depreciation & Amortization (D&A, USD): {_context_money(valuation.depreciation_amortization)}",
@@ -4026,6 +5748,11 @@ def build_ai_analysis_context(conn, ticker: str, include_narrative: bool = True,
         f"- Target Buy Price: {_context_money(target_buy)}",
         f"- Buy Zone: {buy_zone.get('buy_zone_label')} / DCF MoS {_context_pct(valuation.dcf_margin_of_safety_pct)}",
     ]
+    if valuation.debt_component_flags:
+        # Round 5.1 (Step 4): เตือนองค์ประกอบ Net Debt ที่เก่ากว่างบดุลล่าสุด >365 วัน
+        lines.append(
+            f"- Net Debt component flags: {', '.join(valuation.debt_component_flags)}"
+        )
     if model == "bank":
         breakdown = compute_financial_income_breakdown(conn, ticker)
         lines += [
@@ -4034,6 +5761,16 @@ def build_ai_analysis_context(conn, ticker: str, include_narrative: bool = True,
             f"- NII Margin: {_context_pct(breakdown.get('nii_margin_pct'))}",
             f"- Provision for Credit Losses: {_context_money(breakdown.get('provision_credit_losses'))}",
             f"- PIK Interest: {_context_money(next((c.get('latest_annual') for c in breakdown.get('components', []) if c.get('component') == 'PIK Interest'), None))}",
+        ]
+    if valuation.is_bdc:
+        lines += [
+            f"- BDC NAV per Share: {_context_money(valuation.nav_per_share)}",
+            f"- BDC Net Investment Income (NII): {_context_money(valuation.net_interest_income)}",
+            f"- BDC Portfolio Gains/Losses TTM: {_context_money(valuation.portfolio_gains_losses_ttm)}",
+            f"- BDC Distribution Yield: {_context_pct(valuation.distribution_yield_pct)}",
+            f"- BDC Leverage (Total Debt / Equity): "
+            + (f"{valuation.bdc_leverage_ratio:,.2f}x"
+               if valuation.bdc_leverage_ratio is not None else "N/A"),
         ]
     if model == "reit":
         lines += [
@@ -4136,6 +5873,33 @@ def build_ai_analysis_context(conn, ticker: str, include_narrative: bool = True,
             f"Min MoS {_context_pct(min_mos)}; "
             f"Buy Zone {buy_zone.get('buy_zone_label')}"
         )
+    lines += [""] + _last_audited_fy_context_lines(valuation.last_audited_fy)
+    fallback_context: list[str] = []
+    if valuation.as_reported_fallback:
+        fallback_context.append(
+            "### Fallback Reference (Display-only — ไม่ใช้ในสูตร TTM Valuation)"
+        )
+        fallback_context.append(
+            "- As-Reported Fallback (แสดงค่าจริงตามงวด; ไม่ใช้ในสูตร Valuation 12 เดือน):"
+        )
+        for metric_name, rec in valuation.as_reported_fallback.items():
+            fallback_context.extend(_as_reported_context_lines(metric_name, rec))
+    if valuation.fallback_reasons:
+        if not fallback_context:
+            fallback_context.append(
+                "### Fallback Reference (Display-only — ไม่ใช้ในสูตร TTM Valuation)"
+            )
+        fallback_context.append(
+            "- Fallback Reason (เหตุผลที่ TTM 12M ยังไม่สมบูรณ์):"
+        )
+        fallback_context.extend(
+            f"  - {FALLBACK_METRIC_LABELS.get(metric_name, metric_name)} "
+            f"({rec.get('status') or 'N/A'}/{rec.get('ttm_method') or 'N/A'}): "
+            f"{rec.get('message')}"
+            for metric_name, rec in valuation.fallback_reasons.items()
+        )
+    if fallback_context:
+        lines += [""] + fallback_context
     lines += [""] + _context_multi_year_section(
         conn, ticker, ttm_period_end=valuation.ttm_period_end
     )
@@ -4742,6 +6506,175 @@ def _default_growth(analyst_growth: float | None, eps_cagr: float | None) -> tup
 # ---------------------------------------------------------------------------
 
 
+def _ttm_remark_from_db(conn, ticker: str) -> str | None:
+    """Return active YAHOO_Q remark for TTM transparency."""
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(canonical_financials)")}
+    except Exception:
+        return None
+    if not {"source", "status", "remark"} <= cols:
+        return None
+    rows = conn.execute(
+        "SELECT DISTINCT remark FROM canonical_financials"
+        " WHERE ticker=? AND status='ACTIVE' AND source='YAHOO_Q'"
+        " AND remark IS NOT NULL AND TRIM(remark) <> ''",
+        (ticker.upper(),),
+    ).fetchall()
+    remarks = {str(row[0]).strip() for row in rows if row[0]}
+    if not remarks:
+        return None
+    if "SEC 6-K + Yahoo OCF" in remarks:
+        return "SEC 6-K + Yahoo OCF"
+    if "Yahoo Quarterly" in remarks:
+        return "Yahoo Quarterly"
+    return sorted(remarks)[0]
+
+
+def _canonical_fy_metric_row(
+    conn, ticker: str, statement_type: str, line_item: str,
+    fiscal_year: int | None = None,
+) -> dict | None:
+    """Latest audited annual canonical value (+ period/fiscal year), fail-open."""
+    ticker = ticker.upper()
+    base = (
+        "SELECT value_usd, period_end_date, fiscal_year"
+        " FROM canonical_financials"
+        " WHERE ticker=? AND statement_type=? AND line_item=?"
+        " AND period_type='Y' AND value_usd IS NOT NULL"
+    )
+    params: list = [ticker, statement_type, line_item]
+    if fiscal_year is not None:
+        base += " AND fiscal_year=?"
+        params.append(int(fiscal_year))
+    base += " ORDER BY period_end_date DESC LIMIT 1"
+    try:
+        row = conn.execute(base, params).fetchone()
+    except sqlite3.OperationalError:
+        # Minimal test schemas may omit fiscal_year; fall back safely.
+        fallback = (
+            "SELECT value_usd, period_end_date"
+            " FROM canonical_financials"
+            " WHERE ticker=? AND statement_type=? AND line_item=?"
+            " AND period_type='Y' AND value_usd IS NOT NULL"
+            " ORDER BY period_end_date DESC LIMIT 1"
+        )
+        try:
+            row = conn.execute(fallback, (ticker, statement_type, line_item)).fetchone()
+        except sqlite3.OperationalError:
+            return None
+    if row is None:
+        return None
+    value = _f(row[0])
+    if value is None:
+        return None
+    period_end = str(row[1] or "")[:10] or None
+    fy = None
+    try:
+        fy = int(row[2]) if len(row.keys()) > 2 and row[2] is not None else None
+    except (TypeError, ValueError):
+        fy = None
+    if fy is None and period_end:
+        try:
+            fy = int(period_end[:4])
+        except (TypeError, ValueError):
+            fy = None
+    return {"value": value, "period_end": period_end, "fiscal_year": fy}
+
+
+def _build_last_audited_fy_reference(
+    conn, ticker: str, price: float | None, market_cap: float | None,
+    model: str,
+) -> dict:
+    """Separate Last Audited FY reference (never feeds TTM multiples)."""
+    ticker = ticker.upper()
+    anchor = None
+    for statement_type, line_item in (
+        ("IS", "revenue"),
+        ("IS", "net_income"),
+        ("IS", "eps_diluted"),
+        ("CF", "fcf"),
+        ("CF", "ocf"),
+    ):
+        anchor = _canonical_fy_metric_row(conn, ticker, statement_type, line_item)
+        if anchor is not None:
+            break
+    if anchor is None:
+        return {
+            "available": False,
+            "fiscal_year": None,
+            "fiscal_year_label": None,
+            "label": "Last Audited FY (N/A)",
+            "period_end": None,
+            "revenue": None,
+            "net_income": None,
+            "eps_diluted": None,
+            "eps": None,
+            "fcf": None,
+            "fy_pe": None,
+            "fy_ps": None,
+            "fy_pfcf": None,
+            "fy_p_fcf": None,
+        }
+    fiscal_year = anchor.get("fiscal_year")
+    period_end = anchor.get("period_end")
+    finance_model = model in FINANCIAL_MODELS
+
+    def metric(statement_type: str, line_item: str) -> float | None:
+        row = _canonical_fy_metric_row(
+            conn, ticker, statement_type, line_item, fiscal_year=fiscal_year
+        )
+        if row is None and fiscal_year is None:
+            row = _canonical_fy_metric_row(conn, ticker, statement_type, line_item)
+        return row.get("value") if row else None
+
+    revenue = metric("IS", "revenue")
+    net_income = metric("IS", "net_income")
+    eps = metric("IS", "eps_diluted")
+    if finance_model:
+        fcf = None
+    else:
+        fcf = metric("CF", "fcf")
+        if fcf is None:
+            ocf = metric("CF", "ocf")
+            capex = metric("CF", "capex")
+            if ocf is not None and capex is not None:
+                fcf = ocf - capex
+    fy_pe = compute_pe(price, eps)
+    fy_ps = (
+        market_cap / revenue
+        if (not finance_model and market_cap is not None
+            and revenue is not None and revenue > 0)
+        else None
+    )
+    fy_pfcf = (
+        market_cap / fcf
+        if (model in {"asset_light", "asset_heavy"} and market_cap is not None
+            and fcf is not None and fcf > 0)
+        else None
+    )
+    fy_label = f"FY{fiscal_year} Audited" if fiscal_year is not None else "Last Audited FY"
+    return {
+        "available": True,
+        "fiscal_year": fiscal_year,
+        "fiscal_year_label": fy_label,
+        "label": fy_label,
+        "period_end": period_end,
+        "period_end_date": period_end,
+        "revenue": revenue,
+        "net_income": net_income,
+        "eps_diluted": eps,
+        "eps": eps,
+        "fcf": fcf,
+        "fy_pe": fy_pe,
+        "fy_ps": fy_ps,
+        "fy_pfcf": fy_pfcf,
+        "fy_p_fcf": fy_pfcf,
+        "price": price,
+        "market_cap": market_cap,
+        "note": "Last Audited FY reference — ไม่ใช้ใน TTM Valuation",
+    }
+
+
 def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
     ticker = ticker.upper()
     company = _company(conn, ticker)
@@ -4751,10 +6684,12 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
     company_sic_description = (
         company["sic_description"] if "sic_description" in company.keys() else None
     )
+    company_name = company["company_name"] if "company_name" in company.keys() else None
     bdc_company = is_bdc_company(
         ticker=ticker, sic_code=company_sic_code,
         sic_description=company_sic_description,
-    )
+        company_name=company_name,
+    ) or _is_bdc_canonical_profile(conn, ticker)
 
     market = _latest_market(conn, ticker)
     price = _f(market["close_price_usd"]) if market is not None else None
@@ -4770,37 +6705,60 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
             "roic", "roe", "ttm_revenue", "ttm_operating_income", "ttm_net_income",
         )
     }
-    ttm_eps = metrics["ttm_eps_diluted"]["value"]
+    valuation_warnings: list[str] = []
+    na_reasons: dict[str, str] = {}
+
+    def _mark_ttm_incomplete(metric_key: str, metric: dict) -> None:
+        if _metric_is_proxy_or_degraded(metric):
+            na_reasons[metric_key] = TTM_INCOMPLETE_REASON
+            if TTM_INCOMPLETE_REASON not in valuation_warnings:
+                valuation_warnings.append(TTM_INCOMPLETE_REASON)
+
+    eps_metric = metrics["ttm_eps_diluted"]
+    revenue_metric = metrics["ttm_revenue"]
     fcf_metric = metrics["ttm_fcf"]
-    fcf_ttm_raw = fcf_metric["value"]
+    eps_ttm_complete = _metric_is_strict_ttm(eps_metric)
+    revenue_ttm_complete = _metric_is_strict_ttm(revenue_metric)
+    fcf_ttm_complete = _metric_is_strict_ttm(fcf_metric)
+    ttm_eps = eps_metric["value"] if eps_ttm_complete else None
+    _mark_ttm_incomplete("trailing_pe", eps_metric)
+    _mark_ttm_incomplete("graham_value", eps_metric)
+    _mark_ttm_incomplete("ps_ratio", revenue_metric)
+    _mark_ttm_incomplete("p_fcf", fcf_metric)
+    fcf_ttm_raw = fcf_metric["value"] if fcf_ttm_complete else None
     try:
         fcf_inputs = json.loads(fcf_metric["inputs_json"]) if fcf_metric.get("inputs_json") else {}
     except (TypeError, ValueError):
         fcf_inputs = {}
-    ttm_method = fcf_inputs.get("ttm_method")
-    ttm_period_end = fcf_inputs.get("ttm_period_end")
-    fcf_source = "TTM" if fcf_ttm_raw is not None else None
+    ttm_method = fcf_inputs.get("ttm_method") or _metric_ttm_method(fcf_metric)
+    ttm_period_end = fcf_inputs.get("ttm_period_end") or fcf_inputs.get("period_end")
+    if fcf_ttm_raw is not None:
+        fcf_source = "FY_PROXY" if ttm_method == "FY_PROXY" else "TTM"
+    elif _metric_is_proxy_or_degraded(fcf_metric):
+        fcf_source = "FY_PROXY" if _metric_ttm_method(fcf_metric) == "FY_PROXY" else None
+    else:
+        fcf_source = None
     fcf_ttm = fcf_ttm_raw
-    if ttm_method == "FY_PROXY":
-        fcf_source = "FY_PROXY"
-    if fcf_ttm is None and ttm_method == "QUARTERS":
-        fcf_ttm = _latest_fy(conn, ticker, "CF", "fcf")
-        if fcf_ttm is not None:
-            fcf_source = "FY_FALLBACK"
     sbc_annual = _latest_fy(conn, ticker, "CF", "stock_based_comp")
-    sbc_ttm = (
-        sbc_annual
-        if fcf_source == "FY_FALLBACK"
-        else (
-            _rolling_ttm_value(conn, ticker, "CF", "stock_based_comp")
-            or sbc_annual
+    if not fcf_ttm_complete:
+        sbc_ttm = None
+    elif fcf_source == "TTM" and ttm_method == "QUARTERS":
+        sbc_pair = _paired_flow_values(
+            conn, ticker, (("CF", "fcf"), ("CF", "stock_based_comp"))
         )
-    )
+        sbc_ttm = (
+            sbc_pair["values"].get("stock_based_comp")
+            if sbc_pair["method"] == "QUARTERS" else None
+        )
+    elif fcf_source in ("FY_PROXY", "FY_FALLBACK"):
+        sbc_ttm = sbc_annual
+    else:
+        sbc_ttm = None
     real_fcf_ttm = (
         fcf_ttm - sbc_ttm if fcf_ttm is not None and sbc_ttm is not None else None
     )
     effective_fcf_ttm = real_fcf_ttm if params.use_real_fcf else fcf_ttm
-    revenue_ttm = metrics["ttm_revenue"]["value"]
+    revenue_ttm = revenue_metric["value"] if revenue_ttm_complete else None
     sbc_pct_revenue = (
         sbc_ttm / revenue_ttm * 100.0
         if sbc_ttm is not None and revenue_ttm is not None and revenue_ttm > 0
@@ -4819,10 +6777,15 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
     notes: dict[str, str] = {}
     if fcf_source == "FY_FALLBACK":
         notes["fcf_ttm"] = "FY_FALLBACK"
+    elif _metric_is_proxy_or_degraded(fcf_metric):
+        notes["fcf_ttm"] = TTM_INCOMPLETE_REASON
 
     trailing_pe = compute_pe(price, ttm_eps)
     if trailing_pe is None:
-        notes["trailing_pe"] = "EPS_MISSING_OR_NONPOSITIVE" if (ttm_eps is None or ttm_eps <= 0) else "PRICE_MISSING"
+        if _metric_is_proxy_or_degraded(eps_metric):
+            notes["trailing_pe"] = TTM_INCOMPLETE_REASON
+        else:
+            notes["trailing_pe"] = "EPS_MISSING_OR_NONPOSITIVE" if (ttm_eps is None or ttm_eps <= 0) else "PRICE_MISSING"
 
     forward_pe = compute_pe(price, forward_eps)
     if forward_pe is None:
@@ -4839,6 +6802,7 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
     model = normalize_capital_model(str(company["capital_model"]))
     dcf_value = None
     assumptions: dict = {}
+    unified: dict = {}
     net_debt_value, debt_reason = _net_debt(conn, ticker)
     shares_value = _shares_for_valuation(conn, ticker, company, market)
     if model not in DCF_MODELS:
@@ -4876,45 +6840,99 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
         else:
             growth, growth_source = _default_growth(analyst_growth, eps_cagr)
 
-        dcf_fcf = effective_fcf_ttm
-        if params.use_real_fcf and real_fcf_ttm is None:
+        fcf_proxy_or_incomplete = (
+            not fcf_ttm_complete
+            or _metric_is_proxy_or_degraded(fcf_metric)
+        )
+        # Round 5.1 (Step 2): gate TTM-FCF ที่นี่เหลือไว้เฉพาะ legacy fcf_ttm
+        # assumption — ตัว unified engine (_dcf_fair_value_impl) มี gate
+        # completeness ของตัวเอง (ttm_fcff_incomplete เฉพาะ ttm mode;
+        # normalized_3y ไม่ต้องใช้ TTM FCF) การ block ที่นี่ทำให้ Ranking กับ
+        # Valuation Tab ขัดกัน (เช่น TSM: Ranking=None vs Tab=134.53)
+        if fcf_proxy_or_incomplete:
+            dcf_fcf = None
+        else:
+            dcf_fcf = effective_fcf_ttm
+        if params.use_real_fcf and real_fcf_ttm is None and fcf_ttm_complete:
             notes["real_fcf_ttm"] = "SBC_MISSING"
         if "dcf_value" not in notes:
-            dcf_value, dcf_reason = dcf_value_per_share(
-                fcf=dcf_fcf,
-                net_debt=net_debt_value,
-                shares=shares_value,
-                growth=growth,
-                terminal_growth=params.terminal_growth,
-                discount=discount,
-                years=int(params.years),
-            )
-            if dcf_reason is not None:
-                notes["dcf_value"] = dcf_reason
-            assumptions.update(
-                {
-                    "fcf_ttm": dcf_fcf,
-                    "fcf_source": ("REAL_FCF_SBC" if params.use_real_fcf and real_fcf_ttm is not None
-                                     else ("FY_FALLBACK" if fcf_source == "FY_FALLBACK" else "FCF")),
-                    "sbc_ttm": sbc_ttm,
-                    "real_fcf_ttm": real_fcf_ttm,
-                    "net_debt": net_debt_value,
-                    "shares": shares_value,
-                    "growth": growth,
-                    "growth_source": growth_source,
-                    "terminal_growth": params.terminal_growth,
-                    "discount_rate": discount,
-                    "years": int(params.years),
-                    "beta": params.beta_override if params.beta_override is not None else beta,
+            # Round 5.1 (Step 2): unified DCF — Base Fair Value มาจาก
+            # _dcf_fair_value_impl (WACC จริง + Adjusted FCFF) แทน legacy
+            # dcf_value_per_share → Ranking / Valuation Tab / AI Context
+            # ใช้ค่าเดียวกัน (Single Source of Truth)
+            dcf_shim = types.SimpleNamespace(
+                capital_model=model,
+                price=price,
+                ttm_method=ttm_method,
+                eps_cagr_3y=eps_cagr,
+                eps_cagr_5y=eps_cagr_5y,
+                cagr_5y={"eps_diluted": eps_cagr_5y},
+                real_fcf_ttm=real_fcf_ttm,
+                dcf_assumptions={
+                    # _wacc_bundle ต้องการ rf/beta/erp จาก dcf_assumptions
                     "rf": rf,
+                    "beta": params.beta_override if params.beta_override is not None else beta,
                     "erp": params.erp,
-                }
+                    "discount_rate": discount,
+                    "growth": growth,
+                    "terminal_growth": params.terminal_growth,
+                    "shares": shares_value,
+                    "net_debt": net_debt_value,
+                    "fcf_ttm": dcf_fcf,
+                },
             )
-            if debt_reason is not None and dcf_value is None and "dcf_value" not in notes:
-                notes["dcf_value"] = debt_reason
+            unified = _dcf_fair_value_impl(conn, ticker, dcf_shim, company, None)
+            dcf_value = unified.get("fair_value")
+            if dcf_value is None:
+                impl_warnings = list(unified.get("warnings") or [])
+                if TTM_FCFF_INCOMPLETE_WARNING in impl_warnings:
+                    notes["dcf_value"] = TTM_FCFF_INCOMPLETE_WARNING
+                    na_reasons["dcf_value"] = TTM_FCFF_INCOMPLETE_WARNING
+                    if TTM_FCFF_INCOMPLETE_WARNING not in valuation_warnings:
+                        valuation_warnings.append(TTM_FCFF_INCOMPLETE_WARNING)
+                elif unified.get("reason") == "MODEL_NOT_MEANINGFUL":
+                    notes["dcf_value"] = "MODEL_NOT_MEANINGFUL"
+                else:
+                    notes["dcf_value"] = "DCF_INPUT_MISSING"
+        assumptions.update(
+            {
+                "fcf_ttm": dcf_fcf,
+                "fcf_source": (
+                    "TTM_INCOMPLETE" if fcf_proxy_or_incomplete
+                    else ("REAL_FCF_SBC" if params.use_real_fcf and real_fcf_ttm is not None
+                          else ("FY_FALLBACK" if fcf_source == "FY_FALLBACK" else "FCF"))
+                ),
+                "sbc_ttm": sbc_ttm,
+                "real_fcf_ttm": real_fcf_ttm,
+                "net_debt": net_debt_value,
+                "shares": shares_value,
+                "growth": growth,
+                "growth_source": growth_source,
+                "terminal_growth": params.terminal_growth,
+                "discount_rate": discount,
+                "years": int(params.years),
+                "beta": params.beta_override if params.beta_override is not None else beta,
+                "rf": rf,
+                "erp": params.erp,
+                # unified DCF (Round 5.1): WACC จริง + Adjusted FCFF
+                "unified_dcf": bool(unified),
+                "wacc_pct": unified.get("wacc_pct"),
+                "ke_pct": unified.get("ke_pct"),
+                "kd_pct": unified.get("kd_pct"),
+                "base_fcf": unified.get("base_fcf"),
+                "growth_pct": unified.get("growth_pct"),
+                "fair_value_mode": unified.get("mode"),
+            }
+        )
+        if debt_reason is not None and dcf_value is None and "dcf_value" not in notes:
+            notes["dcf_value"] = debt_reason
 
     aaa_yield = _latest_macro(conn, "AAA")
-    eps_for_graham = params.eps_override if params.eps_override is not None else ttm_eps
+    eps_metric_blocked = _metric_is_proxy_or_degraded(eps_metric)
+    eps_for_graham = (
+        None if eps_metric_blocked
+        else (params.eps_override if params.eps_override is not None else ttm_eps)
+    )
     historical_growth = eps_cagr_5y if eps_cagr_5y is not None else eps_cagr
     raw_graham_growth = None
     if params.graham_growth is not None:
@@ -4934,7 +6952,10 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
 
     graham_value = graham_revised(eps_for_graham, graham_growth_pct, aaa_yield)
     if graham_value is None:
-        if eps_for_graham is None or eps_for_graham <= 0:
+        if eps_metric_blocked:
+            notes["graham_value"] = TTM_INCOMPLETE_REASON
+            na_reasons["graham_value"] = TTM_INCOMPLETE_REASON
+        elif eps_for_graham is None or eps_for_graham <= 0:
             notes["graham_value"] = "EPS_MISSING_OR_NONPOSITIVE"
         elif aaa_yield is None:
             notes["graham_value"] = "AAA_YIELD_MISSING"
@@ -4956,38 +6977,160 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
         if price is not None and market_cap_shares is not None and market_cap_shares > 0
         else None
     )
-    revenue = metrics["ttm_revenue"]["value"] or _latest_fy(conn, ticker, "IS", "revenue")
-    net_income = metrics["ttm_net_income"]["value"] or _latest_fy(conn, ticker, "IS", "net_income")
-    operating_income = (
-        metrics["ttm_operating_income"]["value"]
-        or _rolling_ttm_value(conn, ticker, "IS", "operating_income")
-        or _latest_fy(conn, ticker, "IS", "operating_income")
+    last_audited_fy = _build_last_audited_fy_reference(
+        conn, ticker, price, market_cap, model
     )
+    revenue_entry = _ttm_period_entry(conn, ticker, "IS", "revenue")
+    revenue = metrics["ttm_revenue"]["value"] or revenue_entry["value"]
+    net_income_entry = _ttm_period_entry(conn, ticker, "IS", "net_income")
+    net_income = metrics["ttm_net_income"]["value"] or net_income_entry["value"]
+    operating_entry = _ttm_period_entry(conn, ticker, "IS", "operating_income")
+    operating_income = metrics["ttm_operating_income"]["value"] or operating_entry["value"]
+    # Round 5.1 (Step 3): ติด flag เมื่อตัวตั้งถอยไปใช้ FY_PROXY/non-strict TTM
+    # แบบเงียบ (metric value None แต่ entry มีค่า) → ส่งต่อไปยัง ratio ที่เกี่ยวข้อง
+    flow_fallback: dict[str, bool] = {}
+    for _item, _metric_val, _entry in (
+        ("revenue", metrics["ttm_revenue"]["value"], revenue_entry["value"]),
+        ("net_income", metrics["ttm_net_income"]["value"], net_income_entry["value"]),
+        ("operating_income", metrics["ttm_operating_income"]["value"], operating_entry["value"]),
+    ):
+        if _metric_val is None and _entry is not None:
+            flow_fallback[_item] = True
     dividends_paid = _latest_fy(conn, ticker, "CF", "dividends_paid")
     buybacks = _latest_fy(conn, ticker, "CF", "buybacks")
     short_debt = _latest_bs(conn, ticker, "short_term_debt")
     long_debt = _latest_bs(conn, ticker, "long_term_debt")
-    total_debt = (
-        (short_debt or 0.0) + (long_debt or 0.0)
-        if short_debt is not None or long_debt is not None else None
-    )
-    cash = _latest_bs(conn, ticker, "cash_and_equivalents")
+    total_debt, debt_component_flags = _sum_debt_components(short_debt, long_debt)
+    cash_meta_fb, cash_fb_flag = _net_debt_cash_meta(conn, ticker, company)
+    cash = _f(cash_meta_fb["value_usd"]) if cash_meta_fb else None
+    cash_missing = cash is None
+    if cash_missing:
+        notes["cash"] = "CASH_MISSING"
     equity = _latest_bs(conn, ticker, "total_equity")
-    income_tax = _latest_fy(conn, ticker, "IS", "income_tax_expense")
-    pretax_income = _latest_fy(conn, ticker, "IS", "pretax_income")
-    da = None
-    for da_item in ("depreciation_amortization", "depreciation_and_amortization", "da"):
-        da = (_latest_fy(conn, ticker, "CF", da_item)
-              or _latest_fy(conn, ticker, "IS", da_item))
-        if da is not None:
-            break
 
-    gross_profit = _latest_fy(conn, ticker, "IS", "gross_profit")
-    if gross_profit is None and revenue is not None:
-        cost = _latest_fy(conn, ticker, "IS", "cost_of_revenue")
-        gross_profit = revenue - cost if cost is not None else None
-    interest_income = _ttm_line(conn, ticker, "IS", "interest_income")
-    interest_expense = _ttm_line(conn, ticker, "IS", "interest_expense")
+    # Round 5.1 (Step 4): ตรวจ staleness ขององค์ประกอบงบดุลเทียบงบดุลล่าสุด —
+    # องค์ประกอบที่เก่ากว่า >365 วันจะได้ flag เตือน (เช่น MUFG cash 2022)
+    short_meta = _latest_bs_meta(conn, ticker, "short_term_debt")
+    long_meta = _latest_bs_meta(conn, ticker, "long_term_debt")
+    cash_meta = cash_meta_fb
+    equity_meta = _latest_bs_meta(conn, ticker, "total_equity")
+    bs_dates = [
+        _ar_as_date(m["period_end_date"]) for m in (short_meta, long_meta, cash_meta, equity_meta)
+        if m and _ar_as_date(m["period_end_date"]) is not None
+    ]
+    latest_bs = max(bs_dates) if bs_dates else None
+    staleness_flags: list[str] = []
+    if latest_bs is not None:
+        if (cash_meta and _ar_as_date(cash_meta["period_end_date"])
+                and (latest_bs - _ar_as_date(cash_meta["period_end_date"])).days > 365):
+            staleness_flags.append("STALE_CASH_COMPONENT")
+        for _m in (short_meta, long_meta):
+            if (_m and _ar_as_date(_m["period_end_date"])
+                    and (latest_bs - _ar_as_date(_m["period_end_date"])).days > 365):
+                if "STALE_DEBT_COMPONENT" not in staleness_flags:
+                    staleness_flags.append("STALE_DEBT_COMPONENT")
+    debt_component_flags = list(dict.fromkeys(list(debt_component_flags) + staleness_flags))
+    if cash_fb_flag and cash_fb_flag not in debt_component_flags:
+        debt_component_flags.append(cash_fb_flag)
+    if short_meta and str(short_meta.get("source_tag") or "") == "OtherShortTermBorrowings":
+        if "REPO_EXCLUDED_FROM_SHORT_TERM_DEBT" not in debt_component_flags:
+            debt_component_flags.append("REPO_EXCLUDED_FROM_SHORT_TERM_DEBT")
+    if debt_component_flags:
+        notes["total_debt"] = ",".join(debt_component_flags)
+
+    # Round 5.1 (Step 5): lease ตามนโยบายเดียวกับ WACC (IFRS 16 นับเป็นหนี้,
+    # US GAAP operating lease ไม่นับ) — ใช้ใน EV/EBITDA และ Invested Capital
+    finance_lease_meta = _latest_bs_meta(conn, ticker, "finance_lease_liability")
+    lease_debt_amt, _lease_policy = _lease_debt_amount(
+        company, finance_lease_meta, long_meta
+    )
+    total_debt_with_lease = (
+        total_debt + lease_debt_amt
+        if total_debt is not None and lease_debt_amt else total_debt
+    )
+
+    # Every flow ratio below uses a paired common-period basis (TTM+TMM when
+    # both numerator and denominator have complete contiguous quarters at the
+    # same period end, otherwise both FY at a common fiscal year-end). This
+    # prevents mixing TTM revenue/operating income with FY D&A, gross profit,
+    # or tax.
+    operating_margin_pair = _paired_flow_values(
+        conn, ticker, (("IS", "revenue"), ("IS", "operating_income"))
+    )
+    gross_margin_pair = _paired_flow_values(
+        conn, ticker, (("IS", "revenue"), ("IS", "gross_profit"))
+    )
+    if gross_margin_pair["values"].get("gross_profit") is None:
+        cost_pair = _paired_flow_values(
+            conn, ticker, (("IS", "revenue"), ("IS", "cost_of_revenue"))
+        )
+        if (cost_pair["values"].get("revenue") is not None
+                and cost_pair["values"].get("cost_of_revenue") is not None):
+            gross_margin_pair = {
+                "values": {
+                    "revenue": cost_pair["values"]["revenue"],
+                    "gross_profit": (cost_pair["values"]["revenue"]
+                                     - cost_pair["values"]["cost_of_revenue"]),
+                },
+                "method": cost_pair["method"],
+                "period_end": cost_pair["period_end"],
+            }
+    net_margin_pair = _paired_flow_values(
+        conn, ticker, (("IS", "revenue"), ("IS", "net_income"))
+    )
+    capex_revenue_pair = _paired_flow_values(
+        conn, ticker, (("CF", "capex"), ("IS", "revenue"))
+    )
+    sbc_revenue_pair = _paired_flow_values(
+        conn, ticker, (("CF", "stock_based_comp"), ("IS", "revenue"))
+    )
+    interest_pair = _paired_flow_values(
+        conn, ticker, (("IS", "interest_income"), ("IS", "interest_expense"))
+    )
+    interest_coverage_pair = _paired_flow_values(
+        conn, ticker, (("IS", "operating_income"), ("IS", "interest_expense"))
+    )
+    roic_pair = _paired_flow_values(
+        conn, ticker,
+        (("IS", "operating_income"), ("IS", "income_tax_expense"), ("IS", "pretax_income")),
+    )
+
+    da = None
+    ebitda_pair = None
+    for da_stmt, da_item_name in (
+        ("CF", "depreciation_amortization"),
+        ("CF", "depreciation_and_amortization"),
+        ("CF", "da"),
+        ("IS", "depreciation_amortization"),
+        ("IS", "depreciation_and_amortization"),
+        ("IS", "da"),
+    ):
+        candidate = _paired_flow_values(
+            conn, ticker,
+            (("IS", "operating_income"), (da_stmt, da_item_name)),
+        )
+        if (candidate["values"].get("operating_income") is not None
+                and candidate["values"].get(da_item_name) is not None):
+            ebitda_pair = candidate
+            da = candidate["values"][da_item_name]
+            break
+    if da is None and model in FINANCIAL_MODELS:
+        # Banks/BDCs have no EBITDA model; keep standalone D&A for display.
+        for da_stmt, da_item_name in (
+            ("CF", "depreciation_amortization"),
+            ("CF", "depreciation_and_amortization"),
+            ("CF", "da"),
+            ("IS", "depreciation_amortization"),
+            ("IS", "depreciation_and_amortization"),
+            ("IS", "da"),
+        ):
+            da = _ttm_line(conn, ticker, da_stmt, da_item_name)
+            if da is not None:
+                break
+
+    gross_profit = gross_margin_pair["values"].get("gross_profit")
+    interest_income = interest_pair["values"].get("interest_income")
+    interest_expense = interest_pair["values"].get("interest_expense")
     provision_credit_losses = _ttm_line(conn, ticker, "IS", "provision_credit_losses")
     premiums_earned = _ttm_line(conn, ticker, "IS", "premiums_earned")
     policy_claims_benefits = _ttm_line(conn, ticker, "IS", "policy_claims_benefits")
@@ -5063,13 +7206,24 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
     net_debt_to_ebitda = None
 
     # --- Common SEC-derived margins and ratios ---------------------------
-    if revenue is not None and revenue > 0:
-        if gross_profit is not None:
-            gross_margin_pct = gross_profit / revenue * 100.0
-        if operating_income is not None:
-            operating_margin_pct = operating_income / revenue * 100.0
-        if capex_ttm is not None:
-            capex_to_revenue_pct = capex_ttm / revenue * 100.0
+    gross_rev = gross_margin_pair["values"].get("revenue")
+    gross_val = gross_margin_pair["values"].get("gross_profit")
+    if gross_rev is not None and gross_rev > 0 and gross_val is not None:
+        gross_margin_pct = gross_val / gross_rev * 100.0
+    op_rev = operating_margin_pair["values"].get("revenue")
+    op_val = operating_margin_pair["values"].get("operating_income")
+    if op_rev is not None and op_rev > 0 and op_val is not None:
+        operating_margin_pct = op_val / op_rev * 100.0
+    capex_rev = capex_revenue_pair["values"].get("revenue")
+    capex_val = capex_revenue_pair["values"].get("capex")
+    if capex_rev is not None and capex_rev > 0 and capex_val is not None:
+        capex_to_revenue_pct = capex_val / capex_rev * 100.0
+    sbc_rev = sbc_revenue_pair["values"].get("revenue")
+    sbc_val = sbc_revenue_pair["values"].get("stock_based_comp")
+    sbc_pct_revenue = (
+        sbc_val / sbc_rev * 100.0
+        if sbc_val is not None and sbc_rev is not None and sbc_rev > 0 else None
+    )
     if avg_assets is not None and avg_assets > 0:
         if net_income is not None:
             roa_pct = net_income / avg_assets * 100.0
@@ -5077,14 +7231,22 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
             nim_pct = net_interest_income / avg_assets * 100.0
     if market_cap is not None and equity is not None and equity > 0:
         pb_ratio = market_cap / equity
-    if market_cap is not None and revenue is not None and revenue > 0:
-        ps_ratio = market_cap / revenue
+    if model in FINANCIAL_MODELS:
+        ps_ratio = None
+    elif market_cap is not None and revenue_ttm is not None and revenue_ttm > 0:
+        ps_ratio = market_cap / revenue_ttm
+    elif _metric_is_proxy_or_degraded(revenue_metric):
+        notes["ps_ratio"] = TTM_INCOMPLETE_REASON
+        na_reasons["ps_ratio"] = TTM_INCOMPLETE_REASON
     if net_income is not None and equity is not None and equity > 0:
         roe_pct = net_income / equity * 100.0
     if total_debt is not None and equity is not None and equity > 0:
         de_ratio = total_debt / equity
-    if operating_income is not None and interest_expense is not None and interest_expense > 0:
-        interest_coverage = operating_income / interest_expense
+    coverage_op = interest_coverage_pair["values"].get("operating_income")
+    coverage_interest = interest_coverage_pair["values"].get("interest_expense")
+    if (coverage_op is not None and coverage_interest is not None
+            and coverage_interest > 0):
+        interest_coverage = coverage_op / coverage_interest
     if ocf_ttm is not None and market_cap is not None and market_cap > 0:
         ocf_yield_pct = ocf_ttm / market_cap * 100.0
     if ocf_ttm is not None and total_debt is not None and total_debt > 0:
@@ -5092,6 +7254,9 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
     dividends_for_yield = dividends_ttm if dividends_ttm is not None else dividends_paid
     if dividends_for_yield is not None and market_cap is not None:
         dividend_yield_pct = dividends_for_yield / market_cap * 100.0
+    ebitda_op = (
+        ebitda_pair["values"].get("operating_income") if ebitda_pair else None
+    )
     if model in DCF_MODELS:
         if market_cap is None:
             notes["enterprise_value"] = "MARKET_CAP_MISSING"
@@ -5100,13 +7265,13 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
         elif cash is None:
             notes["enterprise_value"] = "CASH_MISSING"
         else:
-            enterprise_value = compute_enterprise_value(market_cap, total_debt, cash)
-        if operating_income is None:
+            enterprise_value = compute_enterprise_value(market_cap, total_debt_with_lease, cash)
+        if ebitda_op is None:
             notes["ebitda"] = "OPERATING_INCOME_MISSING"
         elif da is None:
             notes["ebitda"] = "DA_MISSING"
         else:
-            ebitda = operating_income + da
+            ebitda = ebitda_op + da
         if enterprise_value is None or ebitda is None:
             notes["ev_to_ebitda"] = (notes.get("enterprise_value") or notes.get("ebitda")
                                      or "INPUT_MISSING")
@@ -5116,9 +7281,9 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
             ev_to_ebitda = compute_ev_to_ebitda(enterprise_value, ebitda)
     elif model == "utility":
         if market_cap is not None and total_debt is not None and cash is not None:
-            enterprise_value = compute_enterprise_value(market_cap, total_debt, cash)
-        if operating_income is not None and da is not None:
-            ebitda = operating_income + da
+            enterprise_value = compute_enterprise_value(market_cap, total_debt_with_lease, cash)
+        if ebitda_op is not None and da is not None:
+            ebitda = ebitda_op + da
         if enterprise_value is not None and ebitda is not None and ebitda > 0:
             ev_to_ebitda = enterprise_value / ebitda
     else:
@@ -5130,7 +7295,13 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
             de_ratio = None
 
     if model in {"asset_light", "asset_heavy"}:
-        if market_cap is None:
+        if not fcf_ttm_complete or _metric_is_proxy_or_degraded(fcf_metric):
+            notes["p_fcf"] = TTM_INCOMPLETE_REASON
+            na_reasons["p_fcf"] = TTM_INCOMPLETE_REASON
+            if _metric_is_proxy_or_degraded(fcf_metric):
+                if TTM_INCOMPLETE_REASON not in valuation_warnings:
+                    valuation_warnings.append(TTM_INCOMPLETE_REASON)
+        elif market_cap is None:
             notes["p_fcf"] = "MARKET_CAP_MISSING"
         elif effective_fcf_ttm is None:
             notes["p_fcf"] = "FCF_MISSING"
@@ -5142,13 +7313,16 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
             notes["fcf_yield_pct"] = "FCF_OR_MARKET_CAP_MISSING"
         else:
             fcf_yield_pct = effective_fcf_ttm / market_cap * 100.0
+        roic_tax = roic_pair["values"].get("income_tax_expense")
+        roic_pretax = roic_pair["values"].get("pretax_income")
+        roic_op = roic_pair["values"].get("operating_income")
         tax_rate = None
-        if income_tax is not None and pretax_income is not None and pretax_income > 0:
-            tax_rate = income_tax / pretax_income
+        if roic_tax is not None and roic_pretax is not None and roic_pretax > 0:
+            tax_rate = min(max(roic_tax / roic_pretax, 0.0), 1.0)
         invested_capital = None
         if total_debt is not None and equity is not None and cash is not None:
-            invested_capital = total_debt + equity - cash
-        if operating_income is None:
+            invested_capital = total_debt_with_lease + equity - cash
+        if roic_op is None:
             notes["roic_pct"] = "OPERATING_INCOME_MISSING"
         elif tax_rate is None:
             notes["roic_pct"] = "TAX_RATE_MISSING"
@@ -5157,12 +7331,12 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
         elif invested_capital <= 0:
             notes["roic_pct"] = "INVESTED_CAPITAL_NOT_POSITIVE"
         else:
-            roic_pct = operating_income * (1.0 - tax_rate) / invested_capital * 100.0
+            roic_pct = roic_op * (1.0 - tax_rate) / invested_capital * 100.0
     elif model == "reit":
         trailing_pe = None
         notes["trailing_pe"] = "MODEL_NOT_APPLICABLE"
-        if operating_income is not None and da is not None:
-            ebitda = operating_income + da
+        if ebitda_op is not None and da is not None:
+            ebitda = ebitda_op + da
         if market_cap is not None and ffo_ttm is not None and ffo_ttm > 0:
             p_ffo = market_cap / ffo_ttm
         if market_cap is not None and affo_ttm is not None and affo_ttm > 0:
@@ -5191,23 +7365,70 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
         dividend_yield_pct=dividend_yield_pct,
         capital_model=model,
     )
-    fcf_margin_pct = (
-        effective_fcf_ttm / revenue * 100.0
-        if effective_fcf_ttm is not None and revenue is not None and revenue > 0 else None
-    )
+    fcf_margin_pct = None
+    if params.use_real_fcf:
+        fcf_margin_pair = _paired_flow_values(
+            conn, ticker,
+            (("CF", "fcf"), ("IS", "revenue"), ("CF", "stock_based_comp")),
+        )
+        fm_fcf = fcf_margin_pair["values"].get("fcf")
+        fm_rev = fcf_margin_pair["values"].get("revenue")
+        fm_sbc = fcf_margin_pair["values"].get("stock_based_comp")
+        if (fm_fcf is not None and fm_rev is not None and fm_rev > 0
+                and fm_sbc is not None):
+            fcf_margin_pct = (fm_fcf - fm_sbc) / fm_rev * 100.0
+    else:
+        fcf_margin_pair = _paired_flow_values(
+            conn, ticker, (("CF", "fcf"), ("IS", "revenue"))
+        )
+        fm_fcf = fcf_margin_pair["values"].get("fcf")
+        fm_rev = fcf_margin_pair["values"].get("revenue")
+        if fm_fcf is not None and fm_rev is not None and fm_rev > 0:
+            fcf_margin_pct = fm_fcf / fm_rev * 100.0
+    net_margin_rev = net_margin_pair["values"].get("revenue")
+    net_margin_ni = net_margin_pair["values"].get("net_income")
     net_margin_pct = (
-        net_income / revenue * 100.0
-        if net_income is not None and revenue is not None and revenue > 0 else None
+        net_margin_ni / net_margin_rev * 100.0
+        if net_margin_ni is not None and net_margin_rev is not None
+        and net_margin_rev > 0 else None
     )
+    if model in FINANCIAL_MODELS:
+        # Deposit / investment-portfolio structures invalidate industrial
+        # margins, leverage and coverage ratios for Bank and BDC archetypes.
+        operating_margin_pct = None
+        net_margin_pct = None
+        interest_coverage = None
+        de_ratio = None
+        notes.setdefault("operating_margin_pct", "BANK_MODEL_NOT_APPLICABLE")
+        notes.setdefault("net_margin_pct", "BANK_MODEL_NOT_APPLICABLE")
+        notes.setdefault("interest_coverage", "BANK_MODEL_NOT_APPLICABLE")
+        notes.setdefault("de_ratio", "BANK_MODEL_NOT_APPLICABLE")
     net_debt_to_op_income = (
         (total_debt - cash) / operating_income
         if total_debt is not None and cash is not None
         and operating_income is not None and operating_income > 0 else None
     )
+    # Round 5.1 (Step 3): surface FY_PROXY fallback flags บนอัตราส่วนที่ใช้ตัวตั้ง
+    # ที่ถอยไปใช้ FY_PROXY/non-strict TTM แบบเงียบ (JPM/bank ใช้ annual โดย design
+    # ไม่เข้าเงื่อนไขนี้ → ยังคง roe=OK)
+    if flow_fallback.get("net_income"):
+        if roe_pct is not None:
+            notes.setdefault("roe_pct", "FY_PROXY_FALLBACK")
+        if roa_pct is not None:
+            notes.setdefault("roa_pct", "FY_PROXY_FALLBACK")
+        if ffo_ttm is not None:
+            notes.setdefault("ffo_ttm", "FY_PROXY_FALLBACK")
+    if flow_fallback.get("operating_income") and net_debt_to_op_income is not None:
+        notes.setdefault("net_debt_to_op_income", "FY_PROXY_FALLBACK")
+    # Round 5.1 (Step 5): audit — lease รวมใน EV/ROIC ตามนโยบายเดียวกับ WACC
+    if lease_debt_amt:
+        assumptions.setdefault("lease_liabilities", lease_debt_amt)
+        assumptions.setdefault("lease_policy", _lease_policy)
+        assumptions.setdefault("ev_roic_includes_lease", True)
     annual = _annual_data(conn, ticker)
 
     # --- Capital-model specific intrinsic models -------------------------
-    primary_model = "DCF (Real FCF)"
+    primary_model = "DCF (Adjusted FCFF)"
     primary_intrinsic = dcf_value
     primary_mos = margin_of_safety(primary_intrinsic, price)
     justified_pb = None
@@ -5276,7 +7497,7 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
             "proxy_ffo": ffo_ttm,
         }
     else:
-        primary_model = "DCF (Real FCF)"
+        primary_model = "DCF (Adjusted FCFF)"
         primary_intrinsic = dcf_value
         group_assumptions = {"fcf_source": "REAL_FCF" if params.use_real_fcf else "FCF"}
 
@@ -5357,11 +7578,11 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
         references["ttm_eps"] = ttm_reference
         references["trailing_pe"] = ttm_reference
     fcf_reference = _metric_reference(conn, ticker, "ttm_fcf", "fcf")
-    if fcf_reference:
+    if fcf_reference and metrics["ttm_fcf"].get("value") is not None:
         references["dcf"] = fcf_reference
         references["fcf"] = fcf_reference
 
-    return StockValuation(
+    valuation_obj = StockValuation(
         ticker=ticker,
         company_name=str(company["company_name"]),
         capital_model=model,
@@ -5469,8 +7690,29 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
         capital_model_label=format_capital_model(
             model, ticker=ticker, sic_code=company_sic_code,
             sic_description=company_sic_description,
+            company_name=company_name,
         ),
+        nav_per_share=(bvps if bvps is not None and bvps > 0 else None),
+        portfolio_gains_losses_ttm=_ttm_line(conn, ticker, "IS", "portfolio_gains_losses"),
+        distribution_yield_pct=dividend_yield_pct,
+        bdc_leverage_ratio=(
+            total_debt / equity
+            if total_debt is not None and equity is not None and equity > 0 else None
+        ),
+        debt_component_flags=debt_component_flags,
+        cash_missing=cash_missing,
+        ttm_remark=_ttm_remark_from_db(conn, ticker),
+        as_reported_fallback=as_reported_fallback_for_ticker(conn, ticker),
+        fallback_reasons=fallback_reasons_for_ticker(conn, ticker),
+        last_audited_fy=last_audited_fy,
+        warnings=list(dict.fromkeys(valuation_warnings)),
+        na_reasons=na_reasons,
     )
+    if unified:
+        # Round 5.1 (Step 2): cache unified DCF (default mode) ให้ wrapper
+        # calculate_dcf_fair_value() ใช้ค่าตรง ๆ โดยไม่คำนวณซ้ำสองรอบ
+        valuation_obj._dcf_unified = unified  # type: ignore[attr-defined]
+    return valuation_obj
 
 
 # ---------------------------------------------------------------------------
@@ -5532,6 +7774,12 @@ def rank_stocks(
 
 
 __all__ = [
+    "FALLBACK_REASON_SCALE",
+    "FALLBACK_REASON_HALVES",
+    "TTM_INCOMPLETE_REASON",
+    "TTM_FCFF_INCOMPLETE_WARNING",
+    "CORE_TTM_METRICS",
+    "SECONDARY_TTM_METRICS",
     "ValuationParams",
     "StockValuation",
     "compute_pe",

@@ -218,7 +218,10 @@ def main() -> int:
 
     # ---------------------------------------------------------- G3 / I-1 / I-5
     print("\n[G3/I-1/I-5] ADR TWD vs USD — average/period-end FX, ratio เฉพาะ per-share")
-    fx = [FxRate("TWD", D("2024-03-31"), average_to_usd=0.032, period_end_to_usd=0.031)]
+    fx = [
+        FxRate("TWD", D("2024-03-31"), period_start_date=D("2024-01-01"), average_to_usd=0.032),
+        FxRate("TWD", D("2024-03-31"), period_end_to_usd=0.031),
+    ]
     raws = [
         flow("IS", "revenue", "2024-01-01", "2024-03-31", 1_000_000.0, filing_id=1),
         flow("IS", "eps_diluted", "2024-01-01", "2024-03-31", 10.0, filing_id=1),
@@ -537,8 +540,14 @@ def main() -> int:
           <= set(TAG_PRIORITY[("CF", "issuance_of_capital_stock")]),
           "CF supplemental TAG_PRIORITY missing")
     CF_EUR = Company("CFEUR", "EUR", "ADR", 1.0, "standard", "12-31")
-    cf_fx = [FxRate(currency="EUR", period_end_date=D("2025-12-31"),
-                    average_to_usd=1.1, period_end_to_usd=1.2)]
+    cf_fx = [
+        FxRate(currency="EUR", period_end_date=D("2025-12-31"),
+               period_start_date=D("2025-01-01"), average_to_usd=1.1),
+        FxRate(currency="EUR", period_end_date=D("2025-09-30"),
+               period_start_date=D("2025-01-01"), average_to_usd=1.1),
+        FxRate(currency="EUR", period_end_date=D("2025-12-31"), period_end_to_usd=1.2),
+        FxRate(currency="EUR", period_end_date=D("2025-09-30"), period_end_to_usd=1.2),
+    ]
     cf_raw = [
         flow("CF", "income_tax_paid", "2025-01-01", "2025-12-31", 100.0,
              currency="EUR", form_type="10-K", fiscal_year=2025, fiscal_period="FY"),

@@ -37,30 +37,73 @@ def _plain_text(text: str) -> str:
     return text.strip()
 
 
+def _is_toc_heading(text: str, start: int, end: int) -> bool:
+    """True when a heading match is a Table-of-Contents / cross-ref entry."""
+    visible_start = start
+    while visible_start < end and text[visible_start] in " \t\r\n":
+        visible_start += 1
+    line_start = text.rfind("\n", 0, visible_start) + 1
+    line_end = text.find("\n", end)
+    if line_end < 0:
+        line_end = len(text)
+    line = text[line_start:line_end].strip()
+    if not line:
+        return False
+    if re.search(r"\.{2,}\s*\d+\s*$", line) or re.search(r"\s+\d{1,3}\s*$", line):
+        return True
+    before = text[max(0, line_start - 900):line_start]
+    # Only the current TOC paragraph counts; a blank line separates a body
+    # heading from a preceding Table of Contents (small fixtures).
+    if "\n\n" in before:
+        before = before.rsplit("\n\n", 1)[-1]
+    before_lower = before.lower()
+    after = text[end:min(len(text), end + 600)].lower()
+    if ("table of contents" in before_lower or "location in this document" in after
+            or "item form 20-f caption" in after
+            or "form 20-f caption" in after or "item caption" in after):
+        return True
+    next_lines = [ln.strip() for ln in text[end:end + 280].splitlines()[:3]]
+    numbered_next = sum(
+        1 for ln in next_lines
+        if ln and len(ln) < 220 and re.search(r"\d{1,3}\s*$", ln)
+    )
+    if re.match(r"^\s*\d+(?:\.\d+)?\s+\S", line) and numbered_next >= 1:
+        return True
+    return False
+
+
 def _section(text: str, start_patterns: tuple[str, ...],
              end_patterns: tuple[str, ...]) -> str | None:
-    """Find the longest section between a start and a following end heading."""
+    """Find the longest non-TOC section between a start and end heading."""
     candidates: list[str] = []
     for start_pat in start_patterns:
         for start_match in re.finditer(r"(?im)^\s*" + start_pat, text):
+            if _is_toc_heading(text, start_match.start(), start_match.end()):
+                continue
             tail = text[start_match.end():]
             end_at = len(tail)
             for end_pat in end_patterns:
                 found = re.search(r"(?im)^\s*" + end_pat, tail)
                 if found:
                     end_at = min(end_at, found.start())
-            candidates.append(tail[:end_at])
+            candidate = tail[:end_at]
+            if candidate.strip():
+                candidates.append(candidate)
     if not candidates:
         # Fallback for plain-text fixtures where headings are not on their own line.
         for start_pat in start_patterns:
             for start_match in re.finditer(start_pat, text, flags=re.I):
+                if _is_toc_heading(text, start_match.start(), start_match.end()):
+                    continue
                 tail = text[start_match.end():]
                 end_at = len(tail)
                 for end_pat in end_patterns:
                     found = re.search(end_pat, tail, flags=re.I)
                     if found:
                         end_at = min(end_at, found.start())
-                candidates.append(tail[:end_at])
+                candidate = tail[:end_at]
+                if candidate.strip():
+                    candidates.append(candidate)
     if not candidates:
         return None
     return max(candidates, key=len)
@@ -113,7 +156,10 @@ def _clean_section(section: str | None, label: str) -> str:
     cleaned = re.sub(r"^\s*(?:of\s+financial\s+condition\s+and\s+results\s+of\s+operations|and\s+prospects?\s*-?)\s*", "", cleaned, flags=re.I)
     if not cleaned:
         return f"ไม่พบเนื้อหา {label} ในเอกสาร SEC ล่าสุด"
-    return truncate_narrative_text(cleaned, MAX_NARRATIVE_CHARS, ellipsis="...")
+    # Single-stage budgeting: raw cleaned prose is returned in full so the
+    # context builder (_balanced_sec_narrative_block) applies one sentence-
+    # aware budget with a single truncation note.
+    return cleaned
 
 
 def extract_narrative_from_text(text: str, form_type: str) -> dict[str, str]:
@@ -125,22 +171,41 @@ def extract_narrative_from_text(text: str, form_type: str) -> dict[str, str]:
             r"item\s+3[^\n]{0,100}risk\s+factors\b",
             r"risk\s+factors\b",
         ), (r"item\s+4[\s\.:]*information\s+on\s+the\s+company\b",
-            r"item\s+4a\b"))
+            r"item\s+4a\b", r"item\s+4\b",
+            r"directors,\s+senior\s+management"))
         mda = _section(plain, (
             r"item\s+5[\s\.:]*operating\s+and\s+financial\s+reviews?\s+and\s+prospects?\b",
             r"item\s+5[\s\.:]*operating\s+and\s+financial\s+reviews?\b",
-        ), (r"item\s+6[\s\.:]*directors\b", r"item\s+6\b"))
+            r"item\s+5[\s\.:]*operating\s+results\b",
+            r"item\s+5\b[^\n]{0,140}",
+            r"(?:our\s+)?operating\s+and\s+financial\s+reviews?\s+and\s+prospects?\b",
+            r"operating\s+results(?:\s+of\s+\d{4}\s+compared\s+to\s+\d{4})?\b",
+            r"liquidity\s+and\s+capital\s+resources\b",
+        ), (
+            r"item\s+6[\.\s:]*directors\b", r"item\s+6\b",
+            r"risk\s+and\s+security\b", r"risk\s+factors\b",
+            r"directors,\s+senior\s+management\s+and\s+employees\b",
+            r"corporate\s+governance\b", r"sustainability\b",
+            r"long-term\s+growth\s+opportunities\b",
+            r"financial\s+statements\b",
+            r"consolidated\s+statements\s+of\s+operations\b",
+        ))
     else:
         risk = _section(plain, (
             r"item\s+1a[\s\.:]*risk\s+factors\b",
+            r"item\s+1a\b[^\n]{0,80}",
+            r"risk\s+factors\b",
         ), (r"item\s+1b[\s\.:]*", r"item\s+2[\s\.:]*properties\b",
-            r"item\s+2\b"))
+            r"item\s+2\b", r"item\s+1c[\s\.:]*", r"item\s+1b\b"))
         mda = _section(plain, (
             r"item\s+7[\s\.:]*management(?:'|’)s\s+discussion\s+and\s+analysis\s+of\s+financial\s+condition\s+and\s+results\s+of\s+operations\b",
             r"item\s+7[\s\.:]*management(?:'|’)s\s+discussion\s+and\s+analysis\b",
             r"item\s+7[\s\.:]*management\s+discussion\s+and\s+analysis\b",
+            r"management(?:'|’)s\s+discussion\s+and\s+analysis\s+of\s+financial\s+condition\s+and\s+results\s+of\s+operations\b",
+            r"management(?:'|’)?s?\s+discussion\s+and\s+analysis\b",
+            r"item\s+7\b[^\n]{0,120}",
         ), (r"item\s+7a[\s\.:]*", r"item\s+8[\s\.:]*financial\s+statements\b",
-            r"item\s+8\b"))
+            r"item\s+8\b", r"quantitative\s+and\s+qualitative\s+disclosures"))
     return {
         "risk_factors": _clean_section(risk, "Risk Factors"),
         "mda": _clean_section(mda, "MD&A"),
@@ -148,22 +213,45 @@ def extract_narrative_from_text(text: str, form_type: str) -> dict[str, str]:
 
 
 def extract_filing_narrative(ticker: str, filing_text: str | None = None) -> dict:
-    """Extract latest annual 10-K/20-F MD&A and Risk Factors."""
+    """Extract latest annual 10-K/10-K/A/20-F/40-F MD&A and Risk Factors.
+
+    Original annual reports are preferred over amendments when both exist
+    (amendments often contain only Part III / Item 9B and no MD&A); a
+    10-K/A / 40-F/A is used when it is the only available annual report.
+    """
     ticker = ticker.upper()
     try:
         _ensure_identity()
         company = Company(ticker)
         filings = []
-        for form in ("10-K", "20-F"):
-            filing = company.get_filings(form=form)
-            if filing:
-                filings.append(filing[0])
+        seen_accessions: set[str] = set()
+        for form in ("10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A"):
+            try:
+                found = company.get_filings(form=form)
+            except Exception:
+                found = None
+            if not found:
+                continue
+            for filing in list(found)[:3]:
+                accession = str(getattr(filing, "accession_no", "") or
+                                getattr(filing, "accession_number", "") or "")
+                key = accession or f"{form}:{getattr(filing, 'filing_date', '')}"
+                if key in seen_accessions:
+                    continue
+                seen_accessions.add(key)
+                filings.append(filing)
         if not filings:
-            return {"ticker": ticker, "error": "ไม่พบ 10-K/20-F ล่าสุด",
+            return {"ticker": ticker, "error": "ไม่พบ 10-K/10-K/A/20-F/40-F ล่าสุด",
                     "mda": "ไม่พบเอกสาร", "risk_factors": "ไม่พบเอกสาร",
                     "accession_number": None, "period_end": None,
                     "form_type": None, "filing_url": None}
-        filing = max(filings, key=lambda item: str(getattr(item, "filing_date", "")))
+
+        def _is_amendment(filing) -> bool:
+            return "/A" in str(getattr(filing, "form", "") or "").upper()
+
+        originals = [item for item in filings if not _is_amendment(item)]
+        pool = originals or filings
+        filing = max(pool, key=lambda item: str(getattr(item, "filing_date", "")))
         text = filing_text
         if text is None:
             text = filing.text()

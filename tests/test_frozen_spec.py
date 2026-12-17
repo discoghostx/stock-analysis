@@ -24,8 +24,10 @@ from src.ingestor import CONCEPT_INDEX, TAG_PRIORITY  # noqa: E402
 
 
 FX = [
-    FxRate("EUR", date(2025, 12, 31), average_to_usd=1.10, period_end_to_usd=1.20),
-    FxRate("USD", date(2025, 12, 31), average_to_usd=1.0, period_end_to_usd=1.0),
+    FxRate("EUR", date(2025, 12, 31), period_start_date=date(2025, 1, 1), average_to_usd=1.10),
+    FxRate("EUR", date(2025, 12, 31), period_end_to_usd=1.20),
+    FxRate("USD", date(2025, 12, 31), period_start_date=date(2025, 1, 1), average_to_usd=1.0),
+    FxRate("USD", date(2025, 12, 31), period_end_to_usd=1.0),
 ]
 
 

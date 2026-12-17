@@ -41,18 +41,29 @@ from edgar import configure_http, set_identity
 
 from src.canonical import (
     FINANCIAL_MODELS,
+    INDUSTRIAL_RATIO_METRICS,
+    BDC_CORE_METRICS,
+    CanonicalFact,
     Company as CanonicalCompany,
     FxRate,
     RawFact,
     canonicalize,
+    classify_duration,
     compute_ttm,
+    filter_segment_aggregate_rows,
+    fy_proxy_within_horizon,
     geography_member_level,
+    is_bdc_profile,
     metric_applicability,
     normalize_geography_member,
+    resolve_archetype,
+    share_class_eps_member_priority,
     unit_basis_for,
 )
 from src.database import (
-    DEFAULT_DB_PATH, accounting_standard_for, delete_revenue_segments_for_ticker,
+    DEFAULT_DB_PATH, accounting_standard_for,
+    infer_accounting_standard_from_taxonomies,
+    delete_revenue_segments_for_ticker,
     get_connection, init_db, list_product_showcase, list_segment_kpis,
     upsert_product_showcase, upsert_revenue_segment, upsert_segment_kpi,
 )
@@ -86,7 +97,8 @@ BDC_CAPITAL_MODEL_LABEL = "BDC / Specialty Finance (Justified P/B & Yield)"
 
 
 def is_bdc_company(ticker: str | None = None, sic_code: str | None = None,
-                   sic_description: str | None = None) -> bool:
+                   sic_description: str | None = None,
+                   company_name: str | None = None) -> bool:
     """Detect Business Development Companies (BDC / specialty finance)."""
     code_text = str(ticker or "").strip().upper()
     if code_text in BDC_TICKERS:
@@ -94,9 +106,10 @@ def is_bdc_company(ticker: str | None = None, sic_code: str | None = None,
     sic = str(sic_code or "").strip()
     if sic in BDC_SIC_CODES:
         return True
-    description = str(sic_description or "").strip().lower()
+    description = f"{sic_description or ''} {company_name or ''}".strip().lower()
     return any(token in description for token in
-               ("business development", "bdc", "specialty finance"))
+               ("business development", "bdc", "specialty finance",
+                "capital corp", "investment corp"))
 
 
 ADR_RATIO_REGISTRY = {
@@ -112,6 +125,9 @@ ADR_RATIO_REGISTRY = {
     "JD": 2.0,
     "PDD": 4.0,
 }
+# Generic ADR ratio rounding tolerance (no ticker/ratio whitelist):
+# nearest positive integer (or inverse 0.5) within ±5%.
+ADR_RATIO_TOLERANCE = 0.05
 
 MACRO_CORE_SERIES = ("DGS10", "AAA", "IXIC", "GSPC", "GOLD", "VIX", "BTC")
 MACRO_TTL_DAYS = 7
@@ -198,7 +214,7 @@ CANONICAL_COLUMNS = (
     "fiscal_period", "unit_basis", "raw_value_local", "value_local",
     "de_cumulation", "fx_to_usd", "value_usd", "reporting_currency",
     "source_taxonomy", "source_tag", "quality_flag", "quality_flags", "notes",
-    "accounting_standard", "filed_date",
+    "accounting_standard", "filed_date", "source", "status", "remark",
 )
 
 COMPANY_COLUMNS = (
@@ -303,9 +319,14 @@ RPO_BACKLOG_LINE_ITEMS = frozenset({"rpo", "backlog"})
 
 TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
     ("IS", "revenue"): (
-        "RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues",
-        "RevenuesNetOfInterestExpense", "Revenue",
-        "RevenueFromContractsWithCustomers", "SalesRevenueNet",
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "Revenues", "RevenuesNetOfInterestExpense",
+        "RevenueFromContractWithCustomerIncludingAssessedTax",
+        "RegulatedAndUnregulatedOperatingRevenue",
+        "OperatingRevenues", "RegulatedOperatingRevenue",
+        "ElectricUtilityRevenue", "GasUtilityRevenue", "WaterUtilityRevenue",
+        "UtilityRevenue", "Revenue", "RevenueFromContractsWithCustomers",
+        "SalesRevenueNet",
     ),
     ("IS", "cost_of_revenue"): ("CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfSales"),
     ("IS", "gross_profit"): ("GrossProfit",),
@@ -378,10 +399,13 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
     ("IS", "eps_basic"): ("EarningsPerShareBasic", "BasicEarningsLossPerShare"),
     ("IS", "eps_diluted"): ("EarningsPerShareDiluted", "DilutedEarningsLossPerShare"),
     ("IS", "shares_basic_wa"): (
-        "WeightedAverageNumberOfSharesOutstandingBasic", "WeightedAverageNumberOfOrdinarySharesOutstandingBasic",
+        "WeightedAverageNumberOfSharesOutstandingBasic",
+        "WeightedAverageNumberOfOrdinarySharesOutstandingBasic",
+        "WeightedAverageShares",
     ),
     ("IS", "shares_diluted_wa"): (
-        "WeightedAverageNumberOfDilutedSharesOutstanding", "WeightedAverageNumberOfDilutedSharesOutstanding",
+        "WeightedAverageNumberOfDilutedSharesOutstanding",
+        "AdjustedWeightedAverageShares",
     ),
     ("IS", "dividends_per_share"): ("CommonStockDividendsPerShareDeclared", "DividendsPerShare"),
     ("BS", "cash_and_equivalents"): ("CashAndCashEquivalentsAtCarryingValue", "CashAndCashEquivalents"),
@@ -414,6 +438,10 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
     ("BS", "short_term_debt"): (
         "ShortTermBorrowings", "LongTermDebtCurrent", "DebtCurrent", "CurrentBorrowings",
         "CurrentPortionOfLongtermBorrowings",
+        # MUFG (bank) ติดป้ายบรรทัด "Due to trust accounts and other short-term
+        # borrowings" เป็น OtherShortTermBorrowings หลัง FY2019 — ไว้ท้ายสุด
+        # (priority ต่ำสุด) เพื่อไม่ให้ไปแย่ง tag หลักของหุ้นตัวอื่น
+        "OtherShortTermBorrowings",
     ),
     ("BS", "current_liabilities"): ("LiabilitiesCurrent", "CurrentLiabilities"),
     ("BS", "long_term_debt"): (
@@ -455,8 +483,12 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
     ),
     ("CF", "stock_based_comp"): (
         "ShareBasedCompensation", "AllocatedShareBasedCompensationExpense",
-        "ExpenseFromShareBasedPaymentTransactionsWithEmployees", "ShareBasedPaymentExpense",
-        "AdjustmentsForSharebasedPayments", "ShareBasedPaymentTransactions",
+        "ExpenseFromShareBasedPaymentTransactionsWithEmployees",
+        "ShareBasedPaymentExpense",
+        "AdjustmentsForSharebasedPayments",
+        "ShareBasedPaymentTransactions",
+        "ExpenseFromSharebasedPaymentTransactionsWithEmployees",
+        "StockIssuedDuringPeriodValueShareBasedCompensation",
     ),
     ("CF", "deferred_tax"): (
         "DeferredIncomeTaxExpenseBenefit", "DeferredTaxExpenseIncomeRecognisedInProfitOrLoss",
@@ -465,6 +497,8 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
     ("CF", "ocf"): ("NetCashProvidedByUsedInOperatingActivities", "CashFlowsFromUsedInOperatingActivities"),
     ("CF", "capex"): (
         "PaymentsToAcquirePropertyPlantAndEquipment",
+        "PaymentsToAcquireOtherPropertyPlantAndEquipment",
+        "PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets",
         "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
         "AdditionsToPropertyPlantAndEquipment",
         "PurchaseOfPropertyPlantAndEquipmentIntangibleAssetsOtherThanGoodwillInvestmentPropertyAndOtherNoncurrentAssets",
@@ -541,7 +575,8 @@ STATEMENT_CODE = {
 }
 # some filings classify statement facts under these (TSM 20-F FY2024):
 # ใช้เป็น fallback แต่ต้องแพ้ fact จาก primary statement เสมอ
-FALLBACK_STATEMENTS = {"ComprehensiveIncome", "Disclosures"}
+FALLBACK_STATEMENTS = {"ComprehensiveIncome", "Disclosures", "StatementOfEquity"}
+FILING_PERIOD_GRACE_DAYS = 7
 STATEMENT_ORDER = {"IS": 0, "BS": 1, "CF": 2}
 
 # D&A components that must be summed for a single issuer/period.
@@ -702,6 +737,214 @@ def _security_type(edgar_company) -> str:
     return "US"
 
 
+def _company_form_types(edgar_company) -> set[str]:
+    """Return SEC submission form history (e.g. {'20-F','6-K',...})."""
+    raw = None
+    forms_attr = getattr(edgar_company, "forms", None)
+    if forms_attr:
+        raw = forms_attr
+    if raw is None:
+        for attr in ("_get_form_types", "get_form_types"):
+            method = getattr(edgar_company, attr, None)
+            if callable(method):
+                try:
+                    raw = method()
+                    _count("edgar")
+                    break
+                except Exception:
+                    raw = None
+    if raw is None:
+        cik_raw = str(getattr(edgar_company, "cik", "") or "").strip()
+        if cik_raw.isdigit() and 1 <= len(cik_raw) <= 10:
+            try:
+                _count("edgar")
+                url = f"https://data.sec.gov/submissions/CIK{cik_raw.zfill(10)}.json"
+                response = _with_retry(
+                    f"submissions {cik_raw}",
+                    lambda: requests.get(
+                        url,
+                        headers={
+                            "User-Agent": resolve_sec_identity(),
+                            "Accept-Encoding": "gzip, deflate",
+                        },
+                        timeout=HTTP_TIMEOUT_SECONDS,
+                    ),
+                )
+                if response is not None and response.status_code == 200:
+                    recent = (response.json().get("filings") or {}).get("recent") or {}
+                    raw = recent.get("form") or []
+            except Exception:
+                raw = None
+    if isinstance(raw, dict):
+        raw = list(raw.keys())
+    forms: set[str] = set()
+    if raw is not None:
+        try:
+            for item in raw:
+                form = str(item or "").strip().upper()
+                if form:
+                    forms.add(form)
+        except Exception:
+            pass
+    return forms
+
+
+def _classify_security_type(
+    edgar_company,
+    yf_info: dict | None = None,
+    forms: set[str] | None = None,
+) -> tuple[str, str]:
+    """Classify US vs ADR/FPI using SEC form history + yfinance quoteType.
+
+    Routing order:
+      1) yfinance quoteType == 'ADR' -> ADR
+      2) SEC forms contain 20-F/40-F without 10-K -> ADR
+      3) SEC forms contain 10-K -> US (genuine domestic/10-K filer)
+      4) legacy edgar is_foreign fallback
+    """
+    info = yf_info or {}
+    quote_type = str(info.get("quoteType") or "").strip().upper()
+    if quote_type == "ADR":
+        return "ADR", "yf_quote_type"
+    form_set = forms if forms is not None else _company_form_types(edgar_company)
+    bases = {form.split("/")[0] for form in form_set}
+    has_20f = bool(bases & {"20-F", "40-F"})
+    has_10k = "10-K" in bases
+    if has_20f and not has_10k:
+        return "ADR", "sec_submissions_20f"
+    if has_10k:
+        return "US", "sec_submissions_10k"
+    legacy = _security_type(edgar_company)
+    return legacy, ("edgar_is_foreign" if legacy == "ADR" else "default_us")
+
+
+def _ordinary_share_candidates_from_raw_facts(
+    raw_facts: Sequence[RawFact],
+) -> list[tuple[int, float]]:
+    """Return latest-period ordinary-share count candidates for ratio inference.
+
+    Multiple share measures may exist in a 20-F/40-F (cover-page shares,
+    weighted-average basic/diluted). Each is a legitimate candidate; the
+    caller chooses the one that best fits a generic integer ADR ratio.
+    """
+    priorities = {
+        "ordinary_shares_number": 0,
+        "shares_outstanding": 1,
+        "shares_diluted_wa": 2,
+        "shares_basic_wa": 3,
+    }
+    candidates: list[tuple[int, date, float]] = []
+    for fact in raw_facts or ():
+        item = str(getattr(fact, "line_item", "") or "")
+        if item not in priorities:
+            continue
+        form = str(getattr(fact, "form_type", "") or "").upper().split("/")[0]
+        if form not in ("20-F", "40-F"):
+            continue
+        value = getattr(fact, "value", None)
+        end = _as_date(getattr(fact, "period_end_date", None))
+        if value is None or end is None:
+            continue
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            continue
+        if numeric <= 0:
+            continue
+        # Ignore per-share-derivative rows accidentally mapped as shares.
+        if (
+            item in ("ordinary_shares_number", "shares_outstanding")
+            and getattr(fact, "period_start_date", None) is not None
+        ):
+            continue
+        candidates.append((priorities[item], end, numeric))
+    if not candidates:
+        return []
+    latest_end = max(item[1] for item in candidates)
+    same_period = [item for item in candidates if item[1] == latest_end]
+    same_period.sort(key=lambda item: item[0])
+    seen: set[float] = set()
+    out: list[tuple[int, float]] = []
+    for priority, _end, numeric in same_period:
+        if numeric in seen:
+            continue
+        seen.add(numeric)
+        out.append((priority, float(numeric)))
+    return out
+
+
+def _ordinary_shares_from_raw_facts(raw_facts: Sequence[RawFact]) -> float | None:
+    """Extract latest ordinary-share count from 20-F/40-F XBRL facts."""
+    candidates = _ordinary_share_candidates_from_raw_facts(raw_facts)
+    return candidates[0][1] if candidates else None
+
+
+def round_adr_ratio(raw_ratio: float | None) -> float | None:
+    """Round ordinary-shares-per-ADS ratio using a generic proximity rule.
+
+    - ±5% around inverse ratio 0.5 (2 ADS = 1 ordinary) -> 0.5
+    - ±5% around any positive integer N >= 1 -> N
+    - otherwise None (caller falls back to 1.0 assumed_1_1)
+    """
+    try:
+        value = float(raw_ratio) if raw_ratio is not None else None
+    except (TypeError, ValueError):
+        return None
+    if value is None or not math.isfinite(value) or value <= 0:
+        return None
+    if abs(value - 0.5) / 0.5 <= ADR_RATIO_TOLERANCE:
+        return 0.5
+    nearest_int = int(math.floor(value + 0.5))
+    if nearest_int >= 1 and abs(value - nearest_int) / nearest_int <= ADR_RATIO_TOLERANCE:
+        return float(nearest_int)
+    return None
+
+
+def infer_adr_ratio_from_fundamentals(
+    raw_facts: Sequence[RawFact],
+    yf_info: dict | None = None,
+) -> tuple[float | None, str | None]:
+    """Infer ADR ratio from ordinary shares vs Yahoo ADS shares.
+
+    Uses Market Cap / ADR Price when available (implied ADS count aligned to
+    quoted price), otherwise Yahoo sharesOutstanding. Multiple ordinary-share
+    measures (cover-page / weighted-average) are candidates; the closest
+    fit to a generic integer ratio within ±5% wins; outside tolerance returns
+    (None, None) so caller retains the assumed_1_1 fallback.
+    """
+    info = yf_info or {}
+    candidates = _ordinary_share_candidates_from_raw_facts(raw_facts)
+    if not candidates:
+        return None, None
+    ads_shares = None
+    source = None
+    market_cap = _num(info.get("marketCap"))
+    price = _num(info.get("currentPrice") or info.get("regularMarketPrice"))
+    if market_cap and price and market_cap > 0 and price > 0:
+        ads_shares = market_cap / price
+        source = "inferred_market_cap_price"
+    if not ads_shares or ads_shares <= 0:
+        ads_shares = _num(info.get("sharesOutstanding"))
+        source = "inferred_yahoo_shares"
+    if not ads_shares or ads_shares <= 0:
+        return None, None
+    best: tuple[tuple[float, int], float] | None = None
+    for priority, ordinary in candidates:
+        if ordinary <= 0:
+            continue
+        raw_ratio = ordinary / ads_shares
+        ratio = round_adr_ratio(raw_ratio)
+        if ratio is None:
+            continue
+        deviation = abs(raw_ratio - ratio) / ratio
+        key = (deviation, priority)
+        if best is None or key < best[0]:
+            best = (key, ratio)
+    if best is None:
+        return None, None
+    return best[1], source
+
+
 # ---------------------------------------------------------------------------
 # EDGAR extraction
 # ---------------------------------------------------------------------------
@@ -758,9 +1001,9 @@ def _filing_metadata_from_facts(
         if period_type is None:
             if 70 <= duration <= 110:
                 period_type = "Q"
-            elif 150 <= duration <= 210:
+            elif 150 <= duration <= 220:
                 period_type = "H"
-            elif 250 <= duration <= 300:
+            elif 240 <= duration <= 300:
                 period_type = "9M"
             elif 330 <= duration <= 400:
                 period_type = "Y"
@@ -793,7 +1036,48 @@ def _filing_metadata_from_facts(
     return duration, fiscal_year, fiscal_period
 
 
+def validate_filing_period_end(
+    period_end,
+    filed_date,
+    facts=None,
+    grace_days: int = FILING_PERIOD_GRACE_DAYS,
+) -> tuple[date | None, str | None]:
+    """Correct misparsed/future filing period-end from actual fact periods.
+
+    A filing period end later than ``filed_date + grace_days`` is impossible.
+    Prefer the latest actual fact period at/before the grace boundary; fall
+    back to the filing date when the filing is non-financial (e.g. 6-K notice).
+    """
+    raw_end = _as_date(period_end)
+    filed = _as_date(filed_date)
+    limit = filed + timedelta(days=grace_days) if filed is not None else None
+    invalid = (
+        raw_end is None
+        or (limit is not None and raw_end > limit)
+    )
+    if not invalid:
+        return raw_end, None
+    candidates: list[date] = []
+    for fact in facts or []:
+        end = _as_date(_fact_attr(fact, "period_end_date"))
+        if end is None:
+            continue
+        if limit is None or end <= limit:
+            candidates.append(end)
+    if candidates:
+        return max(candidates), "PERIOD_END_CORRECTED_FROM_FACTS"
+    if filed is not None:
+        return filed, "PERIOD_END_CORRECTED_FROM_FILED_DATE"
+    return raw_end, None
+
+
 def _apply_filing_metadata(ff: "_FilingFacts") -> None:
+    corrected_period, correction_flag = validate_filing_period_end(
+        ff.period_end, ff.filed_date, ff.raw_facts
+    )
+    if correction_flag:
+        ff.period_end = corrected_period
+        ff.flags = tuple(dict.fromkeys((*ff.flags, correction_flag)))
     if (ff.duration_days is not None and ff.fiscal_year is not None
             and ff.fiscal_period is not None):
         return
@@ -823,6 +1107,7 @@ class _FilingFacts:
     duration_days: int | None = None
     fiscal_year: int | None = None
     fiscal_period: str | None = None
+    detected_currency: str | None = None
 
 
 def _recent_filings(edgar_company, form: str, limit: int) -> list:
@@ -948,9 +1233,18 @@ def _segment_rows_from_dataframe(df, ticker: str, form_type: str,
                 "operating_income": None,
                 "segment_da": None,
                 "source_tag": local,
+                "_source_rank": -1,
             })
             item[metric] = value
-            item["source_tag"] = local
+            # Revenue provenance must never be overwritten by cost-of-sales or
+            # D&A/operating-income facts merged onto the same dimensional row.
+            metric_rank = {
+                "revenue": 4, "operating_income": 3,
+                "cost_of_revenue": 2, "segment_da": 1,
+            }.get(metric, 0)
+            if metric_rank >= int(item.get("_source_rank", -1)):
+                item["source_tag"] = local
+                item["_source_rank"] = metric_rank
             if dimension_type == "GEOGRAPHY":
                 geography_levels[key] = level or "country"
                 if metric == "revenue" and level == "country":
@@ -965,8 +1259,10 @@ def _segment_rows_from_dataframe(df, ticker: str, form_type: str,
                 and (row.get("period_end"), row.get("period_type"))
                 in country_geography_periods):
             continue
+        row.pop("_source_rank", None)
         result.append(row)
-    return result
+    kept, _suppressed = filter_segment_aggregate_rows(result)
+    return kept
 
 
 AUTO_PRODUCT_LIMIT = 20
@@ -1301,6 +1597,48 @@ def auto_populate_segment_kpis(
             conn.close()
 
 
+def _detect_reporting_currency_from_df(df, default_currency: str) -> str:
+    """Detect the filing's actual XBRL currency vs yfinance metadata.
+
+    Some ADRs have a wrong yfinance financialCurrency (e.g. a BRL label while
+    the 20-F XBRL facts are all USD). If the declared currency is effectively
+    absent from non-dimensional numeric facts while one other currency is
+    overwhelmingly dominant, use the XBRL currency so SEC facts are not lost
+    and the TTM-to-FY gate has a real FY baseline.
+    """
+    default = str(default_currency or "USD").strip().upper() or "USD"
+    try:
+        records = df.to_dict("records") if hasattr(df, "to_dict") else list(df or ())
+    except Exception:
+        return default
+    counts: dict[str, int] = {}
+    total = 0
+    for row in records:
+        if bool(row.get("is_dimensioned")):
+            continue
+        if _num(row.get("numeric_value")) is None:
+            continue
+        currency = str(row.get("currency") or "").strip().upper()
+        if len(currency) != 3 or not currency.isalpha():
+            continue
+        counts[currency] = counts.get(currency, 0) + 1
+        total += 1
+    if total < 20:
+        return default
+    default_count = counts.get(default, 0)
+    if default_count > 5 and default_count / total >= 0.02:
+        return default
+    dominant = ""
+    dominant_count = 0
+    for currency, count in counts.items():
+        if count > dominant_count:
+            dominant = currency
+            dominant_count = count
+    if dominant != default and dominant_count / total >= 0.80 and default_count <= 5:
+        return dominant
+    return default
+
+
 def _extract_filing_facts(
     filing, reporting_currency: str, local_index: int, parse: bool = True,
     ticker: str = "",
@@ -1350,8 +1688,10 @@ def _extract_filing_facts(
         return base
 
     try:
+        effective_currency = _detect_reporting_currency_from_df(df, reporting_currency)
+        base.detected_currency = effective_currency
         facts = _facts_from_dataframe(
-            df, reporting_currency, form_type, accession, filed, local_index,
+            df, effective_currency, form_type, accession, filed, local_index,
             ticker=ticker,
         )
         base.segment_rows = _segment_rows_from_dataframe(
@@ -1363,7 +1703,7 @@ def _extract_filing_facts(
         return base
 
     if form_type == "6-K" and not facts:
-        html_facts, note = _facts_from_6k_html(filing, reporting_currency, local_index)
+        html_facts, note = _facts_from_6k_html(filing, effective_currency, local_index)
         base.flags = ("6K_HTML_UNAUDITED",)
         if html_facts:
             base.raw_facts = html_facts
@@ -1383,6 +1723,8 @@ def _extract_filing_facts(
     if not facts:
         base.error = "no mapped canonical facts"
     _apply_filing_metadata(base)
+    if base.period_end is None and base.filed_date is not None:
+        base.period_end = base.filed_date
     return base
 
 
@@ -1399,7 +1741,11 @@ def _facts_from_dataframe(
         return []
 
     records = df.to_dict("records")
-    chosen: dict[tuple, tuple[int, RawFact]] = {}
+    chosen: dict[tuple, tuple[tuple, RawFact]] = {}
+    # Dimensioned EPS fallback (e.g. multi-class issuers): accepted only when
+    # every period lacks an undimensioned EPS fact, the sole dimension is a
+    # recognized share-class axis, and the member is the primary traded class.
+    class_eps_fallback: dict[tuple, tuple[tuple, RawFact]] = {}
     da_additive_parts: dict[tuple, dict[str, tuple[tuple[int, int], RawFact]]] = {}
     # Cash-flow statement flow periods (Y/Q only) used to align instant cash
     # balances into beginning_cash / ending_cash flow rows.
@@ -1414,7 +1760,7 @@ def _facts_from_dataframe(
         if rec_start is None or rec_end is None:
             continue
         rec_duration = (rec_end - rec_start).days + 1
-        if not ((75 <= rec_duration <= 105) or (350 <= rec_duration <= 380)):
+        if classify_duration(rec_duration) is None:
             continue
         rec_fy = rec.get("fiscal_year")
         try:
@@ -1441,12 +1787,102 @@ def _facts_from_dataframe(
         value = _num(row.get("numeric_value"))
         if value is None:
             continue
-        if bool(row.get("is_dimensioned")):
-            continue
-
         concept = str(row.get("concept") or "")
         taxonomy, _, local = concept.partition(":")
         normalized_taxonomy = _normalize_taxonomy(taxonomy)
+        if bool(row.get("is_dimensioned")):
+            eps_tags = {
+                "EarningsPerShareBasic", "EarningsPerShareDiluted",
+                "BasicEarningsLossPerShare", "DilutedEarningsLossPerShare",
+            }
+            share_count_tags = {
+                "WeightedAverageNumberOfDilutedSharesOutstanding": "shares_diluted_wa",
+                "WeightedAverageNumberOfSharesOutstandingBasic": "shares_basic_wa",
+                "WeightedAverageNumberOfOrdinarySharesOutstandingBasic": "shares_basic_wa",
+                "WeightedAverageShares": "shares_basic_wa",
+                "AdjustedWeightedAverageShares": "shares_diluted_wa",
+            }
+            is_eps_tag = local in eps_tags
+            is_share_count_tag = local in share_count_tags
+            if is_eps_tag or is_share_count_tag:
+                dim_cols = [
+                    col for col, dim_value in row.items()
+                    if col.startswith("dim_")
+                    and dim_value is not None
+                    and not (isinstance(dim_value, float) and dim_value != dim_value)
+                    and str(dim_value).strip() not in ("", "nan", "None")
+                ]
+                if len(dim_cols) != 1:
+                    continue
+                axis = str(row.get("dimension") or "")
+                member = str(row.get("member") or "")
+                member_rank = share_class_eps_member_priority(axis, member)
+                if member_rank is None:
+                    continue
+                raw_statement_check = str(row.get("statement_type") or "")
+                if is_share_count_tag:
+                    statement_type = "IS"
+                    line_item = share_count_tags[local]
+                    priority = 0
+                    preference = 0
+                    match = (line_item, priority)
+                else:
+                    statement_type = STATEMENT_CODE.get(raw_statement_check)
+                    preference = 0
+                    match = None
+                    if statement_type is not None:
+                        match = CONCEPT_INDEX.get((statement_type, local))
+                    elif raw_statement_check in FALLBACK_STATEMENTS:
+                        matches = GLOBAL_CONCEPT_INDEX.get(local)
+                        if matches:
+                            _priority, statement_type, _line_item = matches[0]
+                            match = (_line_item, _priority)
+                            preference = 1
+                if match is None:
+                    continue
+                line_item, priority = match
+                if line_item not in ("eps_basic", "eps_diluted", "shares_basic_wa", "shares_diluted_wa"):
+                    continue
+                unit = unit_basis_for(line_item)
+                currency = str(row.get("currency") or "").strip().upper()
+                if unit != "shares" and currency != reporting_currency.upper():
+                    continue
+                period_end = _as_date(row.get("period_end")) or _as_date(row.get("period_instant"))
+                if period_end is None:
+                    continue
+                period_start = _as_date(row.get("period_start"))
+                fiscal_year = row.get("fiscal_year")
+                try:
+                    fiscal_year = int(fiscal_year) if fiscal_year is not None and fiscal_year == fiscal_year else None
+                except (TypeError, ValueError):
+                    fiscal_year = None
+                fiscal_period = row.get("fiscal_period")
+                fiscal_period = str(fiscal_period) if isinstance(fiscal_period, str) and fiscal_period else None
+                key = (statement_type, line_item, period_start, period_end)
+                score = (member_rank, preference, priority)
+                fact = RawFact(
+                    statement_type=statement_type,
+                    line_item=line_item,
+                    period_end_date=period_end,
+                    value=value,
+                    source_tag=local,
+                    source_taxonomy=normalized_taxonomy,
+                    period_start_date=period_start,
+                    duration_days=None,
+                    currency=(currency or None) if unit != "shares" else None,
+                    form_type=form_type,
+                    filing_id=local_index,
+                    accession_number=accession,
+                    filed_date=filed,
+                    fiscal_year=fiscal_year,
+                    fiscal_period=fiscal_period,
+                    unit_basis=unit,
+                    source_preference=preference,
+                )
+                existing = class_eps_fallback.get(key)
+                if existing is None or score < existing[0]:
+                    class_eps_fallback[key] = (score, fact)
+            continue
         # IFRS lease-liability concepts must not be applied to US GAAP custom tags
         # (e.g. ASML uses a custom tag with the same local name).
         if local in {"LeaseLiabilities", "CurrentLeaseLiabilities", "NoncurrentLeaseLiabilities"} \
@@ -1525,13 +1961,23 @@ def _facts_from_dataframe(
             preference = 0
         else:
             raw_statement = str(row.get("statement_type") or "")
-            if raw_statement == "CashFlowStatementParenthetical" and local in DA_PARENTHETICAL_TAGS:
-                statement_type = "CF"
-            else:
-                statement_type = STATEMENT_CODE.get(raw_statement)
+            statement_type = None
+            parenthetical_match = None
+            if raw_statement == "CashFlowStatementParenthetical":
+                # Bracketed cash-flow facts (e.g. NOK IFRS SBC) still belong
+                # to the cash-flow statement; resolve against the CF index.
+                parenthetical_match = CONCEPT_INDEX.get(("CF", local))
+                if parenthetical_match is not None:
+                    statement_type = "CF"
             preference = 0
+            if statement_type is None:
+                statement_type = STATEMENT_CODE.get(raw_statement)
             if statement_type is not None:
-                match = CONCEPT_INDEX.get((statement_type, local))
+                match = (
+                    parenthetical_match
+                    if parenthetical_match is not None
+                    else CONCEPT_INDEX.get((statement_type, local))
+                )
                 if match is None:
                     continue
                 line_item, priority = match
@@ -1540,7 +1986,10 @@ def _facts_from_dataframe(
                 if not matches:
                     continue
                 priority, statement_type, line_item = matches[0]
-                preference = 1
+                # Disclosures/ComprehensiveIncome fallback outranks equity
+                # statement fallback (StockIssued... is shares issued value,
+                # not recognized compensation expense, when both exist).
+                preference = 2 if raw_statement == "StatementOfEquity" else 1
             else:
                 continue
         unit = unit_basis_for(line_item)
@@ -1601,6 +2050,7 @@ def _facts_from_dataframe(
             fiscal_year=fiscal_year,
             fiscal_period=fiscal_period,
             unit_basis=unit,
+            source_preference=preference,
         )
         if is_da_component:
             bucket = da_additive_parts.setdefault(key, {})
@@ -1650,7 +2100,11 @@ def _facts_from_dataframe(
             if cf_alias_key not in chosen or chosen[cf_alias_key][0] > score:
                 chosen[cf_alias_key] = (score, cf_alias_fact)
 
-    # Sum complementary D&A components once per filing/period (AVGO, TSM).
+    # Apply dimensioned share-class EPS only when no undimensioned EPS fact
+    # exists for that exact statement/line/period (strict fallback).
+    for key, (score, fact) in class_eps_fallback.items():
+        if key not in chosen:
+            chosen[key] = (score, fact)
     for key, bucket in da_additive_parts.items():
         parts = [
             bucket[tag][1]
@@ -1795,6 +2249,15 @@ def _is_three_month_table(table) -> bool:
     return "THREE MONTHS" in head or "3 MONTHS" in head
 
 
+def _is_six_month_table(table) -> bool:
+    """Semiannual IFRS table (6M / half-year / six months ended)."""
+    head = _table_head_text(table)
+    return any(token in head for token in (
+        "SIX MONTHS", "SIX-MONTH", "6 MONTHS", "6-MONTH",
+        "HALF YEAR", "HALF-YEAR", "SEMI-ANNUAL", "SEMIANNUAL",
+    ))
+
+
 def _detect_scale(html_text: str) -> float:
     text = html_text.upper()
     if "IN THOUSANDS" in text or "THOUSANDS OF" in text:
@@ -1807,6 +2270,13 @@ def _detect_scale(html_text: str) -> float:
 def _quarter_start(period_end: date) -> date:
     first_month = ((period_end.month - 1) // 3) * 3 + 1
     return date(period_end.year, first_month, 1)
+
+
+def _six_month_start(period_end: date) -> date:
+    """First day of the 6-month period ending in period_end's month."""
+    total = period_end.year * 12 + (period_end.month - 1) - 5
+    year, month_index = divmod(total, 12)
+    return date(year, month_index + 1, 1)
 
 
 def _valid_sum(left: float | None, right: float | None, total: float | None,
@@ -1854,24 +2324,39 @@ def _parse_6k_statement_html(
     soup = BeautifulSoup(html, "html.parser")
     scale = _detect_scale(html)
     is_table = None
+    is_table_period = None
     bs_table = None
 
     for table in soup.find_all("table"):
         text = re.sub(r"\s+", " ", table.get_text(" ")).upper()
-        if (
-            is_table is None
-            and "COST OF REVENUE" in text
-            and "GROSS PROFIT" in text
-            and _is_three_month_table(table)
-        ):
-            is_table = table
+        has_is_shape = (
+            "GROSS PROFIT" in text
+            and any(token in text for token in (
+                "COST OF REVENUE", "COST OF SALES", "COST OF GOODS SOLD",
+            ))
+        )
+        if has_is_shape:
+            if _is_three_month_table(table):
+                is_table = table
+                is_table_period = "Q"
+            elif is_table is None and _is_six_month_table(table):
+                is_table = table
+                is_table_period = "H"
         if bs_table is None and "TOTAL LIABILITIES" in text and "TOTAL EQUITY" in text:
             bs_table = table
-        if is_table is not None and bs_table is not None:
+        if (
+            is_table is not None
+            and is_table_period == "Q"
+            and bs_table is not None
+        ):
             break
 
     facts: list[RawFact] = []
-    start = _quarter_start(period_end)
+    start = (
+        _six_month_start(period_end)
+        if is_table_period == "H"
+        else _quarter_start(period_end)
+    )
     duration = (period_end - start).days + 1
 
     def make_fact(line_item: str, value: float | None, *, per_share: bool = False,
@@ -1951,7 +2436,7 @@ def _parse_6k_statement_html(
 def _facts_from_6k_html(filing, reporting_currency: str, local_index: int) -> tuple[list[RawFact], str]:
     """สแกนเอกสารแนบ 6-K เพื่อหางบการเงิน HTML; ข้ามประกาศปันผล/ยอดขายรายเดือน"""
     period_end = _as_date(getattr(filing, "period_of_report", None))
-    if period_end is None or period_end.month not in (3, 6, 9, 12):
+    if period_end is None:
         return [], "6-K not a quarterly financial statement"
 
     best_html = None
@@ -2099,39 +2584,79 @@ def convert_narrative_amount_to_usd(
 
 
 def _build_fx_rates(raw_facts: Sequence[RawFact]) -> tuple[list[FxRate], list[str]]:
-    """สร้าง FxRate ต่อ (currency, period_end) — average สำหรับ IS/CF, end สำหรับ BS"""
-    wanted: dict[tuple[str, date], tuple[date | None, date]] = {}
+    """สร้าง FxRate แยกสองชนิด (C1, Round 5.0):
+    - flow entry: คีย์ (currency, start, end) → average_to_usd เฉลี่ยเฉพาะ [start..end]
+    - closing entry: ทุก (currency, end) ที่มี fact → period_end_to_usd ณ end (สำหรับ BS)
+    ห้ามใช้ start=None เป็น "ทั้ง series" — เดิมทำให้ค่าเฉลี่ยกลายเป็น mean ตั้งแต่ปี 2014
+    (MUFG +25~29%, TSM +2~5.6% บนงบ USD ทั้งปี)"""
+    flow_windows: dict[tuple[str, date, date], tuple[date, date]] = {}
+    closing_ends: set[tuple[str, date]] = set()
     for fact in raw_facts:
         currency = (fact.currency or "").upper()
         if not currency or currency == "USD" or fact.unit_basis == "shares":
             continue
-        wanted.setdefault((currency, fact.period_end_date), (fact.period_start_date, fact.period_end_date))
+        end = fact.period_end_date
+        closing_ends.add((currency, end))
+        if fact.period_start_date is not None:
+            flow_windows.setdefault(
+                (currency, fact.period_start_date, end),
+                (fact.period_start_date, end),
+            )
 
-    earliest = min((fact.period_start_date or fact.period_end_date for fact in raw_facts), default=None)
+    earliest = min(
+        (fact.period_start_date or fact.period_end_date for fact in raw_facts), default=None
+    )
     rates: list[FxRate] = []
     missing: list[str] = []
-    for (currency, end), (start, _end) in wanted.items():
+
+    for (currency, start, end) in sorted(flow_windows):
         series = _fx_series(currency, earliest)
         if series is None:
             missing.append(f"{currency}@{end}")
             continue
         dates, values, _pair = series
         points = [(d, v) for d, v in zip(dates, values) if d is not None]
-        end_candidates = [(d, v) for d, v in points if d <= end]
-        if not end_candidates:
-            missing.append(f"{currency}@{end}")
-            continue
-        end_rate = end_candidates[-1][1]
-        window = [v for d, v in points if (start is None or d >= start) and d <= end]
-        average = sum(window) / len(window) if window else end_rate
+        window = [v for d, v in points if start <= d <= end]
+        if window:
+            average = sum(window) / len(window)
+        else:
+            # window ว่าง (series บางช่วง) → ใช้เรตปิดงวดเป็นตัวแทน (พฤติกรรมเดิม ไม่ใช่ 1.0)
+            end_candidates = [v for d, v in points if d <= end]
+            if not end_candidates:
+                missing.append(f"{currency}@{end}")
+                continue
+            average = end_candidates[-1]
         rates.append(
             FxRate(
                 currency=currency,
                 period_end_date=end,
+                period_start_date=start,
                 average_to_usd=average,
-                period_end_to_usd=end_rate,
+                period_end_to_usd=None,
             )
         )
+
+    for (currency, end) in sorted(closing_ends):
+        series = _fx_series(currency, earliest)
+        if series is None:
+            missing.append(f"{currency}@{end}")
+            continue
+        dates, values, _pair = series
+        points = [(d, v) for d, v in zip(dates, values) if d is not None]
+        end_candidates = [v for d, v in points if d <= end]
+        if not end_candidates:
+            missing.append(f"{currency}@{end}")
+            continue
+        rates.append(
+            FxRate(
+                currency=currency,
+                period_end_date=end,
+                period_start_date=None,
+                average_to_usd=None,
+                period_end_to_usd=end_candidates[-1],
+            )
+        )
+
     return rates, missing
 
 
@@ -2241,7 +2766,10 @@ def _register_ticker(ticker: str) -> dict:
     sic = str(getattr(edgar_company, "sic", "") or "")
     info = _yf_info(ticker)
     reporting_currency = str(info.get("financialCurrency") or "USD").upper()
-    security_type = _security_type(edgar_company)
+    sec_forms = _company_form_types(edgar_company)
+    security_type, security_type_source = _classify_security_type(
+        edgar_company, info, forms=sec_forms
+    )
     adr_ratio = ADR_RATIO_REGISTRY.get(ticker, 1.0)
     adr_source = "manual" if ticker in ADR_RATIO_REGISTRY else "assumed_1_1"
     if security_type == "US":
@@ -2256,6 +2784,7 @@ def _register_ticker(ticker: str) -> dict:
         "sic_code": sic or None,
         "sic_description": getattr(edgar_company, "industry", None),
         "security_type": security_type,
+        "security_type_source": security_type_source,
         "reporting_currency": reporting_currency,
         "currency_source": "manual" if info.get("financialCurrency") else "xbrl",
         "adr_ratio": adr_ratio,
@@ -2264,6 +2793,8 @@ def _register_ticker(ticker: str) -> dict:
         "fiscal_year_end": _fiscal_year_end(edgar_company),
         "accounting_standard": accounting_standard_for(ticker, security_type),
         "exchange": info.get("exchange"),
+        "_yf_info": info,
+        "_sec_forms": sec_forms,
     }
 
 
@@ -2403,13 +2934,49 @@ def _row_value(row, key: str, index: int = 0):
             return None
 
 
-def _upsert_canonical(conn: sqlite3.Connection, row: dict) -> None:
+def _upsert_canonical(conn: sqlite3.Connection, row: dict) -> bool:
     columns = list(CANONICAL_COLUMNS)
-    # Annual Balance Sheet provenance priority: never let a 10-Q/6-K
+    incoming_source = str(row.get("source") or "").upper() or None
+    # Round 4 core guard: Yahoo quarterly rows may never overwrite a permanent
+    # SEC 20-F/40-F FY fact (SEC > Yahoo), and must not replace annual BS provenance.
+    if incoming_source == "YAHOO_Q":
+        existing = conn.execute(
+            "SELECT source, status, value_usd FROM canonical_financials"
+            " WHERE ticker=? AND statement_type=? AND line_item=?"
+            " AND period_type=? AND period_end_date=?",
+            (
+                row.get("ticker"), row.get("statement_type"), row.get("line_item"),
+                row.get("period_type"), row.get("period_end_date"),
+            ),
+        ).fetchone()
+        if existing is not None:
+            existing_source = str(_row_value(existing, "source", 0) or "").upper()
+            existing_status = str(_row_value(existing, "status", 1) or "ACTIVE").upper()
+            existing_value = _row_value(existing, "value_usd", 2)
+            if existing_source == "SEC_20F":
+                return False
+            if (existing_source not in ("", "YAHOO_Q")
+                    and existing_status != "SUPERSEDED"
+                    and existing_value is not None):
+                return False
+    # Never let an incoming empty value downgrade an existing populated fact.
+    if row.get("value_usd") is None:
+        existing_value = conn.execute(
+            "SELECT value_usd FROM canonical_financials"
+            " WHERE ticker=? AND statement_type=? AND line_item=?"
+            " AND period_type=? AND period_end_date=?",
+            (
+                row.get("ticker"), row.get("statement_type"), row.get("line_item"),
+                row.get("period_type"), row.get("period_end_date"),
+            ),
+        ).fetchone()
+        if existing_value is not None and existing_value[0] is not None:
+            return False
+    # Annual Balance Sheet provenance priority: never let a 10-Q/6-K/Yahoo
     # comparative instant overwrite an existing annual filing's BS row.
     if str(row.get("statement_type") or "").upper() == "BS":
         incoming_form = _filing_base_form_for_id(conn, row.get("filing_id"))
-        if incoming_form in ("10-Q", "6-K"):
+        if incoming_source == "YAHOO_Q" or incoming_form in ("10-Q", "6-K"):
             existing = conn.execute(
                 "SELECT filing_id FROM canonical_financials"
                 " WHERE ticker=? AND statement_type=? AND line_item=?"
@@ -2426,10 +2993,16 @@ def _upsert_canonical(conn: sqlite3.Connection, row: dict) -> None:
                 existing_filing_id = _row_value(existing, "filing_id", 0)
                 existing_form = _filing_base_form_for_id(conn, existing_filing_id)
                 if existing_form in ("10-K", "20-F", "40-F"):
-                    return
-    placeholders = ",".join("?" for _ in columns)
-    updates = ",".join(f"{c}=excluded.{c}" for c in columns if c not in
+                    return False
+    placeholders = ", ".join("?" for _ in columns)
+    updates = ", ".join(f"{c}=excluded.{c}" for c in columns if c not in
                        ("ticker", "statement_type", "line_item", "period_type", "period_end_date"))
+    values = []
+    for column in columns:
+        value = row.get(column)
+        if column == "status" and not value:
+            value = "ACTIVE"
+        values.append(value)
     conn.execute(
         f"""
         INSERT INTO canonical_financials ({",".join(columns)})
@@ -2437,8 +3010,9 @@ def _upsert_canonical(conn: sqlite3.Connection, row: dict) -> None:
         ON CONFLICT(ticker, statement_type, line_item, period_type, period_end_date)
         DO UPDATE SET {updates}, ingested_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
         """,
-        [row[c] for c in columns],
+        values,
     )
+    return True
 
 
 def recanonicalize_annual_balance_sheet_provenance(
@@ -2565,6 +3139,14 @@ def _upsert_metric(conn: sqlite3.Connection, row: dict) -> None:
         """,
         [row[c] for c in columns],
     )
+    # H4 (Round 5.0): กัน TTM ซ้อนสองงวด — แถวใหม่กว่า period_end_date ทำให้แถวงวดเก่า
+    # ของ (ticker, metric_name) เดียวกันเป็น SUPERSEDED (งวดเดียวกันจัดการโดย ON CONFLICT)
+    conn.execute(
+        "UPDATE fundamental_metrics SET status='SUPERSEDED'"
+        " WHERE ticker=? AND metric_name=? AND period_end_date < ?"
+        " AND (status IS NULL OR status != 'SUPERSEDED')",
+        (row.get("ticker"), row.get("metric_name"), row.get("period_end_date")),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2576,6 +3158,12 @@ METRIC_NAMES = (
     "ttm_revenue", "ttm_operating_income", "ttm_net_income", "ttm_eps_diluted", "ttm_fcf", "roe", "roic",
     "gross_margin", "operating_margin", "net_margin", "debt_to_equity",
     "interest_coverage", "eps_cagr_3y", "revenue_cagr_3y",
+)
+# Emitted only for the BDC / specialty-finance archetype so commercial-bank
+# and industrial snapshots keep their existing shape.
+BDC_METRIC_NAMES = (
+    "net_investment_income", "nii", "nav_per_share",
+    "portfolio_gains_losses", "bdc_leverage_ratio",
 )
 
 
@@ -2628,9 +3216,15 @@ def _cagr_3y(facts, line_item: str) -> float | None:
     return (latest.value_local / older.value_local) ** (1 / 3) - 1
 
 
-def _ttm_status(metric: str, value, ttm_method: str | None, model: str) -> tuple[str, str | None]:
-    applicable = metric_applicability(model)
-    if metric == "ttm_fcf" and model in FINANCIAL_MODELS:
+def _ttm_status(metric: str, value, ttm_method: str | None, model: str,
+                archetype: str | None = None) -> tuple[str, str | None]:
+    effective = str(archetype or model or "").strip().lower()
+    if effective == "standard":
+        effective = "standard"
+    applicable = metric_applicability(effective)
+    if metric == "ttm_fcf" and effective in FINANCIAL_MODELS:
+        return "NA", "MODEL_NOT_MEANINGFUL"
+    if effective in ("bank", "bdc") and metric in INDUSTRIAL_RATIO_METRICS:
         return "NA", "MODEL_NOT_MEANINGFUL"
     if not applicable.get(metric, True):
         return "NA", "MODEL_NOT_MEANINGFUL"
@@ -2638,77 +3232,402 @@ def _ttm_status(metric: str, value, ttm_method: str | None, model: str) -> tuple
         return "NA", "MISSING_INPUT"
     if ttm_method == "FY_PROXY" and (
         metric.startswith("ttm_")
-        or metric in ("roe", "roic", "gross_margin", "operating_margin", "net_margin")
+        or metric in ("roe", "roic", "gross_margin", "operating_margin",
+                      "net_margin", "interest_coverage",
+                      "net_investment_income", "nii",
+                      "nav_per_share", "portfolio_gains_losses",
+                      "bdc_leverage_ratio")
     ):
         return "DEGRADED", None
     return "OK", None
 
 
 def compute_fundamental_metrics(ticker: str, capital_model: str, facts) -> tuple[list[dict], dict]:
-    """TTM metrics ในหน่วย USD: ยอดรวม × fx, per-share × fx × adr_ratio (I-1)"""
+    """TTM metrics ในหน่วย USD: ยอดรวม × fx, per-share × fx × adr_ratio (I-1)
+
+    Each metric carries its own TTM method/status/period-end. A metric that
+    falls back to FY is labelled FY_PROXY/DEGRADED and uses the actual FY
+    period-end date rather than the latest flow anchor. Flow ratios are paired
+    on a common period basis (TTM+TMM or annual+annual); never TTM numerator
+    with FY denominator.
+    """
     usd_facts = [replace(fact, value_local=fact.value_usd) for fact in facts if fact.value_usd is not None]
-    ttm = _ttm_dict(usd_facts)
+    # Clear missing revenue periods from the TTM completeness check: keep
+    # null flow facts so a missing quarter inside the window blocks QUARTERS.
+    ttm_facts = [
+        replace(fact, value_local=fact.value_usd)
+        for fact in facts
+        if fact.statement_type in ("IS", "CF")
+        and fact.period_type in ("Q", "H", "9M", "Y")
+    ]
+    ttm = _ttm_dict(ttm_facts)
     ttm_method = ttm["revenue"].method if "revenue" in ttm else None
     anchor = max((f.period_end_date for f in facts if f.statement_type in ("IS", "CF")), default=None)
     if anchor is None:
         return [], {"reason": "no flow facts"}
+    effective_model = resolve_archetype(
+        capital_model,
+        facts=facts,
+        is_bdc=is_bdc_company(ticker=ticker),
+        ticker=ticker,
+    )
 
-    def value_of(item):
+    def single_meta(item: str) -> tuple[float | None, str, str | None]:
         entry = ttm.get(item)
-        return entry.value if entry else None
+        if entry is None:
+            return None, "NA", None
+        period_end = entry.period_end_date.isoformat() if entry.period_end_date else None
+        if entry.method == "NA" or entry.value is None:
+            return None, entry.method or "NA", period_end
+        return float(entry.value), entry.method, period_end
 
-    revenue = value_of("revenue")
-    gross = value_of("gross_profit")
-    operating = value_of("operating_income")
-    net_income = value_of("net_income")
-    eps = value_of("eps_diluted")
-    ocf = value_of("ocf")
-    capex = value_of("capex")
-    pretend = value_of("pretax_income")
-    tax = value_of("income_tax_expense")
-    interest = value_of("interest_expense")
-    fcf = value_of("fcf")
-    if fcf is None and ocf is not None and capex is not None:
-        fcf = ocf - capex
+    annual_cache: dict[tuple[str, str], dict[str, float]] = {}
 
-    equity_latest, equity_latest_date = _bs_value(facts, "total_equity")
-    equity_prior, equity_prior_date = _bs_value(facts, "total_equity", before=anchor)
+    def annual_map(statement_type: str, item: str) -> dict[str, float]:
+        key = (statement_type, item)
+        if key not in annual_cache:
+            values: dict[str, float] = {}
+            for fact in usd_facts:
+                if (fact.statement_type == statement_type
+                        and fact.line_item == item
+                        and fact.period_type == "Y"
+                        and fact.value_usd is not None):
+                    values[fact.period_end_date.isoformat()] = float(fact.value_usd)
+            annual_cache[key] = values
+        return annual_cache[key]
+
+    def paired(specs: tuple[tuple[str, str], ...]) -> tuple[dict[str, float | None], str, str | None]:
+        entries = [ttm.get(item) for _, item in specs]
+        keys = [item for _, item in specs]
+        if all(
+            entry is not None and entry.value is not None
+            and entry.method in ("QUARTERS", "HALVES", "YTD", "FY_PROXY")
+            and entry.period_end_date is not None
+            for entry in entries
+        ):
+            methods = {entry.method for entry in entries if entry is not None}
+            periods = {
+                entry.period_end_date.isoformat()
+                for entry in entries if entry is not None and entry.period_end_date
+            }
+            if len(methods) == 1 and len(periods) == 1:
+                return (
+                    {
+                        key: float(entry.value)
+                        for key, entry in zip(keys, entries)
+                        if entry is not None and entry.value is not None
+                    },
+                    next(iter(methods)),
+                    next(iter(periods)),
+                )
+        histories = [annual_map(stmt, item) for stmt, item in specs]
+        common = set(histories[0]) if histories else set()
+        for history in histories[1:]:
+            common &= set(history)
+        common = {
+            period for period in common
+            if fy_proxy_within_horizon(_as_date(period), anchor)
+        }
+        if common:
+            period_end = max(common)
+            return (
+                {key: float(history[period_end]) for key, history in zip(keys, histories)},
+                "FY_PROXY",
+                period_end,
+            )
+        return {key: None for key in keys}, "NA", None
+
+    revenue, revenue_method, revenue_pd = single_meta("revenue")
+    net_income, net_income_method, net_income_pd = single_meta("net_income")
+    eps, eps_method, eps_pd = single_meta("eps_diluted")
+    operating_income, operating_method, operating_pd = single_meta("operating_income")
+    ocf, ocf_method, ocf_pd = single_meta("ocf")
+    capex, capex_method, capex_pd = single_meta("capex")
+
+    fcf_entry = ttm.get("fcf")
+    yahoo_backed = any(
+        str(getattr(fact, "source", "") or "").upper() == "YAHOO_Q"
+        for fact in facts
+    )
+    if (
+        fcf_entry is not None
+        and fcf_entry.method in ("QUARTERS", "HALVES", "YTD")
+        and fcf_entry.value is not None
+    ):
+        fcf = float(fcf_entry.value)
+        fcf_method = fcf_entry.method
+        fcf_pd = fcf_entry.period_end_date.isoformat() if fcf_entry.period_end_date else None
+    else:
+        fcf_pair_values, pair_method, pair_pd = paired(
+            (("CF", "ocf"), ("CF", "capex"))
+        )
+        fcf_ocf_value = fcf_pair_values.get("ocf")
+        fcf_capex_value = fcf_pair_values.get("capex")
+        pair_ready = fcf_ocf_value is not None and fcf_capex_value is not None
+        # Pair-derived TTM FCF is used for Yahoo-backed ADR chains (where no
+        # standalone quarterly FCF fact is stored); US 10-K/10-Q behavior is
+        # unchanged unless they already lacked any filed FCF fact.
+        prefer_pair = (
+            yahoo_backed
+            or fcf_entry is None
+            or fcf_entry.method == "NA"
+            or fcf_entry.value is None
+        )
+        if pair_ready and pair_method in ("QUARTERS", "HALVES", "YTD") and prefer_pair:
+            fcf = float(fcf_ocf_value) - float(fcf_capex_value)
+            fcf_method = pair_method
+            fcf_pd = pair_pd
+        elif fcf_entry is not None and fcf_entry.value is not None:
+            # Only proxy with the filed annual FCF when no TTM OCF/capex pair
+            # is complete for the same period.
+            fcf = float(fcf_entry.value)
+            fcf_method = fcf_entry.method
+            fcf_pd = fcf_entry.period_end_date.isoformat() if fcf_entry.period_end_date else None
+        elif pair_ready:
+            fcf = float(fcf_ocf_value) - float(fcf_capex_value)
+            fcf_method = pair_method
+            fcf_pd = pair_pd
+        else:
+            fcf = None
+            fcf_method = "NA"
+            fcf_pd = None
+
+    def bs_fact(line_item: str, *, before: date | None = None):
+        rows = [
+            f for f in facts
+            if f.statement_type == "BS" and f.line_item == line_item
+            and f.period_type == "I" and f.value_usd is not None
+        ]
+        if before is not None:
+            rows = [r for r in rows if r.period_end_date <= before - timedelta(days=60)]
+        if not rows:
+            return None
+        return max(rows, key=lambda r: r.period_end_date)
+
+    equity_fact = bs_fact("total_equity")
+    equity_latest = float(equity_fact.value_usd) if equity_fact is not None else None
+    equity_latest_date = equity_fact.period_end_date if equity_fact is not None else None
+    equity_prior_fact = bs_fact("total_equity", before=anchor)
+    equity_prior = float(equity_prior_fact.value_usd) if equity_prior_fact is not None else None
+    equity_prior_date = equity_prior_fact.period_end_date if equity_prior_fact is not None else None
     if equity_latest is not None and equity_prior is not None:
         avg_equity = (equity_latest + equity_prior) / 2
     else:
         avg_equity = equity_latest
         equity_prior = None
 
-    short_debt, _ = _bs_value(facts, "short_term_debt")
-    long_debt, _ = _bs_value(facts, "long_term_debt")
-    total_debt = None
-    if short_debt is not None or long_debt is not None:
-        total_debt = (short_debt or 0.0) + (long_debt or 0.0)
-    cash, _ = _bs_value(facts, "cash_and_equivalents")
+    short_fact = bs_fact("short_term_debt")
+    long_fact = bs_fact("long_term_debt")
+    debt_component_flags: list[str] = []
+    if short_fact is None and long_fact is None:
+        total_debt = None
+        debt_component_flags.append("DEBT_COMPONENTS_MISSING")
+    elif short_fact is None:
+        # Never treat a missing component as 0.0; explicit 0.0 with a source
+        # tag is a real fact and would be present here as short_fact.
+        total_debt = None
+        debt_component_flags.extend([
+            "DEBT_PARTIAL_COMPONENTS", "SHORT_TERM_DEBT_MISSING",
+        ])
+    elif long_fact is None:
+        total_debt = None
+        debt_component_flags.extend([
+            "DEBT_PARTIAL_COMPONENTS", "LONG_TERM_DEBT_MISSING",
+        ])
+    else:
+        total_debt = float(short_fact.value_usd) + float(long_fact.value_usd)
+    # Round 5.1 (Step 5): lease ตามนโยบายเดียวกับ WACC — IFRS 16 และ US GAAP
+    # finance lease นับเป็นหนี้ (US GAAP operating lease ไม่มีแถวนี้อยู่แล้ว)
+    lease_fact = bs_fact("finance_lease_liability")
+    lease_value = float(lease_fact.value_usd) if lease_fact is not None else None
+    lease_in_debt = 0.0
+    lease_policy = "no_lease_record"
+    if lease_fact is not None and lease_value:
+        taxonomy = str(lease_fact.source_taxonomy or "").strip().lower()
+        if taxonomy in ("ifrs", "ifrs-full"):
+            lease_in_debt = lease_value
+            lease_policy = "ifrs16_treat_as_debt"
+        else:
+            long_tag = (str(long_fact.source_tag or "").lower()
+                        if long_fact is not None else "")
+            if "lease" in long_tag:
+                lease_policy = "finance_lease_already_in_long_term_debt"
+            else:
+                lease_in_debt = lease_value
+                lease_policy = "us_gaap_finance_lease_treat_as_debt"
+    if total_debt is not None and lease_in_debt:
+        total_debt = total_debt + lease_in_debt
+    cash_fact = bs_fact("cash_and_equivalents")
+    # Round 5.2 (อนุมัติ 2026-12-17): bank cash fallback — BS cash ของธนาคาร
+    # มักเป็น custom tag/หาย (MUFG, JPM) → ใช้ CF ending_cash (ASU 2016-18
+    # combined cash รวม restricted) และติด flag ให้ consumer เห็นที่มา
+    cash_fallback_flag = None
+    if effective_model == "bank":
+        latest_bs_dates = [
+            f.period_end_date for f in facts
+            if f.statement_type == "BS" and f.period_type == "I"
+            and f.value_usd is not None
+        ]
+        latest_bs_d = max(latest_bs_dates, default=None)
+        cash_stale = (
+            cash_fact is None or cash_fact.period_end_date is None
+            or (latest_bs_d is not None
+                and (latest_bs_d - cash_fact.period_end_date).days > 365)
+        )
+        if cash_stale:
+            cf_ending = [
+                f for f in facts
+                if f.statement_type == "CF" and f.line_item == "ending_cash"
+                and f.value_usd is not None
+            ]
+            if cf_ending:
+                cf_ending.sort(
+                    key=lambda f: ((f.period_end_date or date.min),
+                                   1 if f.period_type == "Y" else 0),
+                    reverse=True,
+                )
+                cash_fact = cf_ending[0]
+                cash_fallback_flag = "CASH_FROM_CF_ENDING_CASH_INCL_RESTRICTED"
+    cash = float(cash_fact.value_usd) if cash_fact is not None else None
+    cash_component_flags = [] if cash_fact is not None else ["CASH_MISSING"]
+    if cash_fallback_flag:
+        cash_component_flags.append(cash_fallback_flag)
+    if cash_fallback_flag:
+        debt_component_flags.append(cash_fallback_flag)
+    debt_components_payload = {
+        "short_term_debt": {
+            "value": float(short_fact.value_usd) if short_fact is not None else None,
+            "source_tag": short_fact.source_tag if short_fact is not None else None,
+            "period_end": short_fact.period_end_date.isoformat() if short_fact is not None else None,
+            "note": (
+                "REPO_EXCLUDED_FROM_SHORT_TERM_DEBT"
+                if short_fact is not None
+                and str(short_fact.source_tag or "") == "OtherShortTermBorrowings"
+                else None
+            ),
+        },
+        "long_term_debt": {
+            "value": float(long_fact.value_usd) if long_fact is not None else None,
+            "source_tag": long_fact.source_tag if long_fact is not None else None,
+            "period_end": long_fact.period_end_date.isoformat() if long_fact is not None else None,
+        },
+        "cash_and_equivalents": {
+            "value": cash,
+            "source_tag": cash_fact.source_tag if cash_fact is not None else None,
+            "period_end": cash_fact.period_end_date.isoformat() if cash_fact is not None else None,
+            "note": cash_fallback_flag,
+        },
+    }
+    if lease_fact is not None:
+        debt_components_payload["finance_lease_liability"] = {
+            "value": lease_value,
+            "source_tag": lease_fact.source_tag,
+            "period_end": lease_fact.period_end_date.isoformat(),
+        }
+        debt_components_payload["lease_policy"] = lease_policy
 
+    # Paired ratio bases
+    gross_values, gross_method, gross_pd = paired(
+        (("IS", "revenue"), ("IS", "gross_profit"))
+    )
+    if gross_values.get("gross_profit") is None:
+        cost_values, cost_method, cost_pd = paired(
+            (("IS", "revenue"), ("IS", "cost_of_revenue"))
+        )
+        if cost_values.get("revenue") is not None and cost_values.get("cost_of_revenue") is not None:
+            gross_values = {
+                "revenue": cost_values["revenue"],
+                "gross_profit": float(cost_values["revenue"]) - float(cost_values["cost_of_revenue"]),
+            }
+            gross_method, gross_pd = cost_method, cost_pd
+    op_margin_values, op_margin_method, op_margin_pd = paired(
+        (("IS", "revenue"), ("IS", "operating_income"))
+    )
+    net_margin_values, net_margin_method, net_margin_pd = paired(
+        (("IS", "revenue"), ("IS", "net_income"))
+    )
+    coverage_values, coverage_method, coverage_pd = paired(
+        (("IS", "operating_income"), ("IS", "interest_expense"))
+    )
+    roic_values, roic_method, roic_pd = paired(
+        (("IS", "operating_income"), ("IS", "income_tax_expense"), ("IS", "pretax_income"))
+    )
+    roic_op = roic_values.get("operating_income")
+    roic_tax = roic_values.get("income_tax_expense")
+    roic_pretax = roic_values.get("pretax_income")
     tax_rate = None
-    if pretend is not None and tax is not None and pretend > 0:
-        tax_rate = min(max(tax / pretend, 0.0), 0.5)
+    if roic_tax is not None and roic_pretax is not None and roic_pretax > 0:
+        tax_rate = min(max(roic_tax / roic_pretax, 0.0), 0.5)
     if tax_rate is None:
         tax_rate = 0.21
 
-    net_margin = None if revenue in (None, 0) or net_income is None else net_income / revenue
-    gross_margin = None if revenue in (None, 0) or gross is None else gross / revenue
-    operating_margin = None if revenue in (None, 0) or operating is None else operating / revenue
+    net_margin = None
+    if (net_margin_values.get("revenue") not in (None, 0)
+            and net_margin_values.get("net_income") is not None):
+        net_margin = float(net_margin_values["net_income"]) / float(net_margin_values["revenue"])
+    gross_margin = None
+    if (gross_values.get("revenue") not in (None, 0)
+            and gross_values.get("gross_profit") is not None):
+        gross_margin = float(gross_values["gross_profit"]) / float(gross_values["revenue"])
+    operating_margin = None
+    if (op_margin_values.get("revenue") not in (None, 0)
+            and op_margin_values.get("operating_income") is not None):
+        operating_margin = float(op_margin_values["operating_income"]) / float(op_margin_values["revenue"])
     roe = None if avg_equity in (None, 0) or net_income is None else net_income / avg_equity
     debt_to_equity = None if total_debt is None or equity_latest in (None, 0) else total_debt / equity_latest
-    interest_coverage = None if operating is None or interest in (None, 0) else operating / interest
+    interest_coverage = None
+    if (coverage_values.get("operating_income") is not None
+            and coverage_values.get("interest_expense") not in (None, 0)):
+        interest_coverage = float(coverage_values["operating_income"]) / float(coverage_values["interest_expense"])
 
     invested_capital = None
-    if total_debt is not None and equity_latest is not None:
-        invested_capital = total_debt + equity_latest - (cash or 0.0)
+    if total_debt is not None and equity_latest is not None and cash is not None:
+        invested_capital = total_debt + equity_latest - cash
     roic = None
-    if operating is not None and invested_capital not in (None, 0) and invested_capital > 0:
-        roic = operating * (1 - tax_rate) / invested_capital
+    if roic_op is not None and invested_capital not in (None, 0) and invested_capital > 0:
+        roic = roic_op * (1 - tax_rate) / invested_capital
+
+    # BDC / specialty-finance support metrics (emitted for BDC archetype only).
+    nii_values, nii_method, nii_pd = paired(
+        (("IS", "interest_income"), ("IS", "interest_expense"))
+    )
+    net_investment_income = None
+    if (nii_values.get("interest_income") is not None
+            and nii_values.get("interest_expense") is not None):
+        net_investment_income = (
+            float(nii_values["interest_income"]) - float(nii_values["interest_expense"])
+        )
+    shares_fact = (
+        bs_fact("shares_outstanding") or bs_fact("ordinary_shares_number")
+    )
+    if shares_fact is None:
+        annual_shares = [
+            f for f in facts
+            if f.statement_type == "IS" and f.line_item == "shares_diluted_wa"
+            and f.period_type in ("Y", "Q") and f.value_usd is not None
+        ]
+        if annual_shares:
+            shares_fact = max(annual_shares, key=lambda r: r.period_end_date)
+    nav_per_share = None
+    if (equity_latest is not None and equity_latest > 0
+            and shares_fact is not None and float(shares_fact.value_usd or 0) > 0):
+        nav_per_share = equity_latest / float(shares_fact.value_usd)
+    portfolio_gains_losses, pgl_method, pgl_pd = single_meta("portfolio_gains_losses")
+    bdc_leverage_ratio = (
+        total_debt / equity_latest
+        if total_debt is not None and equity_latest not in (None, 0) and equity_latest > 0
+        else None
+    )
+
+    equity_period = equity_latest_date.isoformat() if equity_latest_date else (anchor.isoformat() if anchor else None)
+    eps_cagr = _cagr_3y(facts, "eps_diluted")
+    revenue_cagr = _cagr_3y(facts, "revenue")
+    eps_annual_periods = annual_map("IS", "eps_diluted")
+    revenue_annual_periods = annual_map("IS", "revenue")
 
     values = {
         "ttm_revenue": revenue,
-        "ttm_operating_income": operating,
+        "ttm_operating_income": operating_income,
         "ttm_net_income": net_income,
         "ttm_eps_diluted": eps,
         "ttm_fcf": fcf,
@@ -2719,15 +3638,46 @@ def compute_fundamental_metrics(ticker: str, capital_model: str, facts) -> tuple
         "net_margin": net_margin,
         "debt_to_equity": debt_to_equity,
         "interest_coverage": interest_coverage,
-        "eps_cagr_3y": _cagr_3y(facts, "eps_diluted"),
-        "revenue_cagr_3y": _cagr_3y(facts, "revenue"),
+        "eps_cagr_3y": eps_cagr,
+        "revenue_cagr_3y": revenue_cagr,
+        "net_investment_income": net_investment_income,
+        "nii": net_investment_income,
+        "nav_per_share": nav_per_share,
+        "portfolio_gains_losses": portfolio_gains_losses,
+        "bdc_leverage_ratio": bdc_leverage_ratio,
+    }
+    metric_meta: dict[str, tuple[str | None, str | None]] = {
+        "ttm_revenue": (revenue_method, revenue_pd),
+        "ttm_operating_income": (operating_method, operating_pd),
+        "ttm_net_income": (net_income_method, net_income_pd),
+        "ttm_eps_diluted": (eps_method, eps_pd),
+        "ttm_fcf": (fcf_method, fcf_pd),
+        "roe": (net_income_method, net_income_pd),
+        "roic": (roic_method, roic_pd),
+        "gross_margin": (gross_method, gross_pd),
+        "operating_margin": (op_margin_method, op_margin_pd),
+        "net_margin": (net_margin_method, net_margin_pd),
+        "debt_to_equity": ("POINT_IN_TIME", equity_period),
+        "interest_coverage": (coverage_method, coverage_pd),
+        "eps_cagr_3y": ("ANNUAL", max(eps_annual_periods) if eps_annual_periods else None),
+        "revenue_cagr_3y": ("ANNUAL", max(revenue_annual_periods) if revenue_annual_periods else None),
+        "net_investment_income": (nii_method, nii_pd),
+        "nii": (nii_method, nii_pd),
+        "nav_per_share": (
+            "POINT_IN_TIME",
+            shares_fact.period_end_date.isoformat()
+            if shares_fact is not None and shares_fact.statement_type == "BS"
+            else equity_period,
+        ),
+        "portfolio_gains_losses": (pgl_method, pgl_pd),
+        "bdc_leverage_ratio": ("POINT_IN_TIME", equity_period),
     }
 
     inputs_common = {
         "engine": ENGINE_VERSION,
         "currency_basis": "USD for aggregates/per-share (I-1); CAGR in local currency",
-        "ttm_method": ttm_method,
-        "ttm_period_end": anchor.isoformat() if anchor else None,
+        "archetype": effective_model,
+        "is_bdc": effective_model == "bdc",
         "equity_latest": equity_latest,
         "equity_latest_date": equity_latest_date.isoformat() if equity_latest_date else None,
         "equity_prior": equity_prior,
@@ -2735,21 +3685,106 @@ def compute_fundamental_metrics(ticker: str, capital_model: str, facts) -> tuple
         "total_debt": total_debt,
         "cash": cash,
         "tax_rate": tax_rate,
+        "debt_components": debt_components_payload,
+        "debt_component_flags": debt_component_flags,
+        "cash_component_flags": cash_component_flags,
     }
+    active_remarks = {
+        str(getattr(f, "remark", "") or "").strip()
+        for f in facts
+        if str(getattr(f, "status", "ACTIVE") or "ACTIVE").upper() != "SUPERSEDED"
+        and str(getattr(f, "source", "") or "").upper() == "YAHOO_Q"
+        and str(getattr(f, "remark", "") or "").strip()
+    }
+    ttm_remark = None
+    if ADR_REMARK_HYBRID in active_remarks:
+        ttm_remark = ADR_REMARK_HYBRID
+    elif ADR_REMARK_YAHOO in active_remarks:
+        ttm_remark = ADR_REMARK_YAHOO
+    elif active_remarks:
+        ttm_remark = sorted(active_remarks)[0]
+    if ttm_remark:
+        inputs_common["remark"] = ttm_remark
 
+    emitted_names = list(METRIC_NAMES)
+    if effective_model == "bdc":
+        emitted_names.extend(BDC_METRIC_NAMES)
     rows = []
-    for name in METRIC_NAMES:
+    for name in emitted_names:
         value = values.get(name)
-        status, reason = _ttm_status(name, value, ttm_method, capital_model)
+        method, period_end = metric_meta.get(name, (ttm_method, anchor.isoformat()))
+        period_end = period_end or (anchor.isoformat() if anchor else None)
+        status, reason = _ttm_status(name, value, method, capital_model, effective_model)
+        if status == "NA" or reason == "MODEL_NOT_MEANINGFUL":
+            value = None
+            values[name] = None
         payload = dict(inputs_common)
         payload["metric"] = name
         payload["value"] = value
+        payload["ttm_method"] = method
+        payload["ttm_period_end"] = period_end
+        # Round 5.1 (Step 3): กำกับ fallback flags สำหรับอัตราส่วน (ไม่ใช่ ttm_*)
+        # ที่ถอยไปใช้ FY_PROXY/non-strict TTM — ให้ UI/AI context แสดงคำเตือน
+        # โดยไม่เปลี่ยน status/badge โดยตรง (JPM roe=OK ยังคงเดิม)
+        if (not name.startswith("ttm_")) and method in ("FY_PROXY", "YTD"):
+            payload["fallback_flags"] = ["FY_PROXY_FALLBACK"]
+        if reason != "MODEL_NOT_MEANINGFUL" and (
+            method == "FY_PROXY" or status in ("NA", "DEGRADED")
+        ):
+            try:
+                from src.calc_engine import (
+                    build_as_reported_fallback,
+                    build_fallback_reason,
+                )
+                as_reported = build_as_reported_fallback(
+                    facts, name, status=status,
+                    ttm_method=method, ttm_period_end=period_end,
+                )
+                fallback_reason = build_fallback_reason(
+                    name, status, reason, method, facts,
+                    ttm_period_end=period_end,
+                )
+            except Exception:
+                as_reported = None
+                fallback_reason = None
+            if as_reported:
+                payload["as_reported"] = as_reported
+                if as_reported.get("lag_tag"):
+                    payload["lag_tag"] = as_reported["lag_tag"]
+                if as_reported.get("fy_reference"):
+                    payload["fy_reference"] = as_reported["fy_reference"]
+                if as_reported.get("latest_audited_fy"):
+                    payload["latest_audited_fy"] = as_reported["latest_audited_fy"]
+                    if name == "ttm_eps_diluted":
+                        payload["latest_audited_fy_eps"] = as_reported["latest_audited_fy"].get("value")
+                        payload["latest_audited_fy_eps_tag"] = as_reported["latest_audited_fy"].get("tag")
+                if as_reported.get("latest_reported_interim"):
+                    payload["latest_reported_interim"] = as_reported["latest_reported_interim"]
+            if fallback_reason:
+                payload["fallback_code"] = fallback_reason.get("code")
+                payload["fallback_reason"] = fallback_reason.get("reason")
+                payload["fallback_advice"] = fallback_reason.get("advice")
+                payload["fallback_message"] = fallback_reason.get("message")
+                payload["fallback_line"] = fallback_reason.get("fallback_line")
+                payload["fallback_missing_periods"] = fallback_reason.get("fallback_missing_periods") or []
+                payload["fallback_available_periods"] = fallback_reason.get("fallback_available_periods")
+                payload["fallback_required_periods"] = fallback_reason.get("fallback_required_periods")
+                if isinstance(payload.get("as_reported"), dict):
+                    as_rep_payload = payload.get("as_reported")
+                    if isinstance(as_rep_payload, dict):
+                        for _k in (
+                            "fallback_code", "fallback_reason", "fallback_advice",
+                            "fallback_message", "fallback_line", "fallback_missing_periods",
+                            "fallback_available_periods", "fallback_required_periods",
+                        ):
+                            as_rep_payload[_k] = payload.get(_k)
+        metric_date = period_end or anchor.isoformat()
         rows.append(
             {
                 "ticker": ticker,
                 "metric_name": name,
-                "as_of_date": anchor.isoformat(),
-                "period_end_date": anchor.isoformat(),
+                "as_of_date": metric_date,
+                "period_end_date": metric_date,
                 "capital_model": capital_model,
                 "metric_value": value,
                 "status": status,
@@ -2758,7 +3793,14 @@ def compute_fundamental_metrics(ticker: str, capital_model: str, facts) -> tuple
                 "engine_version": ENGINE_VERSION,
             }
         )
-    return rows, {"ttm_method": ttm_method, "values": values}
+    return rows, {
+        "ttm_method": ttm_method,
+        "ttm_period_end": anchor.isoformat() if anchor else None,
+        "values": values,
+        "metric_meta": metric_meta,
+        "archetype": effective_model,
+        "is_bdc": effective_model == "bdc",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -3039,7 +4081,7 @@ def pipeline_registry_sec(ticker: str, force_refresh: bool = False) -> dict:
         return stats
 
     try:
-        company_info = _yf_info(ticker)
+        company_info = reg.get("_yf_info") or _yf_info(ticker)
         stats["logo"] = _download_logo(
             ticker, company_info.get("website"), force=force_refresh
         )
@@ -3058,18 +4100,37 @@ def pipeline_registry_sec(ticker: str, force_refresh: bool = False) -> dict:
 
     annual_form = ANNUAL_FORMS[reg["security_type"]]
     quarter_form = QUARTER_FORMS[reg["security_type"]]
+    if reg["security_type"] == "ADR":
+        available_forms = {
+            str(form).upper().split("/")[0]
+            for form in (reg.get("_sec_forms") or set())
+        }
+        adr_annual_forms = tuple(
+            form for form in ("20-F", "40-F") if form in available_forms
+        ) or ("20-F", "40-F")
+    else:
+        adr_annual_forms = (annual_form,)
 
     filing_results: list[_FilingFacts] = []
     local_index = 1
+    active_reporting_currency = reg["reporting_currency"]
+    currency_changed = False
     quarter_limit = MAX_SIXK_FILINGS if quarter_form == "6-K" else MAX_QUARTERLY_FILINGS
-    for form, limit, parse in (
-        (annual_form, MAX_ANNUAL_FILINGS, True),
-        (quarter_form, quarter_limit, True),
-    ):
+    filing_specs = [(form, MAX_ANNUAL_FILINGS, True) for form in adr_annual_forms]
+    filing_specs.append((quarter_form, quarter_limit, True))
+    for form, limit, parse in filing_specs:
         for filing in _recent_filings(reg["edgar_company"], form, limit):
             result = _extract_filing_facts(
-                filing, reg["reporting_currency"], local_index, parse=parse, ticker=ticker
+                filing, active_reporting_currency, local_index, parse=parse, ticker=ticker
             )
+            if (
+                result.detected_currency
+                and result.detected_currency != active_reporting_currency
+            ):
+                active_reporting_currency = result.detected_currency
+                reg["reporting_currency"] = active_reporting_currency
+                reg["currency_source"] = "xbrl"
+                currency_changed = True
             filing_results.append(result)
             local_index += 1
             time.sleep(SEC_DOC_DELAY_SECONDS)
@@ -3110,11 +4171,60 @@ def pipeline_registry_sec(ticker: str, force_refresh: bool = False) -> dict:
         for field in ("revenue", "cost_of_revenue", "operating_income", "segment_da"):
             if segment_row.get(field) is not None:
                 existing[field] = segment_row[field]
-        if segment_row.get("source_tag"):
-            existing["source_tag"] = segment_row["source_tag"]
+        # Do not let a later filing that only supplied D&A / cost facts
+        # overwrite the provenance tag of a revenue value kept from an
+        # earlier filing; revenue provenance always wins.
+        incoming_has_revenue = segment_row.get("revenue") is not None
+        if incoming_has_revenue or existing.get("revenue") is None:
+            if segment_row.get("source_tag"):
+                existing["source_tag"] = segment_row["source_tag"]
         if segment_row.get("fiscal_year") is not None:
             existing["fiscal_year"] = segment_row["fiscal_year"]
     segment_rows = list(deduped_segments.values())
+
+    # ------------------------------------------------------------------
+    # Autonomous ADR ratio inference from real fundamentals + Yahoo ADS
+    # shares (manual registry always wins; assumed_1_1 only as last resort).
+    # ------------------------------------------------------------------
+    ratio_changed = False
+    if reg["security_type"] == "ADR" and reg.get("adr_ratio_source") != "manual":
+        inferred_ratio, inferred_source = infer_adr_ratio_from_fundamentals(
+            raw_facts, company_info
+        )
+        if inferred_ratio is not None:
+            if abs(float(reg.get("adr_ratio") or 1.0) - inferred_ratio) > 1e-9:
+                ratio_changed = True
+            reg["adr_ratio"] = inferred_ratio
+            # companies.adr_ratio_source CHECK allows manual|assumed_1_1;
+            # persist inferred values through the schema-compatible non-default
+            # label while retaining the detailed source privately for stats.
+            reg["_adr_ratio_inferred_source"] = inferred_source or "inferred"
+            reg["adr_ratio_source"] = "manual"
+    else:
+        inferred_ratio = None
+
+    # Taxonomy-driven accounting standard: actual XBRL namespaces win; the
+    # static registry is fallback only. Rebuild the canonical company when the
+    # inferred framework differs from the registry default (needed for IFRS 16
+    # lease rules and canonical accounting_standard provenance).
+    inferred_standard = accounting_standard_for(
+        ticker, reg["security_type"],
+        [fact.source_taxonomy for fact in raw_facts
+         if fact.source_taxonomy in ("us-gaap", "ifrs-full")],
+    )
+    standard_changed = inferred_standard != reg.get("accounting_standard")
+    if standard_changed:
+        reg["accounting_standard"] = inferred_standard
+    if currency_changed or standard_changed or ratio_changed:
+        canonical_company = CanonicalCompany(
+            ticker=ticker,
+            reporting_currency=reg["reporting_currency"],
+            security_type=reg["security_type"],
+            adr_ratio=reg["adr_ratio"],
+            capital_model=reg["capital_model"],
+            fiscal_year_end=reg["fiscal_year_end"],
+            accounting_standard=reg.get("accounting_standard") or "US_GAAP",
+        )
 
     fx_rates, fx_missing = _build_fx_rates(raw_facts)
     if fx_missing:
@@ -3163,9 +4273,12 @@ def pipeline_registry_sec(ticker: str, force_refresh: bool = False) -> dict:
             local_to_filing_id[accession_to_local[result.accession]] = filing_id
 
         # ล้าง facts เดิมที่มาจาก 6-K ก่อนเขียนใหม่ เพื่อไม่ให้ค่ายอดสะสม Q4 ค้าง
+        # (exclude synthetic Yahoo quarterly fallback rows; they are managed by
+        # auto_sync_adr and must survive a SEC force-refresh.)
         conn.execute(
             "DELETE FROM canonical_financials WHERE ticker=? AND filing_id IN"
-            " (SELECT filing_id FROM sec_filings WHERE ticker=? AND form_type='6-K')",
+            " (SELECT filing_id FROM sec_filings WHERE ticker=? AND form_type='6-K'"
+            "  AND accession_number NOT LIKE 'YAHOO_Q:%')",
             (ticker, ticker),
         )
 
@@ -3180,16 +4293,37 @@ def pipeline_registry_sec(ticker: str, force_refresh: bool = False) -> dict:
             row["filing_id"] = local_to_filing_id[fact.filing_id]
             _upsert_canonical(conn, row)
 
+        # Keep historical rows' provenance framework in sync with the
+        # taxonomy-inferred accounting standard for the whole ticker.
+        conn.execute(
+            "UPDATE canonical_financials SET accounting_standard=? WHERE ticker=?",
+            (reg["accounting_standard"], ticker),
+        )
+
         for metric in metrics:
             _upsert_metric(conn, metric)
+
+        if reg.get("security_type") == "ADR":
+            try:
+                adr_recomputed = recompute_adr_metrics(conn, ticker)
+                if adr_recomputed.get("ok"):
+                    metrics_count = adr_recomputed.get("metrics", len(metrics))
+                    debug = adr_recomputed.get("debug") or debug
+                else:
+                    metrics_count = len(metrics)
+            except Exception:
+                metrics_count = len(metrics)
+        else:
+            metrics_count = len(metrics)
 
         conn.commit()
         stats["filings"] = len(filing_results)
         stats["facts"] = len(raw_facts)
         stats["canonical_rows"] = len(canonical_result.facts)
-        stats["metrics"] = len(metrics)
+        stats["metrics"] = metrics_count
         stats["segments"] = len(segment_rows)
         stats["ttm_method"] = debug.get("ttm_method")
+        stats["accounting_standard"] = reg.get("accounting_standard")
     except Exception as exc:
         conn.rollback()
         stats["errors"].append(f"write: {type(exc).__name__}: {exc}"[:300])
@@ -4944,6 +6078,2048 @@ def check_sec_updates(
         "has_updates": bool(updates),
         "errors": errors,
     }
+
+
+# ---------------------------------------------------------------------------
+# Round 4 — ADR / Foreign Private Issuer pipeline (state + 4-gate + Yahoo Q)
+# ---------------------------------------------------------------------------
+
+ADR_SOURCE_VALUES = ("SEC_20F", "SEC_10Q", "SEC_6K", "YAHOO_Q")
+ADR_REMARK_YAHOO = "Yahoo Quarterly"
+ADR_REMARK_HYBRID = "SEC 6-K + Yahoo OCF"
+ADR_YAHOO_ACCESSION_PREFIX = "YAHOO_Q:"
+
+
+def _parse_mmdd(value) -> tuple[int, int] | None:
+    text = str(value or "").strip()
+    match = re.match(r"^(\d{1,2})[-/](\d{1,2})$", text)
+    if not match:
+        return None
+    month, day = int(match.group(1)), int(match.group(2))
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return None
+    return month, day
+
+
+def fye_mmdd_from_date(value) -> str | None:
+    d = _as_date(value)
+    return f"{d.month:02d}-{d.day:02d}" if d is not None else None
+
+
+def compute_days_since_fye(fye_mmdd: str | None, today: date | None = None) -> int | None:
+    """Days since the most recent fiscal-year-end anniversary (0..366)."""
+    parsed = _parse_mmdd(fye_mmdd)
+    if parsed is None:
+        return None
+    current = today or _today_utc().date()
+    month, day = parsed
+    candidate = None
+    for year in (current.year, current.year - 1):
+        try:
+            test = date(year, month, day)
+        except ValueError:
+            test = date(year, month, 28)
+        if test <= current:
+            candidate = test
+            break
+    if candidate is None:
+        return None
+    return (current - candidate).days
+
+
+def adr_poll_interval_hours(fye_mmdd: str | None, today: date | None = None) -> int:
+    """24h during filing season (day 1..135), otherwise 7 days."""
+    days = compute_days_since_fye(fye_mmdd, today)
+    if days is not None and 1 <= days <= 135:
+        return 24
+    return 24 * 7
+
+
+def _parse_utc_datetime(value) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            try:
+                parsed = datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _adr_sync_table_exists(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='adr_sync_state'"
+    ).fetchone() is not None
+
+
+def _get_adr_sync_state(conn: sqlite3.Connection, ticker: str) -> dict:
+    ticker = str(ticker or "").strip().upper()
+    if not _adr_sync_table_exists(conn):
+        return {"ticker": ticker}
+    row = conn.execute(
+        "SELECT ticker, fye_mmdd, sec_format_type, last_20f_accession,"
+        " last_20f_period_end, last_sec_check_at, last_yahoo_sync_at"
+        " FROM adr_sync_state WHERE ticker=?",
+        (ticker,),
+    ).fetchone()
+    return dict(row) if row is not None else {"ticker": ticker}
+
+
+def _upsert_adr_sync_state(conn: sqlite3.Connection, ticker: str, **fields) -> dict:
+    ticker = str(ticker or "").strip().upper()
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS adr_sync_state (
+            ticker               TEXT NOT NULL PRIMARY KEY,
+            fye_mmdd             TEXT,
+            sec_format_type      TEXT CHECK (sec_format_type IN ('10Q_XBRL','6K_HTML','6K_IMAGE') OR sec_format_type IS NULL),
+            last_20f_accession   TEXT,
+            last_20f_period_end  TEXT,
+            last_sec_check_at    DATETIME,
+            last_yahoo_sync_at   DATETIME
+        )
+        """
+    )
+    current = _get_adr_sync_state(conn, ticker)
+    payload = {
+        "ticker": ticker,
+        "fye_mmdd": fields.get("fye_mmdd", current.get("fye_mmdd")),
+        "sec_format_type": fields.get("sec_format_type", current.get("sec_format_type")),
+        "last_20f_accession": fields.get("last_20f_accession", current.get("last_20f_accession")),
+        "last_20f_period_end": fields.get("last_20f_period_end", current.get("last_20f_period_end")),
+        "last_sec_check_at": fields.get("last_sec_check_at", current.get("last_sec_check_at")),
+        "last_yahoo_sync_at": fields.get("last_yahoo_sync_at", current.get("last_yahoo_sync_at")),
+    }
+    conn.execute(
+        """
+        INSERT INTO adr_sync_state (
+            ticker, fye_mmdd, sec_format_type, last_20f_accession,
+            last_20f_period_end, last_sec_check_at, last_yahoo_sync_at
+        ) VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT(ticker) DO UPDATE SET
+            fye_mmdd=excluded.fye_mmdd,
+            sec_format_type=excluded.sec_format_type,
+            last_20f_accession=excluded.last_20f_accession,
+            last_20f_period_end=excluded.last_20f_period_end,
+            last_sec_check_at=excluded.last_sec_check_at,
+            last_yahoo_sync_at=excluded.last_yahoo_sync_at
+        """,
+        (
+            payload["ticker"], payload["fye_mmdd"], payload["sec_format_type"],
+            payload["last_20f_accession"], payload["last_20f_period_end"],
+            payload["last_sec_check_at"], payload["last_yahoo_sync_at"],
+        ),
+    )
+    return payload
+
+
+def _adr_poll_due(state: dict, fye_mmdd: str | None, now: datetime | None = None) -> bool:
+    last = _parse_utc_datetime((state or {}).get("last_sec_check_at"))
+    if last is None:
+        return True
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    current = current.astimezone(timezone.utc)
+    age_hours = (current - last).total_seconds() / 3600.0
+    return age_hours >= adr_poll_interval_hours(fye_mmdd, current.date())
+
+
+def _filing_attr(filing, *names, default=None):
+    for name in names:
+        try:
+            value = getattr(filing, name)
+        except Exception:
+            value = None
+        if value is not None and str(value).strip() != "":
+            return value
+    return default
+
+
+def fetch_latest_adr_annual_metadata(ticker: str) -> dict | None:
+    """SEC metadata only (no XBRL/HTML download) for the latest 20-F / 40-F."""
+    ticker = str(ticker or "").strip().upper()
+    if not ticker:
+        return None
+    _ensure_identity()
+    _count("edgar")
+    company = EdgarCompany(ticker)
+    for form in ("20-F", "40-F"):
+        try:
+            filings = _recent_filings(company, form, 1)
+        except Exception:
+            filings = []
+        if not filings:
+            continue
+        filing = filings[0]
+        period_end = _as_date(_filing_attr(filing, "period_of_report", "period_end_date"))
+        filed_date = _as_date(_filing_attr(filing, "filing_date", "filed_date"))
+        accession = str(_filing_accession_number(filing) or "").strip()
+        if not accession:
+            continue
+        return {
+            "accession_number": accession,
+            "form_type": form,
+            "period_end_date": period_end.isoformat() if period_end else None,
+            "filed_date": filed_date.isoformat() if filed_date else None,
+            "filing": filing,
+        }
+    return None
+
+
+def fetch_latest_adr_quarter_metadata(ticker: str) -> dict | None:
+    """SEC metadata only for the latest quarter-end 6-K or 10-Q filing."""
+    ticker = str(ticker or "").strip().upper()
+    if not ticker:
+        return None
+    _ensure_identity()
+    _count("edgar")
+    company = EdgarCompany(ticker)
+    candidates: list[dict] = []
+    for form, limit in (("6-K", MAX_SIXK_FILINGS), ("10-Q", MAX_QUARTERLY_FILINGS)):
+        try:
+            filings = _recent_filings(company, form, limit)
+        except Exception:
+            filings = []
+        today = _today_utc().date()
+        for filing in filings:
+            period_end = _as_date(_filing_attr(filing, "period_of_report", "period_end_date"))
+            if period_end is None or period_end.month not in (3, 6, 9, 12):
+                continue
+            if period_end.day < 20:
+                continue
+            if period_end > today:
+                continue
+            accession = str(_filing_accession_number(filing) or "").strip()
+            if not accession:
+                continue
+            filed_date = _as_date(_filing_attr(filing, "filing_date", "filed_date")) or date.min
+            if filed_date != date.min and period_end > filed_date:
+                continue
+            candidates.append({
+                "accession_number": accession,
+                "form_type": form,
+                "period_end_date": period_end.isoformat(),
+                "filed_date": filed_date.isoformat() if filed_date != date.min else None,
+                "filing": filing,
+                "_period": period_end,
+                "_filed": filed_date,
+            })
+    if not candidates:
+        return None
+    latest = max(candidates, key=lambda item: (item["_period"], item["_filed"], item["accession_number"]))
+    latest.pop("_period", None)
+    latest.pop("_filed", None)
+    return latest
+
+
+def classify_adr_sec_format(conn: sqlite3.Connection, ticker: str,
+                            period_end_date: str | None = None) -> str | None:
+    """Classify interim SEC format from stored filings for one ticker/period."""
+    ticker = str(ticker or "").strip().upper()
+    if not period_end_date:
+        candidates = conn.execute(
+            "SELECT DISTINCT period_end_date FROM sec_filings"
+            " WHERE ticker=? AND form_type IN ('6-K','10-Q')"
+            " AND period_end_date IS NOT NULL ORDER BY period_end_date DESC",
+            (ticker,),
+        ).fetchall()
+        for candidate in candidates:
+            d = _as_date(candidate[0])
+            if d is not None and d.month in (3, 6, 9, 12) and d.day >= 20:
+                period_end_date = d.isoformat()
+                break
+    if not period_end_date:
+        return None
+    rows = conn.execute(
+        "SELECT form_type, parse_status, parse_error FROM sec_filings"
+        " WHERE ticker=? AND period_end_date=? AND form_type IN ('6-K','10-Q')"
+        " ORDER BY filed_date DESC, accession_number DESC",
+        (ticker, str(period_end_date)[:10]),
+    ).fetchall()
+    if not rows:
+        return None
+    for row in rows:
+        form = str(row["form_type"] or "").upper()
+        status = str(row["parse_status"] or "").lower()
+        error = str(row["parse_error"] or "")
+        if status == "parsed":
+            if form == "10-Q" or not error or error in ("HTML_6K_TABLE",):
+                if error == "HTML_6K_TABLE":
+                    return "6K_HTML"
+                return "10Q_XBRL"
+            if "HTML_6K_TABLE" in error:
+                return "6K_HTML"
+    if any(
+        str(row["parse_status"] or "").lower() in ("skipped", "failed")
+        and ("HTML tables failed validation" in str(row["parse_error"] or "")
+             or "HTML: no XBRL" in str(row["parse_error"] or ""))
+        for row in rows
+    ):
+        return "6K_IMAGE"
+    return None
+
+
+# ---- Yahoo quarterly fallback (native currency -> Period FX -> USD) --------
+
+
+def _period_fx_to_usd(currency: str, period_start: date, period_end: date) -> float | None:
+    """Average FX over the actual period; USD=1; None when unavailable."""
+    currency = str(currency or "").strip().upper()
+    if not currency:
+        return None
+    if currency == "USD":
+        return 1.0
+    try:
+        series = _fx_series(currency, earliest=period_start)
+    except Exception:
+        series = None
+    if series is not None:
+        dates, values, _pair = series
+        points = [(d, v) for d, v in zip(dates, values) if d is not None and v is not None]
+        window = [v for d, v in points if period_start <= d <= period_end]
+        if window:
+            return float(sum(window) / len(window))
+        prior = [v for d, v in points if d <= period_end]
+        if prior:
+            return float(prior[-1])
+    try:
+        return fx_rate_to_usd(currency, period_end=period_end)
+    except Exception:
+        return None
+
+
+def _yahoo_label_key(value) -> str:
+    text = str(value or "").lower()
+    text = text.replace("&", " and ")
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _pick_yahoo_dataframe_row(df, aliases: tuple[str, ...]):
+    if df is None or not hasattr(df, "index") or not len(df):
+        return None
+    wanted = [_yahoo_label_key(alias) for alias in aliases]
+    for item in df.index:
+        key = _yahoo_label_key(item)
+        if key in wanted:
+            return df.loc[item]
+    for item in df.index:
+        key = _yahoo_label_key(item)
+        for alias in wanted:
+            if key.startswith(alias + " ") or key.startswith(alias):
+                return df.loc[item]
+    return None
+
+
+def _yahoo_series_by_date(series) -> dict[date, float]:
+    out: dict[date, float] = {}
+    if series is None:
+        return out
+    try:
+        items = list(series.items())
+    except Exception:
+        return out
+    for raw_date, raw_value in items:
+        d = _as_date(raw_date)
+        value = _num(raw_value)
+        if d is None or value is None:
+            continue
+        out[d] = float(value)
+    return out
+
+
+def _infer_quarter_start(period_end: date, all_periods: list[date]) -> date:
+    previous = [p for p in all_periods if p < period_end]
+    if previous:
+        prior = max(previous)
+        gap = (period_end - prior).days
+        if 45 <= gap <= 120:
+            return prior + timedelta(days=1)
+        if 150 <= gap <= 220:
+            return prior + timedelta(days=1)
+    return period_end - timedelta(days=90)
+
+
+def fetch_yahoo_quarterly_records(
+    ticker: str,
+    reporting_currency: str,
+    adr_ratio: float = 1.0,
+    adr_shares: float | None = None,
+    *,
+    handle=None,
+    conn: sqlite3.Connection | None = None,
+    company: dict | None = None,
+) -> list[dict]:
+    """Fetch yfinance quarterly IS/CF in local currency and convert by Period-FX.
+
+    Raw Yahoo EPS is never used. EPS is derived as Net Income (USD) / ADR shares.
+    Share-base resolution is source-tagged (Yahoo ADS never divided by adr_ratio;
+    SEC ordinary shares converted once) and guarded by the market-cap sanity band.
+    """
+    ticker = str(ticker or "").strip().upper()
+    handle = handle or yf.Ticker(ticker)
+    info: dict = {}
+    try:
+        _count("yfinance")
+        info = _with_retry(f"info {ticker}", lambda: handle.info) or {}
+    except Exception:
+        info = {}
+    income = None
+    cashflow = None
+    try:
+        income = handle.quarterly_income_stmt
+    except Exception:
+        income = None
+    try:
+        cashflow = handle.quarterly_cashflow
+    except Exception:
+        cashflow = None
+    currency = str(
+        (company or {}).get("reporting_currency")
+        or info.get("financialCurrency")
+        or reporting_currency
+        or "USD"
+    ).strip().upper()
+    if conn is not None and company is not None:
+        share_meta = resolve_adr_eps_share_base(conn, ticker, company, info)
+    else:
+        share_meta = resolve_adr_eps_share_base(
+            None, ticker, company or {}, info,
+            primary_shares=adr_shares, primary_source="provided_share_base",
+        )
+    resolved_shares = share_meta.get("shares")
+    if resolved_shares is not None and resolved_shares > 0:
+        adr_shares = resolved_shares
+    elif adr_shares is None:
+        adr_shares = _num(info.get("sharesOutstanding")) or _num(info.get("impliedSharesOutstanding"))
+        share_meta = {
+            **share_meta,
+            "shares": adr_shares,
+            "source": share_meta.get("source") or (
+                "yahoo_ads" if _num(info.get("sharesOutstanding")) else "yahoo_ads_implied"
+            ),
+        }
+
+    mappings = (
+        ("IS", "revenue", income, ("Total Revenue", "Operating Revenue", "Revenue")),
+        ("IS", "net_income", income, ("Net Income", "Net Income Common Stockholders",
+                                      "Net Income Applicable To Common Shares",
+                                      "Net Income Including Noncontrolling Interests")),
+        ("IS", "operating_income", income, ("Operating Income", "EBIT",
+                                            "Operating Income Or Loss")),
+        ("IS", "gross_profit", income, ("Gross Profit",)),
+        ("IS", "cost_of_revenue", income, ("Cost Of Revenue", "Cost Of Sales")),
+        ("IS", "pretax_income", income, ("Pretax Income", "Income Before Tax")),
+        ("IS", "income_tax_expense", income, ("Tax Provision", "Income Tax Expense")),
+        ("CF", "ocf", cashflow, ("Operating Cash Flow",
+                                 "Total Cash From Operating Activities",
+                                 "Cash Flow From Continuing Operating Activities")),
+        ("CF", "capex", cashflow, ("Capital Expenditure", "Capital Expenditures",
+                                   "Purchases Of Property Plant And Equipment")),
+        ("CF", "stock_based_comp", cashflow, ("Stock Based Compensation",)),
+        ("CF", "depreciation_amortization", cashflow, ("Depreciation And Amortization",
+                                                       "Depreciation Amortization Depletion")),
+    )
+    extracted: dict[str, dict[date, float]] = {}
+    all_dates: set[date] = set()
+    for _stmt, item, frame, aliases in mappings:
+        series = _pick_yahoo_dataframe_row(frame, aliases)
+        by_date = _yahoo_series_by_date(series)
+        extracted[item] = by_date
+        all_dates.update(by_date)
+    # Net Income is also needed to derive EPS even if not emitted later.
+    periods = sorted(all_dates)
+    records: list[dict] = []
+    for period_end in periods:
+        period_start = _infer_quarter_start(period_end, periods)
+        duration = (period_end - period_start).days + 1
+        period_type = classify_duration(duration)
+        if period_type not in ("Q", "H"):
+            period_start = period_end - timedelta(days=90)
+            duration = (period_end - period_start).days + 1
+            period_type = "Q"
+        fx = _period_fx_to_usd(currency, period_start, period_end)
+        if fx is None or fx <= 0:
+            continue
+        local_values: dict[str, float] = {}
+        usd_values: dict[str, float] = {}
+        for _stmt, item, _frame, _aliases in mappings:
+            value = extracted.get(item, {}).get(period_end)
+            if value is None:
+                continue
+            if item == "capex":
+                value = abs(value)
+            local_values[item] = float(value)
+            usd_values[item] = float(value) * fx
+        net_income_usd = usd_values.get("net_income")
+        eps_usd = None
+        eps_local = None
+        if net_income_usd is not None and adr_shares and adr_shares > 0:
+            eps_usd = net_income_usd / float(adr_shares)
+            denom = fx * max(float(adr_ratio or 1.0), 1e-12)
+            eps_local = eps_usd / denom if denom else None
+        if not local_values and eps_usd is None:
+            continue
+        records.append({
+            "period_end": period_end,
+            "period_start": period_start,
+            "duration_days": duration,
+            "period_type": period_type,
+            "fx_to_usd": fx,
+            "currency": currency,
+            "local": local_values,
+            "usd": usd_values,
+            "eps_local": eps_local,
+            "eps_usd": eps_usd,
+            "share_base_source": share_meta.get("source"),
+            "share_base_switched": bool(share_meta.get("switched")),
+            "share_base_sanity_ratio": share_meta.get("sanity_ratio"),
+        })
+    return records
+
+
+# ---- Persistence helpers ---------------------------------------------------
+
+
+def _canonical_has_adr_columns(conn: sqlite3.Connection) -> bool:
+    cols = _table_columns(conn, "canonical_financials")
+    return {"source", "status", "remark"} <= cols
+
+
+def _fiscal_year_period(end: date, fye_mmdd: str | None) -> tuple[int, str]:
+    parsed = _parse_mmdd(fye_mmdd)
+    if parsed is None:
+        month, day = 12, 31
+        fiscal_year = end.year
+        q = (end.month - 1) // 3 + 1
+        return fiscal_year, f"Q{q}"
+    fye_month, fye_day = parsed
+    try:
+        fye_this = date(end.year, fye_month, fye_day)
+    except ValueError:
+        fye_this = date(end.year, fye_month, 28)
+    fiscal_year = end.year if end <= fye_this else end.year + 1
+    # Quarter number based on months since FYE month.
+    months_after = (end.month - fye_month - 1) % 12 + 1
+    quarter = (months_after - 1) // 3 + 1
+    return fiscal_year, f"Q{quarter}"
+
+
+def _ensure_yahoo_filing_row(conn: sqlite3.Connection, ticker: str,
+                             latest_period: str | None = None,
+                             filed_date: date | None = None) -> int:
+    accession = f"{ADR_YAHOO_ACCESSION_PREFIX}{ticker}"
+    row = conn.execute(
+        "SELECT filing_id FROM sec_filings WHERE ticker=? AND accession_number=?",
+        (ticker, accession),
+    ).fetchone()
+    filed = (filed_date or _today_utc().date()).isoformat()
+    source_url = f"https://finance.yahoo.com/quote/{ticker}/financials"
+    if row is not None:
+        conn.execute(
+            "UPDATE sec_filings SET filed_date=?, period_end_date=COALESCE(?, period_end_date),"
+            " source_url=?, parse_status='parsed', parse_error='Yahoo quarterly fallback',"
+            " quality_flags='[\"YAHOO_Q\"]' WHERE filing_id=?",
+            (filed, latest_period, source_url, int(row[0])),
+        )
+        return int(row[0])
+    cur = conn.execute(
+        "INSERT INTO sec_filings (ticker, accession_number, form_type, is_amendment,"
+        " filed_date, period_end_date, duration_days, period_type, fiscal_year,"
+        " fiscal_period, source_url, raw_path, parse_status, parse_error, quality_flags)"
+        " VALUES (?,?, '6-K', 0, ?, ?, NULL, 'Q', NULL, NULL, ?, NULL, 'parsed',"
+        " 'Yahoo quarterly fallback', '[\"YAHOO_Q\"]')",
+        (ticker, accession, filed, latest_period, source_url),
+    )
+    return int(cur.lastrowid)
+
+
+def _yahoo_item_statement_type(item: str) -> str:
+    return "CF" if item in {
+        "ocf", "capex", "stock_based_comp", "depreciation_amortization",
+    } else "IS"
+
+
+def _yahoo_row_dict(
+    *, ticker: str, filing_id: int, company: dict, record: dict,
+    item: str, value_local: float, value_usd: float, fx_to_usd: float,
+    source: str, status: str, remark: str | None, filed_date: date,
+) -> dict:
+    period_end = record["period_end"]
+    period_start = record["period_start"]
+    fiscal_year, fiscal_period = _fiscal_year_period(
+        period_end, company.get("fiscal_year_end")
+    )
+    unit_basis = "per_share" if item == "eps_diluted" else "currency_amount"
+    record_period_type = str(record.get("period_type") or "Q").upper()
+    if record_period_type not in ("Q", "H"):
+        record_period_type = "Q"
+    flags = ["YAHOO_Q"]
+    if record_period_type == "H":
+        flags.append("YAHOO_H")
+    if item == "eps_diluted":
+        flags.append("EPS_FROM_NI_ADR_SHARES")
+        share_source = str(record.get("share_base_source") or "")
+        if "sec_ordinary" in share_source:
+            flags.append("EPS_SHARE_BASE_SEC_ORDINARY_TO_ADS")
+        elif "yahoo_ads" in share_source:
+            flags.append("EPS_SHARE_BASE_YAHOO_ADS")
+        if record.get("share_base_switched"):
+            flags.append("EPS_SHARE_BASE_SANITY_SWITCH")
+    return {
+        "ticker": ticker,
+        "filing_id": filing_id,
+        "statement_type": _yahoo_item_statement_type(item),
+        "line_item": item,
+        "period_type": record_period_type,
+        "period_end_date": period_end.isoformat(),
+        "period_start_date": period_start.isoformat(),
+        "duration_days": record["duration_days"],
+        "fiscal_year": fiscal_year,
+        "fiscal_period": fiscal_period,
+        "unit_basis": unit_basis,
+        "raw_value_local": value_local,
+        "value_local": value_local,
+        "de_cumulation": "DIRECT_QUARTER",
+        "fx_to_usd": fx_to_usd,
+        "value_usd": value_usd,
+        "reporting_currency": record.get("currency") or company.get("reporting_currency") or "USD",
+        "source_taxonomy": "custom",
+        "source_tag": "YAHOO_Q",
+        "quality_flag": "OK",
+        "quality_flags": json.dumps(flags),
+        "notes": remark,
+        "accounting_standard": company.get("accounting_standard"),
+        "filed_date": filed_date.isoformat(),
+        "source": source,
+        "status": status,
+        "remark": remark,
+    }
+
+
+def _latest_sec_20f_period_end(conn: sqlite3.Connection, ticker: str) -> str | None:
+    row = conn.execute(
+        "SELECT MAX(f.period_end_date) FROM sec_filings f"
+        " JOIN canonical_financials c ON c.filing_id=f.filing_id"
+        " WHERE c.ticker=? AND f.form_type IN ('20-F','40-F','20-F/A','40-F/A')"
+        " AND c.period_type='Y'",
+        (ticker,),
+    ).fetchone()
+    if row and row[0]:
+        return str(row[0])[:10]
+    row = conn.execute(
+        "SELECT MAX(period_end_date) FROM sec_filings"
+        " WHERE ticker=? AND form_type IN ('20-F','40-F','20-F/A','40-F/A')",
+        (ticker,),
+    ).fetchone()
+    return str(row[0])[:10] if row and row[0] else None
+
+
+def _store_yahoo_records(
+    conn: sqlite3.Connection, ticker: str, company: dict, records: list[dict],
+    *, items: tuple[str, ...] | None = None,
+    remark: str = ADR_REMARK_YAHOO,
+    supersede_sec_interim: bool = False,
+    source: str = "YAHOO_Q",
+) -> dict:
+    """UPSERT Yahoo quarterly records into canonical_financials.
+
+    Periods at or before the latest SEC annual period are stored as SUPERSEDED;
+    rows newer than FY stay ACTIVE. SEC_20F FY rows are never overwritten.
+    """
+    if not records:
+        return {"rows": 0, "periods": 0}
+    ticker = str(ticker or "").strip().upper()
+    fye = _latest_sec_20f_period_end(conn, ticker)
+    latest_period = max(record["period_end"] for record in records).isoformat()
+    filed = _today_utc().date()
+    filing_id = _ensure_yahoo_filing_row(conn, ticker, latest_period, filed)
+    rows = 0
+    periods = 0
+    for record in records:
+        period_end = record["period_end"]
+        period_text = period_end.isoformat()
+        status = "SUPERSEDED" if fye and period_text <= fye else "ACTIVE"
+        if supersede_sec_interim:
+            conn.execute(
+                "UPDATE canonical_financials SET status='SUPERSEDED'"
+                " WHERE ticker=? AND period_end_date=? AND period_type IN ('Q','H')"
+                " AND COALESCE(source,'') NOT IN ('YAHOO_Q','SEC_20F')",
+                (ticker, period_text),
+            )
+        written_any = False
+        local = record.get("local") or {}
+        usd = record.get("usd") or {}
+        for item in (items or (*local.keys(), "eps_diluted")):
+            if item == "eps_diluted":
+                if record.get("eps_usd") is None or record.get("eps_local") is None:
+                    continue
+                value_local = float(record["eps_local"])
+                value_usd = float(record["eps_usd"])
+            else:
+                if item not in local:
+                    continue
+                value_local = float(local[item])
+                value_usd = float(usd.get(item, value_local * record["fx_to_usd"]))
+            row = _yahoo_row_dict(
+                ticker=ticker, filing_id=filing_id, company=company, record=record,
+                item=item, value_local=value_local, value_usd=value_usd,
+                fx_to_usd=float(record["fx_to_usd"]), source=source, status=status,
+                remark=remark, filed_date=filed,
+            )
+            if _upsert_canonical(conn, row):
+                rows += 1
+                written_any = True
+        if written_any:
+            periods += 1
+    return {"rows": rows, "periods": periods, "filing_id": filing_id}
+
+
+def _mark_hybrid_remark(conn: sqlite3.Connection, ticker: str,
+                        period_end: str, remark: str) -> None:
+    if not _canonical_has_adr_columns(conn):
+        return
+    conn.execute(
+        "UPDATE canonical_financials SET remark=?"
+        " WHERE ticker=? AND period_end_date=? AND status='ACTIVE'"
+        " AND COALESCE(source,'') <> 'YAHOO_Q'",
+        (remark, ticker, period_end),
+    )
+
+
+def _mark_sec_rows_source(conn: sqlite3.Connection, ticker: str,
+                          period_end: str) -> None:
+    if not _canonical_has_adr_columns(conn):
+        return
+    conn.execute(
+        "UPDATE canonical_financials SET source='SEC_20F', status='ACTIVE'"
+        " WHERE ticker=? AND period_end_date=? AND period_type IN ('Y','Q','H','9M')"
+        " AND filing_id IN (SELECT filing_id FROM sec_filings WHERE ticker=?"
+        "   AND form_type IN ('20-F','40-F','20-F/A','40-F/A'))",
+        (ticker, period_end, ticker),
+    )
+    conn.execute(
+        "UPDATE canonical_financials SET source='SEC_20F', status='ACTIVE'"
+        " WHERE ticker=? AND statement_type='BS' AND period_end_date=?"
+        " AND filing_id IN (SELECT filing_id FROM sec_filings WHERE ticker=?"
+        "   AND form_type IN ('20-F','40-F','20-F/A','40-F/A'))",
+        (ticker, period_end, ticker),
+    )
+
+
+def _load_canonical_facts_from_db(conn: sqlite3.Connection, ticker: str) -> list[CanonicalFact]:
+    ticker = str(ticker or "").strip().upper()
+    has_adr = _canonical_has_adr_columns(conn)
+    cols = (
+        "financial_id, ticker, filing_id, statement_type, line_item, period_type,"
+        " period_end_date, period_start_date, duration_days, fiscal_year,"
+        " fiscal_period, unit_basis, raw_value_local, value_local, de_cumulation,"
+        " fx_to_usd, value_usd, reporting_currency, source_taxonomy, source_tag,"
+        " quality_flags, notes, accounting_standard, filed_date"
+        + (", source, status, remark" if has_adr else "")
+    )
+    rows = conn.execute(
+        f"SELECT {cols} FROM canonical_financials WHERE ticker=?",
+        (ticker,),
+    ).fetchall()
+    facts: list[CanonicalFact] = []
+    for row in rows:
+        data = dict(row)
+        flags = data.get("quality_flags") or "[]"
+        try:
+            flag_tuple = tuple(json.loads(flags))
+        except Exception:
+            flag_tuple = ()
+        facts.append(CanonicalFact(
+            ticker=data["ticker"],
+            filing_id=int(data["filing_id"] or 0),
+            statement_type=data["statement_type"],
+            line_item=data["line_item"],
+            period_type=data["period_type"],
+            period_end_date=_as_date(data["period_end_date"]),
+            period_start_date=_as_date(data["period_start_date"]),
+            duration_days=data["duration_days"],
+            fiscal_year=int(data["fiscal_year"] or 0),
+            fiscal_period=data["fiscal_period"],
+            unit_basis=data["unit_basis"],
+            raw_value_local=data["raw_value_local"],
+            value_local=data["value_local"],
+            de_cumulation=data["de_cumulation"] or "NONE",
+            fx_to_usd=float(data["fx_to_usd"] or 1.0),
+            value_usd=data["value_usd"],
+            reporting_currency=data["reporting_currency"],
+            source_taxonomy=data["source_taxonomy"],
+            source_tag=data["source_tag"],
+            quality_flags=flag_tuple,
+            notes=data["notes"],
+            accounting_standard=data["accounting_standard"] or "US_GAAP",
+            filed_date=_as_date(data["filed_date"]),
+            source=data.get("source") if has_adr else None,
+            status=(data.get("status") if has_adr else "ACTIVE") or "ACTIVE",
+            remark=data.get("remark") if has_adr else None,
+        ))
+    return facts
+
+
+def ttm_source_remark(conn: sqlite3.Connection, ticker: str) -> str | None:
+    """Remark for TTM cards/AI context when YAHOO_Q participates, else None."""
+    if not _canonical_has_adr_columns(conn):
+        return None
+    ticker = str(ticker or "").strip().upper()
+    rows = conn.execute(
+        "SELECT DISTINCT remark, source FROM canonical_financials"
+        " WHERE ticker=? AND status='ACTIVE' AND source='YAHOO_Q'"
+        " AND remark IS NOT NULL AND TRIM(remark) <> ''",
+        (ticker,),
+    ).fetchall()
+    remarks = {str(row["remark"]).strip() for row in rows if row["remark"]}
+    if not remarks:
+        return None
+    if ADR_REMARK_HYBRID in remarks:
+        return ADR_REMARK_HYBRID
+    if ADR_REMARK_YAHOO in remarks:
+        return ADR_REMARK_YAHOO
+    return sorted(remarks)[0]
+
+
+def recompute_adr_metrics(conn: sqlite3.Connection, ticker: str) -> dict:
+    ticker = str(ticker or "").strip().upper()
+    company = conn.execute(
+        "SELECT ticker, capital_model, fiscal_year_end FROM companies WHERE ticker=?",
+        (ticker,),
+    ).fetchone()
+    if company is None:
+        return {"ok": False, "reason": "company_not_found"}
+    facts = _load_canonical_facts_from_db(conn, ticker)
+    if not facts:
+        return {"ok": False, "reason": "no_facts"}
+    rows, debug = compute_fundamental_metrics(ticker, company["capital_model"], facts)
+    remark = ttm_source_remark(conn, ticker)
+    for row in rows:
+        payload = json.loads(row["inputs_json"])
+        if remark:
+            payload["remark"] = remark
+            row["inputs_json"] = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        _upsert_metric(conn, row)
+    return {"ok": True, "metrics": len(rows), "remark": remark, "debug": debug}
+
+
+def _safe_recompute_adr_metrics(conn: sqlite3.Connection, ticker: str) -> dict:
+    try:
+        return recompute_adr_metrics(conn, ticker)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
+
+
+def _db_latest_annual_accession(conn: sqlite3.Connection, ticker: str) -> tuple[str | None, str | None]:
+    row = conn.execute(
+        "SELECT accession_number, period_end_date FROM sec_filings"
+        " WHERE ticker=? AND form_type IN ('20-F','40-F','20-F/A','40-F/A')"
+        " ORDER BY filed_date DESC, accession_number DESC LIMIT 1",
+        (ticker,),
+    ).fetchone()
+    if row is None:
+        return None, None
+    return str(row[0]), (str(row[1])[:10] if row[1] else None)
+
+
+def gate4_scale_ok(value_usd: float | None, latest_fy_usd: float | None) -> bool:
+    """Reject scale errors >5.0x or <0.2x versus latest FY / 4.
+
+    Used by Gate 4 for revenue only; see ``_gate4_candidate_scale_ok``.
+    """
+    if value_usd is None:
+        return False
+    if latest_fy_usd is None or latest_fy_usd <= 0:
+        return True
+    baseline = latest_fy_usd / 4.0
+    if baseline <= 0:
+        return True
+    ratio = abs(float(value_usd)) / baseline
+    return 0.2 <= ratio <= 5.0
+
+
+def gate4_twelve_month_complete(periods: list[tuple[date, date, str]]) -> bool:
+    if not periods:
+        return False
+    types = {str(p[2]).upper() for p in periods}
+    if "Y" in types and any(t in ("Q", "9M", "H") for t in types):
+        return True
+    quarters = sorted(
+        (p for p in periods if str(p[2]).upper() == "Q"), key=lambda p: p[1]
+    )
+    if len(quarters) >= 4:
+        window = quarters[-4:]
+        contiguous = True
+        for prev, cur in zip(window, window[1:]):
+            if not (1 <= (cur[0] - prev[1]).days <= 10):
+                contiguous = False
+                break
+        if contiguous:
+            return True
+    halves = sorted(
+        (p for p in periods if str(p[2]).upper() == "H"), key=lambda p: p[1]
+    )
+    if len(halves) >= 2:
+        window = halves[-2:]
+        gap_ok = 1 <= (window[-1][0] - window[0][1]).days <= 10
+        span_days = (window[-1][1] - window[0][0]).days + 1
+        durations_ok = all(
+            150 <= (p[1] - p[0]).days + 1 <= 220 for p in window
+        )
+        return bool(gap_ok and durations_ok and 330 <= span_days <= 400)
+    return False
+
+
+def _record_period_type(record: dict) -> str:
+    explicit = str(record.get("period_type") or "").upper()
+    if explicit in ("Q", "H", "9M", "Y"):
+        return explicit
+    start = _as_date(record.get("period_start"))
+    end = _as_date(record.get("period_end"))
+    if start and end:
+        classified = classify_duration((end - start).days + 1)
+        if classified in ("Q", "H", "9M", "Y"):
+            return classified
+    return "Q"
+
+
+def _records_periods(records: list[dict]) -> list[tuple[date, date, str]]:
+    out: list[tuple[date, date, str]] = []
+    for record in records or []:
+        start = _as_date(record.get("period_start"))
+        end = _as_date(record.get("period_end"))
+        if not start or not end:
+            continue
+        out.append((start, end, _record_period_type(record)))
+    return out
+
+
+def _gate4_candidate_scale_ok(conn: sqlite3.Connection, ticker: str,
+                              record: dict) -> tuple[bool, str | None]:
+    """Gate 4 currency/unit-scale guard applies to revenue only.
+
+    Net income (and OCF) can swing naturally or approach zero, so they are
+    not scale-rejected; revenue scale still catches currency/unit mistakes.
+    """
+    usd = record.get("usd") or {}
+    for item in ("revenue",):
+        value = usd.get(item)
+        if value is None:
+            continue
+        baseline = _adr_latest_fy_value(conn, ticker, item)
+        if baseline is not None and not gate4_scale_ok(value, baseline):
+            return False, item
+    return True, None
+
+
+def _yahoo_vs_sec_interim_mismatch(conn: sqlite3.Connection, ticker: str,
+                                   records: list[dict]) -> str | None:
+    """H4 (Round 5.0): เทียบยอดขายสะสมของ Yahoo quarters กับ SEC interim (H/9M)
+    งวดเดียวกัน ±5% — เฉพาะเมื่อ quarters ครอบคลุมเต็ม window ของ SEC เท่านั้น
+    (ครอบไม่ครบ → skip, คืน None ไม่ reject เพื่อไม่ให้ reject เกินเหตุ)."""
+    yahoo_q: list[tuple[dict, date, date]] = []
+    for r in records or []:
+        if _record_period_type(r).upper() != "Q":
+            continue
+        s = _as_date(r.get("period_start"))
+        e = _as_date(r.get("period_end"))
+        if s is not None and e is not None:
+            yahoo_q.append((r, s, e))
+    if not yahoo_q:
+        return None
+    sec_rows = conn.execute(
+        "SELECT period_start_date, period_end_date, value_usd FROM canonical_financials"
+        " WHERE ticker=? AND statement_type='IS' AND line_item='revenue'"
+        " AND period_type IN ('H','9M') AND value_usd IS NOT NULL"
+        " AND (source IS NULL OR source IN ('SEC_6K','SEC_20F','SEC_10Q'))",
+        (ticker,),
+    ).fetchall()
+    for row in sec_rows:
+        sec_s = _as_date(row["period_start_date"])
+        sec_e = _as_date(row["period_end_date"])
+        sec_value = float(row["value_usd"])
+        if sec_s is None or sec_e is None or sec_value <= 0:
+            continue
+        cover = [(r, s, e) for (r, s, e) in yahoo_q if s >= sec_s and e <= sec_e]
+        cover.sort(key=lambda item: item[1])
+        if not cover:
+            continue
+        if cover[0][1] != sec_s or cover[-1][2] != sec_e:
+            continue  # ครอบไม่เต็ม window → skip
+        contiguous = all(
+            prev_e + timedelta(days=1) == next_s
+            for (_pr, _ps, prev_e), (_nr, next_s, _ne) in zip(cover, cover[1:])
+        )
+        if not contiguous:
+            continue  # มีงวดขาด → skip
+        yahoo_sum = sum(float((r.get("usd") or {}).get("revenue") or 0.0) for r, _s, _e in cover)
+        if yahoo_sum > 0 and abs(yahoo_sum / sec_value - 1.0) > 0.05:
+            return "revenue"
+    return None
+
+
+def _gate4_records_check(conn: sqlite3.Connection, ticker: str,
+                         records: list[dict]) -> tuple[bool, bool, str | None]:
+    complete = gate4_twelve_month_complete(_records_periods(records))
+    for record in records or []:
+        ok, item = _gate4_candidate_scale_ok(conn, ticker, record)
+        if not ok:
+            return complete, False, item
+    # H4: เทียบยอดสะสม Yahoo vs SEC interim ±5% (เฉพาะที่ครอบเต็ม window)
+    mismatch = _yahoo_vs_sec_interim_mismatch(conn, ticker, records)
+    if mismatch:
+        return complete, False, f"SEC_INTERIM_MISMATCH:{mismatch}"
+    return complete, True, None
+
+
+def _adr_latest_fy_value(conn: sqlite3.Connection, ticker: str, item: str) -> float | None:
+    row = conn.execute(
+        "SELECT value_usd FROM canonical_financials WHERE ticker=? AND statement_type='IS'"
+        " AND line_item=? AND period_type='Y' AND value_usd IS NOT NULL"
+        " ORDER BY period_end_date DESC LIMIT 1",
+        (ticker, item),
+    ).fetchone()
+    return float(row[0]) if row and row[0] is not None else None
+
+
+def _adr_facts_cover_twelve_months(facts: list[CanonicalFact]) -> bool:
+    periods = [
+        (f.period_start_date, f.period_end_date, f.period_type)
+        for f in facts
+        if f.statement_type in ("IS", "CF") and f.period_start_date and f.period_type in ("Q", "H", "9M", "Y")
+        and str(getattr(f, "status", "ACTIVE") or "ACTIVE").upper() != "SUPERSEDED"
+    ]
+    return gate4_twelve_month_complete(periods)
+
+
+def _adr_core_lines(facts: list[CanonicalFact] | None = None) -> set[str]:
+    return {"revenue", "net_income", "ocf"}
+
+
+def _fact_items_for_period(conn: sqlite3.Connection, ticker: str,
+                           period_end: str) -> dict[str, dict]:
+    has_adr = _canonical_has_adr_columns(conn)
+    source_col = ", source, status, remark" if has_adr else ""
+    rows = conn.execute(
+        f"SELECT line_item, value_usd, filing_id{source_col} FROM canonical_financials"
+        " WHERE ticker=? AND period_end_date=? AND period_type IN ('Q','H')"
+        " AND statement_type IN ('IS','CF') AND value_usd IS NOT NULL",
+        (ticker, period_end),
+    ).fetchall()
+    out: dict[str, dict] = {}
+    for row in rows:
+        item = str(row["line_item"])
+        source = row["source"] if has_adr else None
+        status = row["status"] if has_adr else "ACTIVE"
+        if item not in out or source == "SEC_6K":
+            out[item] = dict(row)
+    return out
+
+
+def _adr_latest_quarter_from_db(conn: sqlite3.Connection, ticker: str) -> str | None:
+    prefix = "COALESCE(source,'') IN ('SEC_6K','SEC_10Q')" if _canonical_has_adr_columns(conn) else "1=1"
+    row = conn.execute(
+        f"SELECT MAX(period_end_date) FROM canonical_financials"
+        f" WHERE ticker=? AND period_type IN ('Q','H') AND {prefix}"
+        f" AND statement_type IN ('IS','CF') AND value_usd IS NOT NULL",
+        (ticker,),
+    ).fetchone()
+    return str(row[0])[:10] if row and row[0] else None
+
+
+def _adr_ingest_20f_if_needed(conn: sqlite3.Connection, ticker: str,
+                              company: dict, latest_20f: dict) -> dict:
+    """Ensure latest 20-F FY facts exist in SQL, mark them ACTIVE/SEC_20F."""
+    period_end = str(latest_20f.get("period_end_date") or "")[:10]
+    accession = str(latest_20f.get("accession_number") or "")
+    if not period_end:
+        return {"updated": False, "reason": "no_period_end"}
+    existing = conn.execute(
+        "SELECT COUNT(*) FROM canonical_financials c JOIN sec_filings f"
+        " ON f.filing_id=c.filing_id WHERE c.ticker=? AND f.form_type IN ('20-F','40-F')"
+        " AND c.period_end_date=? AND c.period_type='Y' AND c.line_item='revenue'",
+        (ticker, period_end),
+    ).fetchone()[0]
+    refreshed = False
+    if not existing:
+        # Real new annual filing: reuse the existing full SEC pipeline (only
+        # runs on the rare new-20-F transition), then re-label provenance.
+        try:
+            conn.commit()
+        except Exception:
+            pass
+        try:
+            pipeline_registry_sec(ticker, force_refresh=True)
+            refreshed = True
+        except Exception as exc:
+            return {"updated": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except Exception:
+            pass
+    _mark_sec_rows_source(conn, ticker, period_end)
+    # Supersede Yahoo quarters at or before the annual period; keep newer active
+    # and retain superseded rows for FY + YTD - YTD-prev formulas.
+    conn.execute(
+        "UPDATE canonical_financials SET status='SUPERSEDED'"
+        " WHERE ticker=? AND source='YAHOO_Q' AND period_end_date <= ?",
+        (ticker, period_end),
+    )
+    updated = conn.execute(
+        "UPDATE canonical_financials SET source='SEC_20F', status='ACTIVE'"
+        " WHERE ticker=? AND period_end_date=? AND period_type='Y'"
+        " AND filing_id IN (SELECT filing_id FROM sec_filings WHERE ticker=?"
+        "  AND form_type IN ('20-F','40-F','20-F/A','40-F/A'))",
+        (ticker, period_end, ticker),
+    ).rowcount
+    return {"updated": True, "refreshed": refreshed, "period_end": period_end,
+            "accession": accession, "annual_rows": updated}
+
+
+# ---- Public auto sync ------------------------------------------------------
+
+
+def _sync_company_fye_from_adr_state(
+    conn: sqlite3.Connection,
+    ticker: str,
+    company: dict,
+    fye_mmdd: str | None,
+) -> bool:
+    """Backfill companies.fiscal_year_end from adr_sync_state when NULL."""
+    if not fye_mmdd or company.get("fiscal_year_end"):
+        return False
+    try:
+        cur = conn.execute(
+            "UPDATE companies SET fiscal_year_end=?,"
+            " fiscal_year_end_source='adr_sync_state',"
+            " updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+            " WHERE ticker=? AND (fiscal_year_end IS NULL OR TRIM(fiscal_year_end)='')",
+            (fye_mmdd, ticker.upper()),
+        )
+    except Exception:
+        return False
+    if cur.rowcount:
+        company["fiscal_year_end"] = fye_mmdd
+        company["fiscal_year_end_source"] = "adr_sync_state"
+        return True
+    return False
+
+
+def apply_adr_fallback_reasons(
+    conn: sqlite3.Connection | None,
+    ticker: str,
+    gate_errors: Sequence[str] | None = None,
+    *,
+    db_path=None,
+) -> int:
+    """Persist concise fallback reason fields onto latest metric payloads."""
+    ticker = str(ticker or "").strip().upper()
+    if not ticker:
+        return 0
+    owns = conn is None
+    if owns:
+        conn = get_connection(db_path) if db_path is not None else get_connection()
+    try:
+        company = conn.execute(
+            "SELECT ticker FROM companies WHERE ticker=?", (ticker,)
+        ).fetchone()
+        if company is None:
+            return 0
+        facts = _load_canonical_facts_from_db(conn, ticker)
+        if not facts:
+            return 0
+        from src.calc_engine import build_fallback_reason
+        gate_tokens = ("GATE4_SCALE_REJECTED", "MKT_CAP", "GATE4_INCOMPLETE_12M")
+        gate_list = [
+            str(err) for err in (gate_errors or [])
+            if any(tok in str(err).upper() for tok in gate_tokens)
+        ]
+        rows = conn.execute(
+            "SELECT rowid AS metric_rowid, metric_name, status, na_reason,"
+            " period_end_date, inputs_json"
+            " FROM fundamental_metrics WHERE ticker=?"
+            " AND (status IS NULL OR status != 'SUPERSEDED')"
+            " ORDER BY computed_at DESC, rowid DESC",
+            (ticker,),
+        ).fetchall()
+        seen: set[str] = set()
+        updated = 0
+        for row in rows:
+            metric_name = str(row["metric_name"] or "")
+            if not metric_name or metric_name in seen:
+                continue
+            seen.add(metric_name)
+            try:
+                payload = json.loads(row["inputs_json"] or "{}")
+            except (TypeError, ValueError):
+                payload = {}
+            existing_code = str(payload.get("fallback_code") or "").upper()
+            effective_gate = list(gate_list)
+            if not effective_gate and existing_code in gate_tokens:
+                effective_gate = [existing_code]
+            fallback = build_fallback_reason(
+                metric_name, row["status"], row["na_reason"],
+                payload.get("ttm_method"), facts,
+                ttm_period_end=payload.get("ttm_period_end") or row["period_end_date"],
+                gate_errors=effective_gate,
+            )
+            if not fallback:
+                continue
+            new_fields = {
+                "fallback_code": fallback.get("code"),
+                "fallback_reason": fallback.get("reason"),
+                "fallback_advice": fallback.get("advice"),
+                "fallback_message": fallback.get("message"),
+                "fallback_line": fallback.get("fallback_line"),
+                "fallback_missing_periods": fallback.get("fallback_missing_periods") or [],
+                "fallback_available_periods": fallback.get("fallback_available_periods"),
+                "fallback_required_periods": fallback.get("fallback_required_periods"),
+            }
+            changed = False
+            for key, value in new_fields.items():
+                if payload.get(key) != value:
+                    payload[key] = value
+                    changed = True
+            as_reported = payload.get("as_reported")
+            if isinstance(as_reported, dict):
+                for key, value in new_fields.items():
+                    if as_reported.get(key) != value:
+                        as_reported[key] = value
+                        changed = True
+            if changed:
+                conn.execute(
+                    "UPDATE fundamental_metrics SET inputs_json=? WHERE rowid=?",
+                    (json.dumps(payload, ensure_ascii=False, sort_keys=True), row["metric_rowid"]),
+                )
+                updated += 1
+        if owns:
+            conn.commit()
+        return updated
+    finally:
+        if owns and conn is not None:
+            conn.close()
+
+
+def _begin_immediate(conn: sqlite3.Connection) -> None:
+    """H3 (Round 5.0): เปิด write transaction แบบ IMMEDIATE ถ้ายังไม่เปิดอยู่ —
+    เพื่อกันไม่ให้ network I/O วิ่งค้างอยู่ใต้ write lock (database is locked)."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
+def _commit_if_open(conn: sqlite3.Connection) -> None:
+    """H3: ปิด transaction ที่ค้าง (DML ใน autocommit-mode) ก่อนเข้าโซน network."""
+    if conn.in_transaction:
+        conn.commit()
+
+
+def _purge_yahoo_rows_for_ticker(conn: sqlite3.Connection, ticker: str) -> int:
+    """H4 (Round 5.0): ลบแถว YAHOO_Q ค้างเก่าทั้งหมดของ ticker — ใช้เมื่อ GATE4 พบว่า
+    Yahoo quarters ขัดแย้ง SEC interim (≥±5%) เพื่อให้ TTM ถอยกลับไปใช้ SEC ล้วน
+    (HALVES/QUARTERS จาก 6-K/20-F) แทนการผสมงวดจากสองแหล่ง."""
+    cur = conn.execute(
+        "DELETE FROM canonical_financials WHERE ticker=? AND COALESCE(source,'')='YAHOO_Q'",
+        (ticker,),
+    )
+    return cur.rowcount
+
+
+def _supersede_stale_ttm_rows(conn: sqlite3.Connection, ticker: str) -> int:
+    """H4: หลัง purge + recompute ให้เหลือ ACTIVE แถวเดียวต่อ (ticker, ttm metric)
+    — แถว ttm ที่ถูก recompute ล่าสุด (computed_at ใหม่สุด) ชนะ แถวเก่าถูก SUPERSEDED."""
+    superseded = 0
+    for (metric_name,) in conn.execute(
+        "SELECT DISTINCT metric_name FROM fundamental_metrics"
+        " WHERE ticker=? AND metric_name LIKE 'ttm%'",
+        (ticker,),
+    ):
+        newest = conn.execute(
+            "SELECT rowid FROM fundamental_metrics WHERE ticker=? AND metric_name=?"
+            " AND (status IS NULL OR status != 'SUPERSEDED')"
+            " ORDER BY computed_at DESC, rowid DESC LIMIT 1",
+            (ticker, metric_name),
+        ).fetchone()
+        if newest is None:
+            continue
+        cur = conn.execute(
+            "UPDATE fundamental_metrics SET status='SUPERSEDED'"
+            " WHERE ticker=? AND metric_name=? AND rowid != ?"
+            " AND (status IS NULL OR status != 'SUPERSEDED')",
+            (ticker, metric_name, newest[0]),
+        )
+        superseded += cur.rowcount
+    return superseded
+
+
+def _adr_backfill_spec() -> dict[str, tuple[str, str]]:
+    """Round 5.1 (Step 1): line items ที่ backfill ได้จาก Yahoo — คีย์ตรงกับ local
+    keys ของ Yahoo records + 'eps_diluted' (per-ADR, fx×ratio โดย _yahoo_row_dict)."""
+    return {
+        "revenue": ("IS", "revenue"),
+        "net_income": ("IS", "net_income"),
+        "eps_diluted": ("IS", "eps_diluted"),
+        "ocf": ("CF", "ocf"),
+        "capex": ("CF", "capex"),
+    }
+
+
+def _missing_adr_quarter_items(conn: sqlite3.Connection, ticker: str,
+                                yahoo_records: list[dict] | None) -> dict[tuple[date, date], list[str]]:
+    """Round 5.1 (Step 1): หา (งวด Q, รายการที่ขาด) ในหน้าต่าง 4 ไตรมาสล่าสุด —
+    anchor = period_end ล่าสุดของ Q ที่มาจาก SEC; ไม่มี SEC Q → {} (guard ข้าม
+    semiannual filer เช่น MUFG). รายการที่ SEC มีแถวแล้วจะไม่ถูกแตะ (ไม่เขียนทับ)."""
+    q_rows = conn.execute(
+        "SELECT period_start_date, period_end_date, statement_type, line_item,"
+        " COALESCE(source,'') AS source"
+        " FROM canonical_financials WHERE ticker=? AND period_type='Q'"
+        " AND COALESCE(status,'ACTIVE') != 'SUPERSEDED'",
+        (ticker,),
+    ).fetchall()
+    sec_ends = sorted({
+        _as_date(r["period_end_date"])
+        for r in q_rows
+        if r["line_item"] == "revenue"
+        and str(r["source"] or "").startswith("SEC")
+        and _as_date(r["period_end_date"]) is not None
+    })
+    if not sec_ends:
+        return {}
+    anchor = sec_ends[-1]
+    window_start = anchor - timedelta(days=364)
+    existing = {
+        (_as_date(r["period_start_date"]), _as_date(r["period_end_date"]),
+         r["statement_type"], r["line_item"])
+        for r in q_rows
+    }
+    missing: dict[tuple[date, date], list[str]] = {}
+    for rec in yahoo_records or []:
+        s = _as_date(rec.get("period_start"))
+        e = _as_date(rec.get("period_end"))
+        if s is None or e is None or e > anchor or s < window_start:
+            continue
+        items = [
+            item for item, (stmt, line) in _adr_backfill_spec().items()
+            if (s, e, stmt, line) not in existing
+        ]
+        if items:
+            missing[(s, e)] = items
+    return missing
+
+
+def _adr_quarter_coverage_short(conn: sqlite3.Connection, ticker: str) -> bool:
+    """Round 5.1 (Step 1): True เมื่อ SEC Q (revenue sentinel) ครอบ <4 งวดใน 12 เดือน
+    ล่าสุด — ใช้ตัดสินว่าต้อง fetch Yahoo มาหา quarters ที่ขาดหรือไม่ (กัน fetch
+    เกินจำเป็น; semiannual filer / ไม่มี SEC Q → False)."""
+    q_rows = conn.execute(
+        "SELECT period_end_date, COALESCE(source,'') AS source"
+        " FROM canonical_financials WHERE ticker=? AND statement_type='IS'"
+        " AND period_type='Q' AND line_item='revenue'"
+        " AND COALESCE(status,'ACTIVE') != 'SUPERSEDED'",
+        (ticker,),
+    ).fetchall()
+    sec_ends = sorted({
+        _as_date(r["period_end_date"])
+        for r in q_rows
+        if str(r["source"] or "").startswith("SEC")
+        and _as_date(r["period_end_date"]) is not None
+    })
+    if not sec_ends:
+        return False  # semiannual filer / ไม่มี SEC Q → ไม่ต้อง backfill
+    anchor = sec_ends[-1]
+    window_start = anchor - timedelta(days=364)
+    return len([e for e in sec_ends if e >= window_start]) < 4
+
+
+def _adr_quarter_backfill(conn: sqlite3.Connection, ticker: str, company,
+                          records: list[dict], result: dict) -> tuple[int, list[dict]]:
+    """Round 5.1 (Step 1): Hybrid Quarter Backfill — ในหน้าต่าง 4 ไตรมาสล่าสุด
+    เติมรายการที่ขาด (revenue/net_income/eps/ocf/capex) จาก Yahoo ภายใต้ GATE4
+    แบบต่อรายการต่อไตรมาส (ไม่เขียนทับแถว SEC; semiannual filer ไม่มี SEC Q →
+    ข้าม เช่น MUFG ยังคง HALVES).
+    คืน (rows_written, records) — records อาจถูก fetch เพิ่ม (network นอก TX)."""
+    missing_items = _missing_adr_quarter_items(conn, ticker, records)
+    if missing_items or (not records and _adr_quarter_coverage_short(conn, ticker)):
+        if not records:
+            records = _fetch_yahoo_records_for_adr(conn, ticker, company)  # network นอก TX
+        missing_items = _missing_adr_quarter_items(conn, ticker, records)
+        if missing_items:
+            candidate_records = [
+                r for r in records
+                if (_as_date(r.get("period_start")), _as_date(r.get("period_end")))
+                in missing_items
+            ]
+            scale_ok, bad_item = True, None
+            for _rec in candidate_records:
+                scale_ok, bad_item = _gate4_candidate_scale_ok(conn, ticker, _rec)
+                if not scale_ok:
+                    break
+            if scale_ok:
+                # GATE4 ±5% เทียบ SEC interim (full-window rule — ไม่ครอบครบ → skip)
+                interim_bad = _yahoo_vs_sec_interim_mismatch(conn, ticker, candidate_records)
+                if interim_bad:
+                    scale_ok, bad_item = False, f"SEC_INTERIM_MISMATCH:{interim_bad}"
+            if not scale_ok:
+                result["errors"].append(f"GATE4_SCALE_REJECTED:{bad_item}")
+            else:
+                _begin_immediate(conn)
+                total = 0
+                for _rec in candidate_records:
+                    _items = missing_items[
+                        (_as_date(_rec.get("period_start")), _as_date(_rec.get("period_end")))
+                    ]
+                    stored = _store_yahoo_records(
+                        conn, ticker, company, [_rec],
+                        items=tuple(_items),
+                        remark=ADR_REMARK_HYBRID, source="YAHOO_Q",
+                    )
+                    total += stored["rows"]
+                result["quarter_backfill"] = total
+                conn.commit()
+                return total, records
+    return 0, records
+
+
+def _auto_sync_adr_impl(
+    ticker: str,
+    *,
+    force: bool = False,
+    now: datetime | None = None,
+    db_path=None,
+) -> dict:
+    """Automated ADR sync: 20-F trigger + adaptive polling + Lean 4-Gate.
+
+    Read-only for US tickers. For ADR/FPI companies updates adr_sync_state and
+    canonical_financials metadata/fallback rows; SEC 20-F FY facts always win.
+    """
+    ticker = str(ticker or "").strip().upper()
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    current = current.astimezone(timezone.utc)
+    stamp = current.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    result: dict = {
+        "ticker": ticker, "ok": True, "skipped": False, "reason": None,
+        "gate": None, "remark": None, "updated": False, "errors": [],
+    }
+    if not ticker:
+        return {**result, "ok": False, "reason": "ticker_required"}
+    conn = None
+    try:
+        conn = get_connection(db_path) if db_path is not None else get_connection()
+        try:
+            company_row = conn.execute(
+                "SELECT * FROM companies WHERE upper(ticker)=?", (ticker,)
+            ).fetchone()
+        except Exception:
+            company_row = None
+        if company_row is None:
+            return {**result, "ok": False, "reason": "company_not_found"}
+        company = dict(company_row)
+        if str(company.get("security_type") or "").upper() != "ADR":
+            return {**result, "skipped": True, "reason": "not_adr"}
+
+        state = _get_adr_sync_state(conn, ticker)
+        fye_mmdd = (
+            state.get("fye_mmdd")
+            or company.get("fiscal_year_end")
+            or fye_mmdd_from_date(state.get("last_20f_period_end"))
+        )
+        if _sync_company_fye_from_adr_state(conn, ticker, company, fye_mmdd):
+            conn.commit()
+        if not force and not _adr_poll_due(state, fye_mmdd, current):
+            return {**result, "skipped": True, "reason": "poll_not_due",
+                    "state": state}
+        # H3: ไม่เปิด BEGIN IMMEDIATE ที่นี่อีกต่อไป — ทุกสาขาเปิด TX เฉพาะตอนเขียน
+        # 1) Automated 20-F trigger (metadata only until accession changes).
+        latest_20f = latest_20f_meta = None
+        try:
+            latest_20f_meta = fetch_latest_adr_annual_metadata(ticker)
+        except Exception as exc:
+            result["errors"].append(f"20F metadata: {type(exc).__name__}: {exc}"[:200])
+        if latest_20f_meta:
+            if latest_20f_meta.get("period_end_date"):
+                fye_mmdd = fye_mmdd_from_date(latest_20f_meta["period_end_date"]) or fye_mmdd
+            if not state.get("last_20f_accession") and latest_20f_meta.get("accession_number"):
+                # Bootstrap existing DBs: if the latest 20-F is already stored,
+                # treat it as baseline instead of firing a false new-20-F event.
+                db_acc, db_period = _db_latest_annual_accession(conn, ticker)
+                if db_acc == latest_20f_meta.get("accession_number"):
+                    _begin_immediate(conn)
+                    _upsert_adr_sync_state(
+                        conn, ticker,
+                        last_20f_accession=db_acc,
+                        last_20f_period_end=latest_20f_meta.get("period_end_date") or db_period,
+                        fye_mmdd=fye_mmdd,
+                    )
+                    _commit_if_open(conn)
+                    state = _get_adr_sync_state(conn, ticker)
+            if latest_20f_meta.get("accession_number") != state.get("last_20f_accession"):
+                outcome = _adr_ingest_20f_if_needed(conn, ticker, company, latest_20f_meta)
+                result["gate"] = "20F_TRIGGER"
+                result["updated"] = bool(outcome.get("updated"))
+                if outcome.get("error"):
+                    result["errors"].append(outcome["error"])
+                # H3: เขียน follow-up ทั้งหมดใน TX เดียว (ingest อาจเปิด TX ไว้เองแล้ว)
+                _begin_immediate(conn)
+                _upsert_adr_sync_state(
+                    conn, ticker,
+                    fye_mmdd=fye_mmdd,
+                    sec_format_type=None,  # re-check format only when new 20-F appears
+                    last_20f_accession=latest_20f_meta.get("accession_number"),
+                    last_20f_period_end=latest_20f_meta.get("period_end_date"),
+                    last_sec_check_at=stamp,
+                )
+                _sync_company_fye_from_adr_state(conn, ticker, company, fye_mmdd)
+                _safe_recompute_adr_metrics(conn, ticker)
+                # Per spec, Lean 4-Gate interim pipeline runs only when there is
+                # no new 20-F; annual refresh is terminal for this cycle.
+                conn.commit()
+                return {
+                    **result, "remark": ttm_source_remark(conn, ticker),
+                    "state": _get_adr_sync_state(conn, ticker),
+                }
+            else:
+                if fye_mmdd and fye_mmdd != state.get("fye_mmdd"):
+                    _begin_immediate(conn)
+                    _upsert_adr_sync_state(conn, ticker, fye_mmdd=fye_mmdd)
+                    _commit_if_open(conn)
+        _begin_immediate(conn)
+        if _sync_company_fye_from_adr_state(conn, ticker, company, fye_mmdd):
+            state = _get_adr_sync_state(conn, ticker)
+        state = _get_adr_sync_state(conn, ticker)
+        _commit_if_open(conn)
+        # 2) Gate 1 — Format routing.
+        fmt = state.get("sec_format_type")
+        if not fmt:
+            try:
+                fmt = classify_adr_sec_format(conn, ticker)
+            except Exception:
+                fmt = None
+        if fmt == "6K_IMAGE":
+            # H3: เขียน routing state ใน TX เล็กก่อน แล้วค่อย fetch Yahoo นอก TX
+            _begin_immediate(conn)
+            _upsert_adr_sync_state(conn, ticker, sec_format_type=fmt, last_sec_check_at=stamp)
+            conn.commit()
+            records = _fetch_yahoo_records_for_adr(conn, ticker, company)
+            complete, scale_ok, bad_item = _gate4_records_check(conn, ticker, records)
+            if not scale_ok:
+                result["errors"].append(f"GATE4_SCALE_REJECTED:{bad_item}")
+                _begin_immediate(conn)
+                if str(bad_item or "").startswith("SEC_INTERIM_MISMATCH"):
+                    # H4: Yahoo ขัดแย้ง SEC interim → purge แถว Yahoo ค้าง + recompute SEC ล้วน
+                    result["purged_yahoo_rows"] = _purge_yahoo_rows_for_ticker(conn, ticker)
+                    _safe_recompute_adr_metrics(conn, ticker)
+                    _supersede_stale_ttm_rows(conn, ticker)
+                _upsert_adr_sync_state(conn, ticker, last_sec_check_at=stamp)
+                conn.commit()
+                return {**result, "gate": "GATE1_6K_IMAGE_YAHOO", "updated": False,
+                        "remark": ttm_source_remark(conn, ticker),
+                        "state": _get_adr_sync_state(conn, ticker)}
+            if not complete:
+                result["errors"].append("GATE4_INCOMPLETE_12M")
+                _begin_immediate(conn)
+                _upsert_adr_sync_state(conn, ticker, last_sec_check_at=stamp)
+                conn.commit()
+                return {**result, "gate": "GATE1_6K_IMAGE_YAHOO", "updated": False,
+                        "remark": ttm_source_remark(conn, ticker),
+                        "state": _get_adr_sync_state(conn, ticker)}
+            _begin_immediate(conn)
+            stored = _store_yahoo_records(
+                conn, ticker, company, records, remark=ADR_REMARK_YAHOO,
+                source="YAHOO_Q",
+            )
+            remark = ttm_source_remark(conn, ticker)
+            _upsert_adr_sync_state(conn, ticker, last_yahoo_sync_at=stamp,
+                                   sec_format_type="6K_IMAGE", last_sec_check_at=stamp)
+            _safe_recompute_adr_metrics(conn, ticker)
+            conn.commit()
+            return {
+                **result, "gate": "GATE1_6K_IMAGE_YAHOO", "updated": stored["rows"] > 0,
+                "remark": remark, "rows": stored["rows"], "periods": stored["periods"],
+                "state": _get_adr_sync_state(conn, ticker),
+            }
+
+        # 3) Gate 2 — Metadata recency.
+        quarter_meta = None
+        try:
+            quarter_meta = fetch_latest_adr_quarter_metadata(ticker)
+        except Exception as exc:
+            result["errors"].append(f"quarter metadata: {type(exc).__name__}: {exc}"[:200])
+        today = current.date()
+        use_yahoo_only = False
+        if quarter_meta is None:
+            use_yahoo_only = True
+        else:
+            q_period = _as_date(quarter_meta.get("period_end_date"))
+            if q_period is None or (today - q_period).days > 135:
+                use_yahoo_only = True
+        if use_yahoo_only:
+            # H3: state เล็กก่อน → fetch Yahoo นอก TX → เขียนผลใน TX เดียว
+            _begin_immediate(conn)
+            _upsert_adr_sync_state(conn, ticker, last_sec_check_at=stamp)
+            conn.commit()
+            records = _fetch_yahoo_records_for_adr(conn, ticker, company)
+            complete, scale_ok, bad_item = _gate4_records_check(conn, ticker, records)
+            if not scale_ok:
+                result["errors"].append(f"GATE4_SCALE_REJECTED:{bad_item}")
+                _begin_immediate(conn)
+                if str(bad_item or "").startswith("SEC_INTERIM_MISMATCH"):
+                    # H4: Yahoo ขัดแย้ง SEC interim → purge แถว Yahoo ค้าง + recompute SEC ล้วน
+                    result["purged_yahoo_rows"] = _purge_yahoo_rows_for_ticker(conn, ticker)
+                    _safe_recompute_adr_metrics(conn, ticker)
+                    _supersede_stale_ttm_rows(conn, ticker)
+                _upsert_adr_sync_state(conn, ticker, last_sec_check_at=stamp)
+                conn.commit()
+                return {**result, "gate": "GATE2_STALE_YAHOO", "updated": False,
+                        "remark": ttm_source_remark(conn, ticker),
+                        "state": _get_adr_sync_state(conn, ticker)}
+            if not complete:
+                result["errors"].append("GATE4_INCOMPLETE_12M")
+                _begin_immediate(conn)
+                _upsert_adr_sync_state(conn, ticker, last_sec_check_at=stamp)
+                conn.commit()
+                return {**result, "gate": "GATE2_STALE_YAHOO", "updated": False,
+                        "remark": ttm_source_remark(conn, ticker),
+                        "state": _get_adr_sync_state(conn, ticker)}
+            _begin_immediate(conn)
+            stored = _store_yahoo_records(
+                conn, ticker, company, records, remark=ADR_REMARK_YAHOO,
+                source="YAHOO_Q",
+            )
+            remark = ttm_source_remark(conn, ticker)
+            _upsert_adr_sync_state(conn, ticker, last_yahoo_sync_at=stamp,
+                                   last_sec_check_at=stamp)
+            _safe_recompute_adr_metrics(conn, ticker)
+            conn.commit()
+            return {
+                **result, "gate": "GATE2_STALE_YAHOO", "updated": stored["rows"] > 0,
+                "remark": remark, "rows": stored["rows"], "periods": stored["periods"],
+                "state": _get_adr_sync_state(conn, ticker),
+            }
+        target_period = str(quarter_meta.get("period_end_date") or "")[:10]
+        remark = None
+        rows_written = 0
+        records: list[dict] = []
+        # Round 5.1 (Step 1): Hybrid Quarter Backfill — ก่อน JIT เพื่อครอบทุก path
+        # ของ Gate 3 (JIT / hybrid / fallback / complete) โดยไม่ยิง network ซ้ำ
+        _bf_rows, records = _adr_quarter_backfill(
+            conn, ticker, company, records, result
+        )
+        rows_written += _bf_rows
+
+        # JIT shortcut: if this exact interim accession already has complete
+        # core lines (Revenue, Net Income, OCF) stored from SEC, skip parsing.
+        core = _adr_core_lines()
+        existing_filing = conn.execute(
+            "SELECT filing_id FROM sec_filings WHERE ticker=? AND accession_number=?",
+            (ticker, str(quarter_meta.get("accession_number") or "")),
+        ).fetchone()
+        existing_core = _fact_items_for_period(conn, ticker, target_period)
+        if existing_filing is not None and all(
+            item in existing_core
+            and existing_core[item].get("value_usd") is not None
+            and str(existing_core[item].get("source") or "").upper() in ("SEC_6K", "SEC_10Q")
+            and int(existing_core[item].get("filing_id") or 0) == int(existing_filing[0])
+            for item in core
+        ):
+            fmt_existing = state.get("sec_format_type")
+            if not fmt_existing:
+                try:
+                    fmt_existing = classify_adr_sec_format(conn, ticker, target_period)
+                except Exception:
+                    fmt_existing = None
+            _begin_immediate(conn)
+            _upsert_adr_sync_state(
+                conn, ticker,
+                sec_format_type=fmt_existing or state.get("sec_format_type"),
+                last_sec_check_at=stamp,
+            )
+            if rows_written:
+                # Round 5.1 (Step 1): backfill เขียน quarters ที่ขาด → recompute TTM
+                _safe_recompute_adr_metrics(conn, ticker)
+                _supersede_stale_ttm_rows(conn, ticker)
+            result["gate"] = "GATE3_SEC_COMPLETE"
+            result["remark"] = ttm_source_remark(conn, ticker)
+            result["updated"] = bool(rows_written) or bool(result.get("updated"))
+            result["rows"] = rows_written
+            result["state"] = _get_adr_sync_state(conn, ticker)
+            conn.commit()
+            return result
+
+        # 4) Gate 3 — Core completeness (Pull/JIT).
+        quarter_filing = quarter_meta.get("filing")
+        extracted = None
+        try:
+            extracted = _extract_filing_facts(
+                quarter_filing, company.get("reporting_currency") or "USD",
+                local_index=1, parse=True, ticker=ticker,
+            )
+        except Exception as exc:
+            result["errors"].append(f"interim extract: {type(exc).__name__}: {exc}"[:200])
+        interim_source = (
+            "SEC_10Q" if str(quarter_meta.get("form_type") or "").upper() == "10-Q"
+            else "SEC_6K"
+        )
+        raw_facts = list(getattr(extracted, "raw_facts", []) or [])
+        filing_error = str(getattr(extracted, "error", "") or "")
+        sec_rows_written = 0
+        if raw_facts:
+            try:
+                canonical_company = CanonicalCompany(
+                    ticker=ticker,
+                    reporting_currency=company.get("reporting_currency") or "USD",
+                    security_type="ADR",
+                    adr_ratio=float(company.get("adr_ratio") or 1.0),
+                    capital_model=company.get("capital_model") or "standard",
+                    fiscal_year_end=company.get("fiscal_year_end"),
+                    accounting_standard=company.get("accounting_standard") or "IFRS",
+                )
+                fx_rates, _missing = _build_fx_rates(raw_facts)
+                canon_result = canonicalize(canonical_company, raw_facts, fx_rates)
+                # Only ingest facts at the target interim period; future/old
+                # comparatives are already covered by existing history.
+                target_facts = [
+                    f for f in canon_result.facts
+                    if f.period_end_date.isoformat() == target_period
+                ]
+                if target_facts:
+                    ff = _FilingFacts(
+                        filing=quarter_filing,
+                        accession=str(quarter_meta.get("accession_number") or ""),
+                        form_type=str(quarter_meta.get("form_type") or "6-K"),
+                        filed_date=_as_date(quarter_meta.get("filed_date")),
+                        period_end=_as_date(target_period),
+                        raw_facts=raw_facts,
+                        status="parsed",
+                    )
+                    # H3: เขียน filing + canonical + fmt state ใน TX เดียว (ไม่มี network ในนี้)
+                    _begin_immediate(conn)
+                    # upsert filing metadata first (provider-safe on temp DBs)
+                    try:
+                        filing_id = _upsert_filing(conn, ticker, ff)
+                    except Exception:
+                        filing_id = None
+                    if filing_id is not None:
+                        for fact in target_facts:
+                            row = fact.as_row()
+                            row["filing_id"] = filing_id
+                            row["source"] = interim_source
+                            row["status"] = "ACTIVE"
+                            row["remark"] = None
+                            if _upsert_canonical(conn, row):
+                                sec_rows_written += 1
+                    conn.commit()
+                fmt_detected = (
+                    "6K_HTML" if filing_error == "HTML_6K_TABLE"
+                    else ("10Q_XBRL" if not filing_error else None)
+                )
+                if fmt_detected:
+                    _begin_immediate(conn)
+                    _upsert_adr_sync_state(conn, ticker, sec_format_type=fmt_detected)
+                    conn.commit()
+            except Exception as exc:
+                result["errors"].append(f"interim canonical: {type(exc).__name__}: {exc}"[:200])
+                # H3: อย่าทิ้ง TX ที่เขียนค้างครึ่งทาง
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+        elif "HTML tables failed validation" in filing_error or (
+            getattr(extracted, "status", "") in ("skipped", "failed")
+            and "HTML" in filing_error
+        ):
+            _begin_immediate(conn)
+            _upsert_adr_sync_state(conn, ticker, sec_format_type="6K_IMAGE")
+            conn.commit()
+
+        present = _fact_items_for_period(conn, ticker, target_period)
+        core = _adr_core_lines()
+        present_core = {item for item in core if item in present and present[item].get("value_usd") is not None}
+        missing_core = core - present_core
+        remark = None
+        rows_written = 0
+        if not missing_core:
+            result["gate"] = "GATE3_SEC_COMPLETE"
+            remark = ttm_source_remark(conn, ticker)
+        elif len(missing_core) == 1 and missing_core == {"ocf"}:
+            # Partial patching: Revenue/NI from SEC 6-K, OCF only from Yahoo.
+            records = records or _fetch_yahoo_records_for_adr(conn, ticker, company)
+            target_records = [r for r in records if r["period_end"].isoformat() == target_period]
+            if target_records:
+                scale_ok, bad_item = _gate4_candidate_scale_ok(conn, ticker, target_records[0])
+                result["gate4_12m"] = gate4_twelve_month_complete(_records_periods(records))
+                if not scale_ok:
+                    result["errors"].append(f"GATE4_SCALE_REJECTED:{bad_item}")
+                else:
+                    # H3: network (fetch) อยู่นอก TX แล้ว — เปิด TX เฉพาะตอนเขียน
+                    _begin_immediate(conn)
+                    stored = _store_yahoo_records(
+                        conn, ticker, company, target_records, items=("ocf",),
+                        remark=ADR_REMARK_HYBRID, source="YAHOO_Q",
+                    )
+                    rows_written = stored["rows"]
+                    if rows_written:
+                        _mark_hybrid_remark(conn, ticker, target_period, ADR_REMARK_HYBRID)
+                    conn.commit()
+            remark = ADR_REMARK_HYBRID if rows_written else None
+            result["gate"] = "GATE3_SEC_6K_PLUS_YAHOO_OCF"
+        else:
+            # Missing >1 core line: store Yahoo quarterly/semiannual series
+            # through the same _store_yahoo_records path as Gate 1/2.
+            records = records or _fetch_yahoo_records_for_adr(conn, ticker, company)
+            if records:
+                complete, scale_ok, bad_item = _gate4_records_check(conn, ticker, records)
+                result["gate4_12m"] = complete
+                if not scale_ok:
+                    result["errors"].append(f"GATE4_SCALE_REJECTED:{bad_item}")
+                elif not complete:
+                    result["errors"].append("GATE4_INCOMPLETE_12M")
+                else:
+                    # H3: network (fetch) อยู่นอก TX แล้ว — เปิด TX เฉพาะตอนเขียน
+                    _begin_immediate(conn)
+                    stored = _store_yahoo_records(
+                        conn, ticker, company, records, remark=ADR_REMARK_YAHOO,
+                        source="YAHOO_Q",
+                    )
+                    rows_written = stored["rows"]
+                    result["periods"] = stored["periods"]
+                    remark = ADR_REMARK_YAHOO if rows_written else None
+                    conn.commit()
+            result["gate"] = "GATE3_YAHOO_FALLBACK"
+        # H3: เขียน state สุดท้าย + recompute metrics ใน TX เดียว
+        _begin_immediate(conn)
+        _upsert_adr_sync_state(conn, ticker, last_sec_check_at=stamp,
+                               last_yahoo_sync_at=stamp if rows_written else state.get("last_yahoo_sync_at"))
+        if rows_written or sec_rows_written:
+            _safe_recompute_adr_metrics(conn, ticker)
+            # Round 5.1: TTM เหลือ ACTIVE แถวเดียวต่อ metric (วิธีล่าสุดชนะ)
+            _supersede_stale_ttm_rows(conn, ticker)
+        remark = ttm_source_remark(conn, ticker) or remark
+        result["remark"] = remark
+        result["rows"] = rows_written
+        result["sec_rows"] = sec_rows_written
+        result["updated"] = bool(rows_written or sec_rows_written) or bool(result.get("updated"))
+        result["state"] = _get_adr_sync_state(conn, ticker)
+        conn.commit()
+        return result
+    except Exception as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return {**result, "ok": False, "errors": [*result["errors"], f"{type(exc).__name__}: {exc}"[:300]]}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def auto_sync_adr(
+    ticker: str,
+    *,
+    force: bool = False,
+    now: datetime | None = None,
+    db_path=None,
+) -> dict:
+    """Run the 4-Gate ADR sync, then persist concise fallback reasons."""
+    result = _auto_sync_adr_impl(
+        ticker, force=force, now=now, db_path=db_path
+    )
+    try:
+        if (
+            isinstance(result, dict)
+            and result.get("ok")
+            and (not result.get("skipped") or result.get("errors"))
+        ):
+            apply_adr_fallback_reasons(
+                None, ticker,
+                gate_errors=result.get("errors") or [],
+                db_path=db_path,
+            )
+    except Exception:
+        pass
+    return result
+
+
+def _fetch_yahoo_records_for_adr(
+    conn: sqlite3.Connection, ticker: str, company: dict
+) -> list[dict]:
+    args = (
+        ticker,
+        company.get("reporting_currency") or "USD",
+        float(company.get("adr_ratio") or 1.0),
+        _adr_shares_for_yahoo(conn, ticker, company),
+    )
+    try:
+        return fetch_yahoo_quarterly_records(
+            *args, conn=conn, company=company
+        )
+    except TypeError as exc:
+        message = str(exc)
+        if "conn" in message or "company" in message:
+            return fetch_yahoo_quarterly_records(*args)
+        raise
+
+
+def _adr_share_base_candidate(
+    conn: sqlite3.Connection, ticker: str, company: dict
+) -> tuple[float | None, str | None]:
+    """Return the primary EPS share base plus its source tag.
+
+    Yahoo market_daily sharesOutstanding is an ADS/ADR count already — never
+    divide by adr_ratio again. SEC 20-F/40-F ordinary share counts are
+    converted once via ADR_Shares = Ordinary_Shares / adr_ratio.
+    """
+    row = conn.execute(
+        "SELECT shares_outstanding FROM market_daily WHERE ticker=?"
+        " AND shares_outstanding IS NOT NULL ORDER BY price_date DESC LIMIT 1",
+        (ticker,),
+    ).fetchone()
+    if row is not None and row[0]:
+        return float(row[0]), "yahoo_ads"
+    row = conn.execute(
+        "SELECT value_usd FROM canonical_financials WHERE ticker=?"
+        " AND statement_type='BS' AND line_item IN ('shares_outstanding','ordinary_shares_number')"
+        " AND period_type='I' AND value_usd IS NOT NULL ORDER BY period_end_date DESC LIMIT 1",
+        (ticker,),
+    ).fetchone()
+    if row is not None and row[0]:
+        ratio = float(company.get("adr_ratio") or 1.0)
+        ordinary = float(row[0])
+        shares = ordinary / ratio if ratio > 0 else ordinary
+        return shares, "sec_ordinary_shares_div_adr_ratio"
+    # Fallback to SEC weighted-average ordinary shares (20-F/40-F IS).
+    row = conn.execute(
+        "SELECT value_usd FROM canonical_financials WHERE ticker=?"
+        " AND statement_type='IS' AND line_item IN ('shares_diluted_wa','shares_basic_wa')"
+        " AND period_type='Y' AND value_usd IS NOT NULL"
+        " ORDER BY period_end_date DESC, CASE line_item WHEN 'shares_diluted_wa' THEN 0 ELSE 1 END"
+        " LIMIT 1",
+        (ticker,),
+    ).fetchone()
+    if row is not None and row[0]:
+        ratio = float(company.get("adr_ratio") or 1.0)
+        ordinary = float(row[0])
+        shares = ordinary / ratio if ratio > 0 else ordinary
+        return shares, "sec_ordinary_shares_div_adr_ratio"
+    return None, None
+
+
+def resolve_adr_eps_share_base(
+    conn: sqlite3.Connection | None,
+    ticker: str,
+    company: dict,
+    info: dict | None = None,
+    *,
+    primary_shares: float | None = None,
+    primary_source: str | None = None,
+) -> dict:
+    """Resolve EPS share base with source tags + market-cap sanity gate.
+
+    Sanity band 0.5x–2.0x: Implied Market Cap = ADR_Shares × Latest_ADR_Price
+    compared with Yahoo marketCap. Within band -> keep the primary number
+    unchanged. Outside band -> switch to Yahoo sharesOutstanding (ADS count,
+    never ratio-adjusted). Missing primary -> Yahoo ADS base.
+    """
+    info = info or {}
+    primary = primary_shares
+    source = primary_source
+    if conn is not None and (primary is None or source is None):
+        candidate, candidate_source = _adr_share_base_candidate(conn, ticker, company)
+        if candidate is not None and candidate > 0:
+            primary, source = candidate, candidate_source
+    if primary is None or primary <= 0:
+        yahoo_ads = _num(info.get("sharesOutstanding"))
+        if yahoo_ads and yahoo_ads > 0:
+            return {
+                "shares": float(yahoo_ads), "source": "yahoo_ads",
+                "switched": False, "sanity_ratio": None,
+                "primary_shares": None, "primary_source": None,
+            }
+        implied = _num(info.get("impliedSharesOutstanding"))
+        if implied and implied > 0:
+            return {
+                "shares": float(implied), "source": "yahoo_ads_implied",
+                "switched": False, "sanity_ratio": None,
+                "primary_shares": None, "primary_source": None,
+            }
+        return {"shares": None, "source": None, "switched": False,
+                "sanity_ratio": None, "primary_shares": None, "primary_source": None}
+
+    price = _num(
+        info.get("currentPrice")
+        or info.get("regularMarketPrice")
+        or info.get("previousClose")
+    )
+    market_cap = _num(info.get("marketCap"))
+    if conn is not None and (price is None or market_cap is None):
+        try:
+            row = conn.execute(
+                "SELECT close_price_usd, market_cap_usd, shares_outstanding"
+                " FROM market_daily WHERE ticker=? ORDER BY price_date DESC LIMIT 1",
+                (ticker.upper(),),
+            ).fetchone()
+        except Exception:
+            row = None
+        if row is not None:
+            if price is None:
+                price = _num(row[0])
+            if market_cap is None:
+                market_cap = _num(row[1])
+    if price is None or price <= 0 or market_cap is None or market_cap <= 0:
+        return {
+            "shares": float(primary), "source": source or "primary_share_base",
+            "switched": False, "sanity_ratio": None,
+            "primary_shares": float(primary), "primary_source": source,
+        }
+    sanity_ratio = (float(primary) * price) / market_cap
+    if 0.5 <= sanity_ratio <= 2.0:
+        return {
+            "shares": float(primary), "source": source or "primary_share_base",
+            "switched": False, "sanity_ratio": sanity_ratio,
+            "primary_shares": float(primary), "primary_source": source,
+        }
+    yahoo_ads = _num(info.get("sharesOutstanding"))
+    if yahoo_ads and yahoo_ads > 0:
+        return {
+            "shares": float(yahoo_ads), "source": "yahoo_ads", "switched": True,
+            "sanity_ratio": sanity_ratio, "primary_shares": float(primary),
+            "primary_source": source,
+        }
+    implied = _num(info.get("impliedSharesOutstanding"))
+    if implied and implied > 0:
+        return {
+            "shares": float(implied), "source": "yahoo_ads_implied", "switched": True,
+            "sanity_ratio": sanity_ratio, "primary_shares": float(primary),
+            "primary_source": source,
+        }
+    return {
+        "shares": float(primary), "source": source or "primary_share_base",
+        "switched": False, "sanity_ratio": sanity_ratio,
+        "primary_shares": float(primary), "primary_source": source,
+    }
+
+
+def _adr_shares_for_yahoo(conn: sqlite3.Connection, ticker: str, company: dict) -> float | None:
+    shares, _source = _adr_share_base_candidate(conn, ticker, company)
+    return shares
 
 
 def run_pipeline_1(tickers: Sequence[str], force_refresh: bool = False) -> list[dict]:
