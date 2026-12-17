@@ -38,16 +38,6 @@ DEBT_LABELS = {"cash_and_equivalents": "cash",
                "short_term_debt": "short_debt",
                "long_term_debt": "long_debt"}
 
-# Debt-free ที่พิสูจน์จาก XBRL แล้ว (audit 2026-12-17 — ไล่ทุก BalanceSheet
-# concept ใน filing งวดที่ระบุ ไม่พบ debt concept เลย): ค่า = งวด BS ล่าสุด
-# ที่ยืนยัน หากมีงบใหม่กว่างวดนี้ หรือมีแถวหนี้ใหม่กว่าโผล่ → กลับไปเตือน
-# ปกติ (เช็ก tag) อัตโนมัติ
-DEBT_FREE_VERIFIED = {
-    "QUBT": "2026-09-30",   # 10-Q 2026-09-30 (filed 2026-11-09): 32 BS concepts ไม่มีหนี้
-    "PLTR": "2026-09-30",   # 10-Q 2026-09-30 (filed 2026-11-03): 26 BS concepts ไม่มีหนี้
-    "ACLS": "2026-09-30",   # 10-Q 2026-09-30: ไม่มี borrowings (มีแต่ AFS investments)
-}
-
 
 def _d(x) -> datetime.date | None:
     if x is None:
@@ -157,6 +147,23 @@ def _has_statement(conn, ticker, stmt) -> bool:
     return bool(row)
 
 
+def _latest_row_flags(conn, ticker, line_item) -> tuple[list[str], str | None]:
+    """quality_flags (parsed) + period ของแถวล่าสุด — สำหรับ R5.4 explicit zero."""
+    row = conn.execute(
+        "SELECT quality_flags, period_end_date FROM canonical_financials"
+        " WHERE ticker=? AND statement_type='BS' AND line_item=?"
+        " AND period_type='I' AND value_usd IS NOT NULL"
+        " ORDER BY period_end_date DESC LIMIT 1",
+        (ticker.upper(), line_item)).fetchone()
+    if row is None:
+        return [], None
+    try:
+        flags = json.loads(str(row["quality_flags"] or "[]") or "[]")
+    except Exception:
+        flags = []
+    return list(flags), row["period_end_date"]
+
+
 def data_health_rows(db_path: str = "data/stock_analysis.db") -> list[dict]:
     """Snapshot ต่อ ticker — read-only; เรียกได้จาก UI และ tests."""
     conn = _open_ro(db_path)
@@ -177,10 +184,48 @@ def data_health_rows(db_path: str = "data/stock_analysis.db") -> list[dict]:
             # องค์ประกอบ BS ที่ค้าง/หาย (>365 วันเทียบ bs_anchor)
             stale_parts: list[str] = []
             debt_max = None
+            side_zero_flags: dict[str, list[str]] = {}
+            debt_zero_flags: list[str] = []
+            debt_zero_period = None
+            debt_competition: list[str] = []
+            debt_additive: list[str] = []
             for item in DEBT_ITEMS:
                 d, _ = _max_period(conn, tk, "BS", "I", item)
-                if item in ("short_term_debt", "long_term_debt") and d is not None:
-                    debt_max = d if debt_max is None else max(debt_max, d)
+                if item in ("short_term_debt", "long_term_debt"):
+                    if d is not None:
+                        debt_max = d if debt_max is None else max(debt_max, d)
+                    _flags, _period = _latest_row_flags(conn, tk, item)
+                    side_zero_flags[item] = list(_flags)
+                    for _f in _flags:
+                        if _f not in debt_zero_flags:
+                            debt_zero_flags.append(_f)
+                        if _f.startswith("DEBT_TAG_COMPETITION:"):
+                            try:
+                                _tag, _val = _f.split(":", 2)[1], _f.rsplit(":", 1)[1]
+                                _m = float(str(_val).replace(",", "")) / 1e6
+                                debt_competition.append(
+                                    f"{_tag} ${_m:,.1f}M ({DEBT_LABELS[item]})")
+                            except Exception:
+                                debt_competition.append(_f)
+                        if _f == "DEBT_ADDITIVE":
+                            # R5.4-DBA: หนี้รวมจากหลาย tag (sibling additive) —
+                            # ข้อมูล ไม่ใช่ error; แสดง source_tag ที่รวม
+                            _ar = conn.execute(
+                                "SELECT source_tag FROM canonical_financials"
+                                " WHERE ticker=? AND line_item=? AND statement_type='BS'"
+                                " AND period_type='I'"
+                                " AND quality_flags LIKE '%DEBT_ADDITIVE%'"
+                                " AND source_tag IS NOT NULL"
+                                " ORDER BY period_end_date DESC LIMIT 1",
+                                (tk, item),
+                            ).fetchone()
+                            _st = _ar[0] if _ar else item
+                            debt_additive.append(f"{DEBT_LABELS[item]} = {_st}")
+                    if _period is not None and "NO_DEBT_CONCEPT_IN_BS" in _flags:
+                        debt_zero_period = (
+                            _period if debt_zero_period is None
+                            else max(debt_zero_period, _period)
+                        )
                 label = DEBT_LABELS[item]
                 if d is None:
                     stale_parts.append(f"{label}=NONE")
@@ -231,6 +276,11 @@ def data_health_rows(db_path: str = "data/stock_analysis.db") -> list[dict]:
                 "source": _source_label(conn, tk, bs_anchor),
                 "stale_parts": stale_parts,
                 "debt_max": debt_max.isoformat() if debt_max else None,
+                "debt_zero_flags": debt_zero_flags,
+                "side_zero_flags": side_zero_flags,
+                "debt_zero_period": debt_zero_period,
+                "debt_competition": debt_competition,
+                "debt_additive": debt_additive,
                 "ttm_method": metrics["ttm_method"],
                 "ttm_status": metrics["ttm_status"],
                 "fallback": metrics["fallback"],
@@ -245,6 +295,17 @@ def data_health_rows(db_path: str = "data/stock_analysis.db") -> list[dict]:
                 "capital_model": capital_model,
             }
             row["category"], row["note"], row["recommend"] = _categorize(row, today)
+            if row.get("debt_competition"):
+                row["note"] = (
+                    (row["note"] + "; " if row["note"] else "")
+                    + "single-winner debt: " + ", ".join(row["debt_competition"])
+                )
+            if row.get("debt_additive"):
+                row["note"] = (
+                    (row["note"] + "; " if row["note"] else "")
+                    + "หนี้รวมหลายบรรทัด (DEBT_ADDITIVE): "
+                    + ", ".join(row["debt_additive"])
+                )
             rows.append(row)
         return rows
     finally:
@@ -300,19 +361,21 @@ def _categorize(row: dict, today: datetime.date) -> tuple[str, str, str]:
                 "TTM = HALVES (รายครึ่งปี — SEC ล้วน ตาม design)",
                 "—")
 
-    # 4b) Debt-free ที่พิสูจน์ XBRL แล้ว (DEBT_FREE_VERIFIED ผูกงวด)
-    verified_until = DEBT_FREE_VERIFIED.get(row["ticker"])
-    if verified_until:
-        vd = _d(verified_until)
-        bs_d = _d(row["bs"])
-        debt_max = _d(row["debt_max"])
-        debt_ok = debt_max is None or (vd is not None and debt_max < vd)
-        bs_ok = bs_d is not None and vd is not None and bs_d <= vd
-        still_verified = debt_ok and bs_ok
-        if still_verified:
-            return (CATEGORY_DESIGN,
-                    f"debt-free ยืนยันจาก XBRL ณ งวด {verified_until} (audit 2026-12-17)",
+    # 4b) R5.4 — explicit zero: แถว 0 สด + flag NO_DEBT_CONCEPT_IN_BS
+    # (แทน DEBT_FREE_VERIFIED dict เดิม — อ่าน flag จาก canonical โดยตรง;
+    # ต้องเป็น zero ทั้งสองฝั่งจึงนับว่า debt-free — ฝั่งเดียวไม่พอ)
+    side_flags = dict(row.get("side_zero_flags") or {})
+    short_zero = "NO_DEBT_CONCEPT_IN_BS" in list(side_flags.get("short_term_debt") or [])
+    long_zero = "NO_DEBT_CONCEPT_IN_BS" in list(side_flags.get("long_term_debt") or [])
+    if short_zero and long_zero:
+        _zp = row.get("debt_zero_period") or "—"
+        if "CROSS_CHECK_WARNING" in list(row.get("debt_zero_flags") or []):
+            return (CATEGORY_TAG,
+                    f"หนี้ $0 แต่ residual หนี้สินไม่รู้จักเกินเกณฑ์ (งวด {_zp}) — ควรตรวจสอบ",
                     "—")
+        return (CATEGORY_DESIGN,
+                f"หนี้ $0 (ไม่มีหนี้จริง — ยืนยันจาก XBRL งวด {_zp})",
+                "—")
 
     # 5) องค์ประกอบ BS ค้าง/หาย ที่ยังไม่ถูก mitigate → tag mapping
     if stale:

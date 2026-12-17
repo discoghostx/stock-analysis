@@ -594,6 +594,10 @@ class RawFact:
     # Lower is better: 0 = primary statement fact, 1 = fallback-statement fact
     # (e.g. StatementOfEquity SBC) used only when no primary fact exists.
     source_preference: int = 0
+    # R5.4-fix: single-winner debt competition — แถวผู้ชนะบันทึก tag หนี้รองที่แพ้
+    # mapping (DEBT_TAG_COMPETITION:tag:value) + ข้อความอธิบาย (ไม่บวกซ้ำ)
+    quality_flags: tuple = ()
+    notes: str = ""
 
 
 @dataclass(frozen=True)
@@ -995,7 +999,7 @@ def _prepare(company: Company, raw: RawFact) -> _Prepared:
         )
         return _Prepared(
             raw, "I", fiscal_year, fiscal_period, None, unit_basis,
-            tuple(dict.fromkeys(flags + list(extra))),
+            tuple(dict.fromkeys(flags + list(extra) + list(getattr(raw, "quality_flags", ())))),
         )
 
     start = raw.period_start_date
@@ -1018,7 +1022,7 @@ def _prepare(company: Company, raw: RawFact) -> _Prepared:
     )
     return _Prepared(
         raw, period_type, fiscal_year, fiscal_period, duration, unit_basis,
-        tuple(dict.fromkeys(flags + list(extra))),
+        tuple(dict.fromkeys(flags + list(extra) + list(getattr(raw, "quality_flags", ())))),
     )
 
 
@@ -1180,7 +1184,7 @@ def _row(
         source_taxonomy=prepared.raw.source_taxonomy or None,
         source_tag=prepared.raw.source_tag or None,
         quality_flags=all_flags,
-        notes=None,
+        notes=prepared.raw.notes or None,
         accounting_standard=company.accounting_standard,
         filed_date=prepared.raw.filed_date,
         source=_provenance_source_for_form(prepared.raw.form_type),

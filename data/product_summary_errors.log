@@ -1,1 +1,0 @@
-{"timestamp": "2026-12-17T05:40:44.813116+00:00", "ticker": "SPCX", "stage": "filing_fetch", "reason": "ไม่พบรายงานประจำปี (10-K / 20-F) สำหรับ SPCX", "exception": "FilingTextError: ไม่พบรายงานประจำปี (10-K / 20-F) สำหรับ SPCX", "accession_number": ""}

@@ -266,6 +266,8 @@ class StockValuation:
     dcf_verdict: str | None = None
     roiic_3y_pct: float | None = None
     roiic_5y_pct: float | None = None
+    roiic_3y_flag: str | None = None
+    roiic_5y_flag: str | None = None
     real_fcf_ttm: float | None = None
     sbc_ttm: float | None = None
     fcf_ttm_raw: float | None = None
@@ -1146,7 +1148,8 @@ def _normalized_adjusted_fcff(conn, ticker: str, tax: dict, years: int = 3) -> d
 
 def _latest_bs_meta(conn, ticker: str, line_item: str, offset: int = 0) -> dict | None:
     row = conn.execute(
-        "SELECT value_usd, source_tag, source_taxonomy, fx_to_usd, period_end_date"
+        "SELECT value_usd, source_tag, source_taxonomy, fx_to_usd, period_end_date,"
+        " quality_flags"
         " FROM canonical_financials WHERE ticker=? AND statement_type='BS'"
         " AND line_item=? AND period_type='I' AND value_usd IS NOT NULL"
         " ORDER BY period_end_date DESC LIMIT 1 OFFSET ?",
@@ -1160,6 +1163,7 @@ def _latest_bs_meta(conn, ticker: str, line_item: str, offset: int = 0) -> dict 
         "source_taxonomy": row["source_taxonomy"] if "source_taxonomy" in row.keys() else None,
         "fx_to_usd": _f(row["fx_to_usd"]),
         "period_end_date": row["period_end_date"],
+        "quality_flags": row["quality_flags"] if "quality_flags" in row.keys() else None,
     }
 
 
@@ -1308,23 +1312,37 @@ def _wacc_bundle(conn, ticker: str, valuation, tax: dict) -> dict:
     flags: list[str] = []
     if cash_fb_flag:
         flags.append(cash_fb_flag)
-    # Round 5.1 (Step 4): staleness ขององค์ประกอบงบดุลเทียบงบดุลล่าสุด (>365 วัน)
+    # Round 5.1 (Step 4) + R5.4: staleness ขององค์ประกอบงบดุลเทียบงบดุลล่าสุด
+    # (>365 วัน) — R5.4 ยกระดับจาก "แค่เตือน" เป็น "ตัดออกจาก D" (ไม่ยำข้ามปี)
     _bs_metas = [m for m in (short_current, long_current, cash_current) if m]
-    _bs_dates = [
-        _ar_as_date(m["period_end_date"]) for m in _bs_metas
-        if _ar_as_date(m["period_end_date"]) is not None
-    ]
-    if _bs_dates:
-        _latest_bs_d = max(_bs_dates)
-        if (cash_current and _ar_as_date(cash_current["period_end_date"])
-                and (_latest_bs_d - _ar_as_date(cash_current["period_end_date"])).days > 365):
-            flags.append("STALE_CASH_COMPONENT")
-        if any(
-            m and _ar_as_date(m["period_end_date"])
-            and (_latest_bs_d - _ar_as_date(m["period_end_date"])).days > 365
-            for m in (short_current, long_current)
-        ):
-            flags.append("STALE_DEBT_COMPONENT")
+    _bs_dates: list[date] = []
+    for m in _bs_metas:
+        d = _ar_as_date(m["period_end_date"])
+        if d is not None:
+            _bs_dates.append(d)
+    _latest_bs_d = max(_bs_dates) if _bs_dates else None
+    stale_short = False
+    stale_long = False
+    stale_finance = False
+    if _latest_bs_d is not None:
+        if cash_current:
+            _cash_d = _ar_as_date(cash_current["period_end_date"])
+            if _cash_d is not None and (_latest_bs_d - _cash_d).days > 365:
+                flags.append("STALE_CASH_COMPONENT")
+        for _m, _stale_key in ((short_current, "short"), (long_current, "long")):
+            if _m:
+                _m_d = _ar_as_date(_m["period_end_date"])
+                if _m_d is not None and (_latest_bs_d - _m_d).days > 365:
+                    if "STALE_DEBT_COMPONENT" not in flags:
+                        flags.append("STALE_DEBT_COMPONENT")
+                    if _stale_key == "short":
+                        stale_short = True
+                    else:
+                        stale_long = True
+        if finance_current:
+            _f_d = _ar_as_date(finance_current["period_end_date"])
+            if _f_d is not None and (_latest_bs_d - _f_d).days > 365:
+                stale_finance = True
     if short_current is None and long_current is None:
         debt_current = None
         flags.extend(["debt_missing", "DEBT_COMPONENTS_MISSING"])
@@ -1336,10 +1354,15 @@ def _wacc_bundle(conn, ticker: str, valuation, tax: dict) -> dict:
             else "long_term_debt_missing"
         )
     else:
-        debt_current = float(short_current.get("value_usd") or 0.0)
-        debt_current += float(long_current.get("value_usd") or 0.0)
+        # R5.4: องค์ประกอบค้าง >365 วันถูกตัดออก (เทียบเท่า 0) ไม่ลากข้ามปี
+        debt_current = 0.0
+        if not stale_short:
+            debt_current += float(short_current.get("value_usd") or 0.0)
+        if not stale_long:
+            debt_current += float(long_current.get("value_usd") or 0.0)
         lease_current, lease_policy = _lease_debt_amount(company, finance_current, long_current)
-        debt_current += lease_current
+        if not stale_finance:
+            debt_current += lease_current
         flags.append(lease_policy)
     cash = cash_current.get("value_usd") if cash_current else None
     if cash is None:
@@ -3387,7 +3410,28 @@ def _latest_macro(conn, series_code: str) -> float | None:
     return _f(row[0]) if row else None
 
 
+def _net_debt_period_mismatch(
+    short_meta: dict | None, long_meta: dict | None, cash_meta: dict | None,
+) -> bool:
+    """R5.4 — กันยำข้ามปี: องค์ประกอบ Net Debt ต้องห่างกันไม่เกิน 365 วัน.
+
+    ใช้ effective cash meta (รวม bank CF ending-cash fallback) — แถว canonical
+    ที่ค้างจะไม่ถูกนับเพราะ fallback ให้งวดสดตรง BS แล้ว.
+    """
+    dates: list[date] = []
+    for m in (short_meta, long_meta, cash_meta):
+        if m:
+            d = _ar_as_date(m["period_end_date"])
+            if d is not None:
+                dates.append(d)
+    if len(dates) < 2:
+        return False
+    return (max(dates) - min(dates)).days > 365
+
+
 def _net_debt(conn, ticker: str) -> tuple[float | None, str | None]:
+    short_meta = _latest_bs_meta(conn, ticker, "short_term_debt")
+    long_meta = _latest_bs_meta(conn, ticker, "long_term_debt")
     short_debt = _latest_bs(conn, ticker, "short_term_debt")
     long_debt = _latest_bs(conn, ticker, "long_term_debt")
     cash_meta, cash_flag = _net_debt_cash_meta(conn, ticker, _company(conn, ticker))
@@ -3397,6 +3441,9 @@ def _net_debt(conn, ticker: str) -> tuple[float | None, str | None]:
         return None, (debt_flags[0] if debt_flags else "DEBT_MISSING")
     if cash is None:
         return None, "CASH_MISSING"
+    # R5.4 — same-period rule: องค์ประกอบห่างกัน >365 วัน → N/A ไม่ยำข้ามปี
+    if _net_debt_period_mismatch(short_meta, long_meta, cash_meta):
+        return None, "DEBT_PERIOD_MISMATCH"
     return total_debt - cash, (cash_flag or None)
 
 
@@ -4016,17 +4063,42 @@ def _cagr_from_series(series: dict[int, float], years: int) -> float | None:
     return (end / start) ** (1.0 / years) - 1.0
 
 
-def compute_roiic(nopat_end: float | None, nopat_start: float | None,
-                  invested_end: float | None, invested_start: float | None) -> float | None:
-    if any(value is None for value in (nopat_end, nopat_start, invested_end, invested_start)):
+def _roiic_guard_reason(invested_start: float | None,
+                        invested_end: float | None) -> str | None:
+    """เหตุผลที่ ROIIC ต้องเป็น None — guard ค่า ΔIC เล็ก/ฐานไม่ปกติ.
+
+    - ic_start <= 0 → ROIIC_NONPOSITIVE_IC_START (ฐานลงทุนติดลบ/ศูนย์)
+    - |ΔIC| < 5% ของ |IC_start| → ROIIC_DELTA_IC_TOO_SMALL
+      (การหารด้วย ΔIC เล็ก ๆ ให้ค่าไม่มีความหมาย เช่น PM 569%, AAPL 522%)
+    - ΔIC <= 0 → None (guard เดิม ไม่มี flag — ไม่เปลี่ยนพฤติกรรมเก่า)
+    """
+    if invested_start is None or invested_end is None:
         return None
+    if invested_start <= 0:
+        return "ROIIC_NONPOSITIVE_IC_START"
     delta_ic = invested_end - invested_start
     if delta_ic <= 0:
+        return None
+    if abs(delta_ic) < 0.05 * abs(invested_start):
+        return "ROIIC_DELTA_IC_TOO_SMALL"
+    return None
+
+
+def compute_roiic(nopat_end: float | None, nopat_start: float | None,
+                  invested_end: float | None, invested_start: float | None) -> float | None:
+    if (nopat_end is None or nopat_start is None
+            or invested_end is None or invested_start is None):
+        return None
+    if _roiic_guard_reason(invested_start, invested_end):
+        return None
+    delta_ic = invested_end - invested_start
+    if delta_ic <= 0:  # guard เดิม (silent — ไม่เปลี่ยนพฤติกรรมเก่า)
         return None
     return (nopat_end - nopat_start) / delta_ic * 100.0
 
 
-def _roiic_values(annual: dict[int, dict[str, float]]) -> tuple[float | None, float | None]:
+def _roiic_values(annual: dict[int, dict[str, float]]) -> tuple[float | None, float | None,
+                                                               str | None, str | None]:
     def nopat(year):
         values = annual.get(year, {})
         op = values.get("operating_income")
@@ -4047,10 +4119,10 @@ def _roiic_values(annual: dict[int, dict[str, float]]) -> tuple[float | None, fl
         return short + long + equity - cash
 
     if not annual:
-        return None, None
+        return None, None, None, None
     results = []
     for n in (3, 5):
-        result = None
+        found = (None, None)
         for latest in sorted(annual, reverse=True):
             start = latest - n
             if start not in annual:
@@ -4059,10 +4131,15 @@ def _roiic_values(annual: dict[int, dict[str, float]]) -> tuple[float | None, fl
             latest_ic, start_ic = invested(latest), invested(start)
             if None in (latest_nopat, start_nopat, latest_ic, start_ic):
                 continue
-            result = compute_roiic(latest_nopat, start_nopat, latest_ic, start_ic)
+            reason = _roiic_guard_reason(start_ic, latest_ic)
+            if reason is None:
+                found = (compute_roiic(latest_nopat, start_nopat,
+                                       latest_ic, start_ic), None)
+            else:
+                found = (None, reason)
             break
-        results.append(result)
-    return results[0], results[1]
+        results.append(found)
+    return results[0][0], results[1][0], results[0][1], results[1][1]
 
 
 def _ccc_values(annual: dict[int, dict[str, float]],
@@ -7039,6 +7116,29 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
     if short_meta and str(short_meta.get("source_tag") or "") == "OtherShortTermBorrowings":
         if "REPO_EXCLUDED_FROM_SHORT_TERM_DEBT" not in debt_component_flags:
             debt_component_flags.append("REPO_EXCLUDED_FROM_SHORT_TERM_DEBT")
+    # R5.4 — flags จาก explicit zero (NO_DEBT_CONCEPT_IN_BS / CROSS_CHECK_WARNING)
+    # และ same-period block (DEBT_PERIOD_MISMATCH)
+    short_qflags: list[str] = []
+    long_qflags: list[str] = []
+    for _m, _holder in ((short_meta, short_qflags), (long_meta, long_qflags)):
+        if not _m:
+            continue
+        try:
+            _holder.extend(json.loads(str(_m.get("quality_flags") or "[]") or "[]"))
+        except Exception:
+            pass
+    # NO_DEBT_CONCEPT_IN_BS ขึ้นเฉพาะเมื่อ zero ทั้งสองฝั่ง (ฝั่งเดียวไม่พอ —
+    # เช่น CRSP short=0 แต่ long มีหนี้จริง)
+    if ("NO_DEBT_CONCEPT_IN_BS" in short_qflags
+            and "NO_DEBT_CONCEPT_IN_BS" in long_qflags
+            and "NO_DEBT_CONCEPT_IN_BS" not in debt_component_flags):
+        debt_component_flags.append("NO_DEBT_CONCEPT_IN_BS")
+    for _qf in ("CROSS_CHECK_WARNING",):
+        if _qf in short_qflags + long_qflags and _qf not in debt_component_flags:
+            debt_component_flags.append(_qf)
+    if _net_debt_period_mismatch(short_meta, long_meta, cash_meta_fb):
+        if "DEBT_PERIOD_MISMATCH" not in debt_component_flags:
+            debt_component_flags.append("DEBT_PERIOD_MISMATCH")
     if debt_component_flags:
         notes["total_debt"] = ",".join(debt_component_flags)
 
@@ -7508,7 +7608,7 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
     primary_mos = margin_of_safety(primary_intrinsic, price)
     primary_verdict = classify_mos_verdict(primary_mos)
 
-    roiic_3y_pct, roiic_5y_pct = _roiic_values(annual)
+    roiic_3y_pct, roiic_5y_pct, roiic_3y_flag, roiic_5y_flag = _roiic_values(annual)
     dso_days, dio_days, dpo_days, ccc_days = _ccc_values(annual, model)
     ffo_series: dict[int, float] = {}
     for year, values in annual.items():
@@ -7657,6 +7757,8 @@ def _value_stock(conn, ticker: str, params: ValuationParams) -> StockValuation:
         dcf_verdict=dcf_verdict,
         roiic_3y_pct=roiic_3y_pct,
         roiic_5y_pct=roiic_5y_pct,
+        roiic_3y_flag=roiic_3y_flag,
+        roiic_5y_flag=roiic_5y_flag,
         real_fcf_ttm=real_fcf_ttm,
         sbc_ttm=sbc_ttm,
         sbc_pct_revenue=sbc_pct_revenue,

@@ -317,6 +317,56 @@ _RPO_TAG_RANK = {tag: rank for rank, tag in enumerate(RPO_CONCEPT_TAGS)}
 _BACKLOG_TAG_RANK = {tag: rank for rank, tag in enumerate(BACKLOG_CONCEPT_TAGS)}
 RPO_BACKLOG_LINE_ITEMS = frozenset({"rpo", "backlog"})
 
+# R5.4-fix: single-winner debt competition — ตรวจเฉพาะสองรายการนี้
+_DEBT_COMPETITION_ITEMS = frozenset({"short_term_debt", "long_term_debt"})
+
+# R5.4-DBA: Disjoint-Bucket Additive — เฉพาะ tag ที่ไม่มี marker ฝั่งชัดเจน
+_DEBT_SIDE_MARKER_RE = re.compile(r"noncurrent$|current$|^current|^noncurrent|^longterm")
+_DBA_PARENT_SHORT = {"LiabilitiesCurrent"}
+_DBA_PARENT_LONG = {"Liabilities", "LiabilitiesNoncurrent",
+                    "LiabilitiesAndStockholdersEquity"}
+
+
+def _debt_side_marked(local: str) -> bool:
+    """tag ที่มี prefix/suffix บอกฝั่งชัดเจน (ห้าม override ด้วย calc parent)."""
+    compact = re.sub(r"[^a-z0-9]", "", str(local).lower())
+    return bool(_DEBT_SIDE_MARKER_RE.search(compact))
+
+
+def _single_calc_parent(calc_trees, taxonomy: str, local: str) -> str | None:
+    """parent element เดียว (ไม่รวม namespace) ของ concept ใน calc linkbase
+    (เฉพาะ roles ที่เป็น balance sheet/financial position). คืน None ถ้าไม่มี/
+    มีหลาย parent/ไม่มี linkbase."""
+    if not calc_trees:
+        return None
+    element = f"{taxonomy}_{local}"
+    parents: set[str] = set()
+    for role, tree in calc_trees.items():
+        if not re.search(r"balance|financialposition", role, re.I):
+            continue
+        nodes = getattr(tree, "all_nodes", None) or {}
+        if element not in nodes:
+            continue
+        for pid, pnode in nodes.items():
+            if element in (getattr(pnode, "children", None) or []):
+                parents.add(str(pid).split("_", 1)[1])
+    return parents.pop() if len(parents) == 1 else None
+
+
+def _debt_additive_excluded(loser: str, winner: str) -> bool:
+    """exclusion set ของ DBA — view ที่รวมฝั่งอื่น/ซ้ำกัน ห้ามบวกเด็ดขาด."""
+    if loser == "LongTermDebt" and winner != "LongTermDebt":
+        return True
+    if loser.endswith("IncludingCurrentMaturities"):
+        return True
+    if (loser == "DebtCurrent"
+            and winner.startswith(("LongTermDebt", "LongTermDebtAndCapitalLeaseObligations"))):
+        return True
+    if (winner == "DebtCurrent"
+            and loser.startswith(("LongTermDebt", "LongTermDebtAndCapitalLeaseObligations"))):
+        return True
+    return False
+
 TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
     ("IS", "revenue"): (
         "RevenueFromContractWithCustomerExcludingAssessedTax",
@@ -448,6 +498,14 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
         # CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings
         "LongTermDebtAndCapitalLeaseObligationsCurrent",
         "CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings",
+        # R5.4-finish (BHP 20-F): borrowings ถูกเก็บใต้ Disclosures —
+        # LoansReceived/OtherBorrowings (IFRS) แยกส่วน current/noncurrent
+        "CurrentLoansReceivedAndCurrentPortionOfNoncurrentLoansReceived",
+        "OtherCurrentBorrowingsAndCurrentPortionOfOtherNoncurrentBorrowings",
+        # R5.4-fix: KO 10-Q มี NotesAndLoansPayableCurrent (ส่วน current เล็ก)
+        # แยกจาก LongTermDebtAndCapitalLeaseObligationsCurrent — ไว้ท้ายสุด
+        # เพื่อให้ tag หลักชนะ และติด DEBT_TAG_COMPETITION แทนการบวกซ้ำ
+        "NotesAndLoansPayableCurrent",
     ),
     ("BS", "current_liabilities"): ("LiabilitiesCurrent", "CurrentLiabilities"),
     ("BS", "long_term_debt"): (
@@ -457,6 +515,14 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
         # Tag Batch R5.3 (2026-12-17): TMDX ใช้ ConvertibleDebtNoncurrent
         # (convertible notes 2028) — ไว้ท้ายสุด กันไม่ให้ไปแย่ง tag หลัก
         "ConvertibleDebtNoncurrent",
+        # R5.4-finish (BHP 20-F): noncurrent portion ของ LoansReceived/
+        # OtherBorrowings ใต้ Disclosures
+        "NoncurrentPortionOfNoncurrentLoansReceived",
+        "NoncurrentPortionOfOtherNoncurrentBorrowings",
+        # R5.4-fix: NotesAndLoansPayable = tag หนี้ระยะยาวตาม us-gaap (KO 10-Q
+        # วางบรรทัด current $73M ไว้ใต้ tag นี้ — ไว้ท้ายสุด: tag หลักชนะ +
+        # DEBT_TAG_COMPETITION จับมูลค่าไว้เป็นหลักฐาน ไม่บวกซ้ำ)
+        "NotesAndLoansPayable",
     ),
     ("BS", "operating_lease_liability"): ("OperatingLeaseLiability",),
     ("BS", "operating_lease_liabilities"): ("OperatingLeaseLiability",),
@@ -1117,6 +1183,7 @@ class _FilingFacts:
     fiscal_year: int | None = None
     fiscal_period: str | None = None
     detected_currency: str | None = None
+    debt_scan: dict | None = None  # R5.4 explicit-zero: summary ของ BS debt concepts
 
 
 def _recent_filings(edgar_company, form: str, limit: int) -> list:
@@ -1648,9 +1715,320 @@ def _detect_reporting_currency_from_df(df, default_currency: str) -> str:
     return default
 
 
+# ---------------------------------------------------------------------------
+# R5.4 — Explicit Zero: เขียน short/long = 0 เมื่อ BS ไม่มี concept หนี้เลย
+# ---------------------------------------------------------------------------
+
+_DEBT_CONCEPT_RE = re.compile(
+    r"debt|borrow|loan|convertible|commercialpaper|creditfacilit|lineofcredit|"
+    r"debenture|bond|repurchase|repo|promissory|mortgage",
+    re.IGNORECASE,
+)
+# 'note' เดี่ยวถูกตัดออก — ใช้แบบระบุฝั่งหนี้สินเท่านั้น
+_NOTE_DEBT_RE = re.compile(r"notes?payable|promissory", re.IGNORECASE)
+# Lease (finance/capital) — เก็บแยกใน canonical (finance_lease_liability)
+# จึงไม่บล็อกการเขียน borrowings = 0 — แต่เฉพาะ tag ที่เป็น lease ล้วน
+# (compound เช่น LongTermDebtAndCapitalLeaseObligations มี 'debt' → เป็นหนี้)
+_LEASE_DEBT_RE = re.compile(r"financelease|capitallease|leaseobligation|leaseliabilit", re.IGNORECASE)
+# ฝั่งสินทรัพย์/contra-asset/รายการไม่ใช่หนี้ ที่คำเหล่านี้ปนอยู่ — ห้ามนับเป็นหนี้
+_DEBT_SAFE_RE = re.compile(
+    r"receivable|allowance|heldforsale|servicing|reverse|deferredtax|"
+    r"taxcredit|creditloss|collateral|letterofcredit|debtsecurit|"
+    r"heldtomaturit|stockrepurchase|debtandequit|purchaseagreement",
+    re.IGNORECASE,
+)
+# note/attribute ของตราสารหนี้ (ไม่ใช่บรรทัดหนี้ในงบดุล) — ไม่บล็อก borrowings zeros
+_DEBT_ATTRIBUTE_RE = re.compile(
+    r"faceamount|fairvalue|interestrate|conversionprice|conversionratio|numberofshares|"
+    r"repurchasepercent|unamortized|discountpremium|weightedaverage|"
+    r"maturitiesrepayment|maturitydate|maturityyear|"
+    r"maximum|capacity|carryingamount|authorized",
+    re.IGNORECASE,
+)
+
+
+def _classify_debt_hits(facts_df, apply_attr_filter: bool = True) -> dict:
+    """จัดหมวด debt concepts จาก facts ชุดหนึ่ง (BS หรือ non-BS)
+
+    Attribute/note concepts ถูกกรองออกจากทุกหมวด (ไม่ใช่บรรทัดหนี้ในงบดุล).
+    R5.4-fix: attribute filter ใช้กับ non-BS (note/Disclosures) เท่านั้น —
+    แถวหนี้บน BalanceSheet ต้อง BLOCKS เสมอ (เช่น DebtInstrumentCarryingAmount,
+    CurrentMaturitiesOfLongTermDebt เป็นบรรทัดหนี้จริง ไม่ใช่ note attribute).
+    """
+    current_hits: list[str] = []
+    noncurrent_hits: list[str] = []
+    ambiguous_hits: list[str] = []
+    dim_hits: list[str] = []
+    non_dim_hits: set[str] = set()
+    lease_hits: list[str] = []
+    for _, row in facts_df.iterrows():
+        concept = str(row.get("concept") or "")
+        local = concept.partition(":")[2] or concept
+        compact = re.sub(r"[^a-z0-9]", "", str(local).lower())
+        core_match = bool(_DEBT_CONCEPT_RE.search(compact)
+                          or _NOTE_DEBT_RE.search(compact))
+        if not core_match and not _LEASE_DEBT_RE.search(compact):
+            continue
+        if _DEBT_SAFE_RE.search(compact):
+            continue
+        # lease ล้วน (ไม่มี keyword หนี้หลัก) → ไม่บล็อก borrowings zeros
+        if not core_match and _LEASE_DEBT_RE.search(compact):
+            lease_hits.append(local)
+            continue
+        if apply_attr_filter and _DEBT_ATTRIBUTE_RE.search(compact):
+            continue  # attribute/note (non-BS เท่านั้น) — ไม่ใช่บรรทัดหนี้
+        if bool(row.get("is_dimensioned")):
+            dim_hits.append(local)
+        else:
+            non_dim_hits.add(local)
+        # จำแนกฝั่ง Current/Noncurrent จาก suffix/prefix — เช็ก endswith
+        # 'noncurrent' ก่อนเสมอ เพราะคำว่า 'noncurrent' ลงท้ายด้วย 'current'
+        if compact.endswith("noncurrent"):
+            noncurrent_hits.append(local)
+        elif compact.endswith("current") or compact.startswith("current"):
+            current_hits.append(local)
+        elif compact.startswith("noncurrent"):
+            noncurrent_hits.append(local)
+        elif compact.startswith("longterm"):
+            # us-gaap: LongTermDebt / LongTermDebtAndCapitalLeaseObligations =
+            # หนี้ noncurrent (ส่วน current ต้อง tag แยก — พิสูจน์ R5.3 pairing)
+            noncurrent_hits.append(local)
+        else:
+            ambiguous_hits.append(local)
+    # dimensioned บล็อกเฉพาะ concept ที่ไม่มีแถวไม่-dim เลย (breakdown ใน note
+    # ที่มีแถวหลักอยู่แล้ว เช่น CRSP LongTermDebt — ไม่บล็อก)
+    blocking_dim = [c for c in dict.fromkeys(dim_hits) if c not in non_dim_hits]
+    return {
+        "current_hits": list(dict.fromkeys(current_hits)),
+        "noncurrent_hits": list(dict.fromkeys(noncurrent_hits)),
+        "ambiguous_hits": list(dict.fromkeys(ambiguous_hits)),
+        "dimensioned_hits": blocking_dim,
+        "lease_hits": list(dict.fromkeys(lease_hits)),
+        "debt_hits": list(dict.fromkeys(
+            current_hits + noncurrent_hits + ambiguous_hits
+            + [c for c in dict.fromkeys(dim_hits)])),
+    }
+
+
+def _debt_concept_scan(df, xbrl, form_type: str, period_end: date | None,
+                       filed: date | None, local_index: int) -> dict | None:
+    """กวาด debt concepts ของ filing (รวม unmapped/custom/dimensioned)
+
+    เกณฑ์ R5.4:
+      - BS-statement concepts = สัญญาณหลัก; หากไม่มี debt บน BS เลย → ใช้
+        concepts จาก statement อื่น (BHP 20-F เก็บ borrowings ใต้ Disclosures)
+      - note/attribute ของตราสารหนี้ (FaceAmount/FairValue/InterestRate/
+        Maturities ฯลฯ) ไม่บล็อก — ไม่ใช่บรรทัดหนี้ในงบดุล
+      - lease (finance/capital) → lease_hits (ไม่บล็อก — เก็บแยก canonical)
+      - แถวหนี้ใน presentation ที่ไม่มีค่าใน instance → unknown_debt_rows (block)
+    Return None เมื่อไม่มีข้อเท็จจริง BS งวดใดเลย (ไม่สามารถเขียน 0 ได้).
+    """
+    if df is None or len(df) == 0 or "statement_type" not in df.columns:
+        return None
+    if "period_instant" not in df.columns or "concept" not in df.columns:
+        return None
+    swept = df[
+        df["numeric_value"].notna()
+        & df["period_instant"].notna()
+        & ~df["concept"].astype(str).str.partition(":")[2].str.lower().str.startswith("entity")
+    ]
+    if len(swept) == 0:
+        return None
+    instants = pd.to_datetime(swept["period_instant"], errors="coerce").dropna()
+    if instants.empty:
+        return None
+    latest_instant = instants.max().date()
+
+    is_bs = swept["statement_type"].astype(str) == "BalanceSheet"
+    bs_df = swept[is_bs]
+    other_df = swept[~is_bs]
+    bs_cls = _classify_debt_hits(bs_df, apply_attr_filter=False)
+    other_cls = _classify_debt_hits(other_df)
+    has_bs_debt = bool(bs_cls["debt_hits"])
+    use = bs_cls if has_bs_debt else other_cls
+    # lease_hits รวมทั้งสองแหล่ง (แสดงผล/วินิจฉัยเท่านั้น)
+    lease_hits = list(dict.fromkeys(bs_cls["lease_hits"] + other_cls["lease_hits"]))
+
+    fiscal_year: int | None = None
+    fiscal_period: str | None = None
+    if "fiscal_year" in swept.columns:
+        fy_series = swept["fiscal_year"].dropna()
+        if len(fy_series):
+            try:
+                fiscal_year = int(fy_series.iloc[0])
+            except (TypeError, ValueError):
+                fiscal_year = None
+    if "fiscal_period" in swept.columns:
+        fp_series = swept["fiscal_period"].dropna()
+        if len(fp_series):
+            fiscal_period = str(fp_series.iloc[0]) or None
+    # Presentation guard: แถว debt-keyword ในงบดุลที่ไม่มีค่าใน instance
+    # (เช่น MCD 'Short-term borrowings and current maturities' ว่างใน XBRL)
+    # → ค่าไม่ทราบ ห้ามเขียน 0
+    unknown_debt_rows: list[str] = []
+    try:
+        if xbrl is not None:
+            stmt = xbrl.statements.balance_sheet()
+            bs_pres = stmt.to_dataframe()
+            label_col = bs_pres.columns[0]
+            for _, srow in bs_pres.iterrows():
+                label = str(srow[label_col] or "")
+                compact_lab = re.sub(r"[^a-z0-9]", "", label.lower())
+                if compact_lab.endswith("abstract") or "textblock" in compact_lab:
+                    continue  # หัว section / narrative — ไม่ใช่แถวหนี้
+                core_lab = bool(_DEBT_CONCEPT_RE.search(compact_lab)
+                                or _NOTE_DEBT_RE.search(compact_lab))
+                if not core_lab:
+                    continue  # lease-only/อื่น ๆ ไม่บล็อก
+                if _DEBT_SAFE_RE.search(compact_lab):
+                    continue
+                # มีค่าจริงใน instance ไหม (ทุก statement_type, รวม dimensioned)
+                local_lab = label.partition("_")[2] if "_" in label else label
+                has_value = any(
+                    (str(c).lower().endswith(local_lab.lower())
+                     or str(c).lower() == local_lab.lower())
+                    and row_val is not None
+                    for c, row_val in zip(df["concept"].astype(str),
+                                          df["numeric_value"])
+                )
+                if not has_value:
+                    unknown_debt_rows.append(label)
+    except Exception:
+        unknown_debt_rows = []
+    return {
+        "period_end": latest_instant,
+        "fiscal_year": fiscal_year,
+        "fiscal_period": fiscal_period,
+        "filed_date": filed,
+        "local_index": local_index,
+        "form_type": form_type,
+        "bs_fact_count": int(len(swept)),
+        "debt_hits": use["debt_hits"],
+        "dimensioned_hits": use["dimensioned_hits"],
+        "current_hits": use["current_hits"],
+        "noncurrent_hits": use["noncurrent_hits"],
+        "ambiguous_hits": use["ambiguous_hits"],
+        "lease_hits": lease_hits,
+        "unknown_debt_rows": list(dict.fromkeys(unknown_debt_rows)),
+    }
+
+
+def _is_bdc_reg(sic_code, sic_description) -> bool:
+    """BDC ตาม registry (SIC 6722/6726/6729 หรือคำอธิบาย closed-end/Business Development)."""
+    desc = str(sic_description or "").lower()
+    code = str(sic_code or "").strip()
+    if code in ("6722", "6726", "6729"):
+        return True
+    return "business development" in desc or "closed-end" in desc
+
+
+def _explicit_zero_debt_facts(
+    capital_model: str, company, raw_facts, canonical_facts, scans,
+    sic_code=None, sic_description=None,
+) -> list[CanonicalFact]:
+    """R5.4 — เขียน short/long = 0 (flag NO_DEBT_CONCEPT_IN_BS) per-component
+
+    Guards: bank/BDC ข้าม; dimensioned/ambiguous debt → ห้ามเขียนทั้งสองฝั่ง;
+    ไม่เขียนทับแถวจริงของงวดนั้น; cross-check residual หนี้สิน (>5% และ >$50M)
+    → ยังเขียน 0 แต่ติด CROSS_CHECK_WARNING.
+    """
+    model = str(capital_model or "").strip().lower()
+    if model == "bank" or _is_bdc_reg(sic_code, sic_description):
+        return []
+    scans = [s for s in scans if s]
+    if not scans:
+        return []
+    latest = max(scans, key=lambda s: s["period_end"])
+    hits = latest.get("debt_hits") or []
+    if (latest.get("dimensioned_hits") or latest.get("ambiguous_hits")
+            or latest.get("unknown_debt_rows")):
+        # กฎกันพลาด: เจอหนี้ที่ไม่ชัดว่า Current/Noncurrent, เจอในแถว
+        # dimensioned, หรือแถวหนี้ใน presentation ที่ไม่มีค่าใน instance
+        # → ห้ามเขียน 0 ทั้งสองฝั่ง
+        return []
+    if not hits:
+        sides = ["short_term_debt", "long_term_debt"]
+    elif not latest.get("noncurrent_hits"):
+        sides = ["long_term_debt"]       # มีแต่ concept หนี้ระยะสั้น
+    elif not latest.get("current_hits"):
+        sides = ["short_term_debt"]      # มีแต่ concept หนี้ระยะยาว
+    else:
+        return []
+    period = latest["period_end"]
+    existing_items = {
+        (f.line_item, f.period_end_date)
+        for f in canonical_facts
+        if f.statement_type == "BS" and f.period_type == "I"
+        and f.value_usd is not None
+    }
+    # Cross-check residual: total_liabilities − Σ mapped liabilities ของงวดนี้
+    liab_items = {
+        "current_liabilities", "accounts_payable", "deferred_revenue",
+        "operating_lease_liability", "operating_lease_liability_current",
+        "operating_lease_liability_noncurrent", "finance_lease_liability",
+        "finance_lease_liability_current", "finance_lease_liability_noncurrent",
+        "long_term_debt", "short_term_debt",
+    }
+    total_liabilities = None
+    liab_sum = 0.0
+    for f in canonical_facts:
+        if (f.statement_type != "BS" or f.period_type != "I"
+                or f.period_end_date != period or f.value_usd is None):
+            continue
+        if f.line_item == "total_liabilities":
+            total_liabilities = f.value_usd
+        elif f.line_item in liab_items:
+            liab_sum += f.value_usd
+    cross_warning = False
+    if total_liabilities is not None and total_liabilities > 0:
+        residual = total_liabilities - liab_sum
+        if residual > 0.05 * total_liabilities and residual > 50_000_000:
+            cross_warning = True
+    flags = ["NO_DEBT_CONCEPT_IN_BS"]
+    if cross_warning:
+        flags.append("CROSS_CHECK_WARNING")
+    zero_facts: list[CanonicalFact] = []
+    for side in sides:
+        if (side, period) in existing_items:
+            continue
+        zero_facts.append(CanonicalFact(
+            ticker=company.ticker,
+            filing_id=int(latest.get("local_index") or 0),
+            statement_type="BS",
+            line_item=side,
+            period_type="I",
+            period_end_date=period,
+            period_start_date=None,
+            duration_days=None,
+            fiscal_year=int(latest.get("fiscal_year") or 0),
+            fiscal_period=str(latest.get("fiscal_period") or "FY"),
+            unit_basis="currency_amount",
+            raw_value_local=0.0,
+            value_local=0.0,
+            de_cumulation="NONE",
+            fx_to_usd=1.0,
+            value_usd=0.0,
+            reporting_currency=company.reporting_currency,
+            source_taxonomy="custom",
+            source_tag="EXPLICIT_ZERO",
+            quality_flags=tuple(flags),
+            notes=(
+                "R5.4 explicit zero: ไม่มี concept หนี้ใน BS งวดนี้ "
+                + ("(residual หนี้สินเกินเกณฑ์ — ตรวจสอบ)" if cross_warning
+                   else "(ยืนยันจาก XBRL)")
+            ),
+            accounting_standard=company.accounting_standard,
+            filed_date=latest.get("filed_date"),
+            source=None,
+            status="ACTIVE",
+        ))
+    return zero_facts
+
+
 def _extract_filing_facts(
     filing, reporting_currency: str, local_index: int, parse: bool = True,
     ticker: str = "",
+    debt_additive_allowed: bool = True,
 ) -> _FilingFacts:
     accession = getattr(filing, "accession_no", "") or ""
     form_type = getattr(filing, "form", "") or ""
@@ -1668,13 +2046,17 @@ def _extract_filing_facts(
     try:
         _count("edgar")
 
+        xbrl_instance: list = []
+
         def _load_xbrl():
             xbrl = filing.xbrl()
             if xbrl is None:
                 return None
+            xbrl_instance.append(xbrl)
             return xbrl.facts.to_dataframe()
 
         df = _with_retry(f"xbrl {accession}", _load_xbrl)
+        xbrl = xbrl_instance[0] if xbrl_instance else None
         if df is None:
             if form_type == "6-K":
                 html_facts, note = _facts_from_6k_html(filing, reporting_currency, local_index)
@@ -1702,6 +2084,8 @@ def _extract_filing_facts(
         facts = _facts_from_dataframe(
             df, effective_currency, form_type, accession, filed, local_index,
             ticker=ticker,
+            calc_trees=getattr(xbrl, "calculation_trees", None) or None,
+            debt_additive_allowed=debt_additive_allowed,
         )
         base.segment_rows = _segment_rows_from_dataframe(
             df, ticker, form_type, period_end, filed
@@ -1727,6 +2111,14 @@ def _extract_filing_facts(
 
     base.raw_facts = facts
     base.status = "parsed" if facts else "partial"
+    # R5.4 — explicit zero: สแกน BS concepts ของ filing นี้ (รวม unmapped/custom
+    # และ is_dimensioned) เพื่อตัดสินใจเขียน short/long = 0 ในภายหลัง
+    try:
+        base.debt_scan = _debt_concept_scan(
+            df, xbrl, form_type, base.period_end, filed, local_index,
+        )
+    except Exception:
+        base.debt_scan = None
     if form_type == "6-K":
         base.flags = ("6K_HTML_UNAUDITED",)
     if not facts:
@@ -1745,12 +2137,16 @@ def _facts_from_dataframe(
     filed: date | None,
     local_index: int,
     ticker: str = "",
+    calc_trees: dict | None = None,
+    debt_additive_allowed: bool = True,
 ) -> list[RawFact]:
     if df is None or len(df) == 0:
         return []
 
     records = df.to_dict("records")
     chosen: dict[tuple, tuple[tuple, RawFact]] = {}
+    # R5.4-fix: single-winner debt competition (per key: {local_tag: (score, value)})
+    _debt_competitors: dict[tuple, dict[str, tuple]] = {}
     # Dimensioned EPS fallback (e.g. multi-class issuers): accepted only when
     # every period lacks an undimensioned EPS fact, the sole dimension is a
     # recognized share-class axis, and the member is the primary traded class.
@@ -2012,6 +2408,16 @@ def _facts_from_dataframe(
             if "share" not in unit_ref or "/" in unit_ref:
                 continue
 
+        # R5.4-DBA: tag หนี้ที่ไม่มี marker ฝั่งชัดเจน (เช่น NotesAndLoansPayable)
+        # ยึด calc parent เป็นตัวตัดสินฝั่ง — ป้องกัน tag วางผิดฝั่ง (KO case)
+        if (line_item in _DEBT_COMPETITION_ITEMS and calc_trees
+                and not _debt_side_marked(local)):
+            _side_parent = _single_calc_parent(calc_trees, normalized_taxonomy, local)
+            if _side_parent in _DBA_PARENT_SHORT:
+                line_item = "short_term_debt"
+            elif _side_parent in _DBA_PARENT_LONG:
+                line_item = "long_term_debt"
+
         period_end = _as_date(row.get("period_end")) or _as_date(row.get("period_instant"))
         if period_end is None:
             continue
@@ -2030,6 +2436,20 @@ def _facts_from_dataframe(
             and statement_type == "CF"
             and local in capex_component_tags
         )
+        if (not is_da_component and not is_capex_component
+                and line_item in _DEBT_COMPETITION_ITEMS
+                and statement_type == "BS" and value is not None):
+            # R5.4-DBA: บันทึก candidate ทุก tag ที่ map เข้า short/long_term_debt
+            # (ก่อนตัดผู้ชนะ) พร้อม metadata สำหรับ DBA/flag
+            _w = row.get("weight")
+            try:
+                _w = float(_w) if _w is not None and _w == _w else None
+            except (TypeError, ValueError):
+                _w = None
+            _debt_competitors.setdefault(key, {})[local] = (
+                score, value, bool(row.get("is_dimensioned")),
+                str(row.get("statement_type") or ""), _w, normalized_taxonomy,
+            )
         if (not is_da_component and not is_capex_component
                 and key in chosen and chosen[key][0] <= score):
             continue
@@ -2152,6 +2572,123 @@ def _facts_from_dataframe(
             source_taxonomy=(next(iter(taxonomies)) if len(taxonomies) == 1 else "custom"),
         )
         chosen[key] = ((-1, -1), combined)
+
+    # R5.4-DBA: Disjoint-Bucket Additive + single-winner competition flag
+    # ลง quality_flags/notes ของแถวผู้ชนะ (ไม่เขียนแถวเพิ่ม)
+    # - DBA บวกได้เฉพาะคู่ที่: BalanceSheet เป๊ะทั้งคู่, non-dim, weight=+1,
+    #   calc parent เดียวกัน (direct child), ผ่าน exclusion set, ผลรวม ≤ parent
+    # - ไม่ผ่าน DBA → flag DEBT_TAG_COMPETITION (กัน noise: dup ≤1%, complement,
+    #   mixed-statement = view ซ้ำจาก note/parenthetical)
+    def _winner_value(side: str, period_end) -> float | None:
+        entry = chosen.get(("BS", side, None, period_end))
+        if entry is None:
+            return None
+        return entry[1].value
+
+    def _parent_total(taxonomy: str, parent: str, period_end) -> float | None:
+        if parent is None:
+            return None
+        sub = df[
+            (df["concept"] == f"{taxonomy}:{parent}")
+            & (df["is_dimensioned"] == False)
+            & (df["statement_type"].astype(str) == "BalanceSheet")
+            & (df["period_instant"].astype(str).str.startswith(str(period_end)))
+            & (df["numeric_value"].notna())
+        ]
+        if len(sub) == 0:
+            return None
+        return float(sub["numeric_value"].abs().max())
+
+    for key, contenders in _debt_competitors.items():
+        winner_entry = chosen.get(key)
+        if winner_entry is None:
+            continue
+        winner: RawFact = winner_entry[1]
+        if (winner.line_item not in _DEBT_COMPETITION_ITEMS
+                or winner.value is None or winner.source_tag is None):
+            continue
+        wmeta = contenders.get(winner.source_tag)
+        winner_stmt = wmeta[3] if wmeta else ""
+        winner_tax = wmeta[5] if wmeta else "us-gaap"
+        # --- DBA: Disjoint-Bucket Additive ---
+        parts: list[tuple[str, float]] = []
+        add_parent = None
+        if debt_additive_allowed and calc_trees:
+            add_parent = _single_calc_parent(calc_trees, winner_tax, winner.source_tag)
+            if (winner_stmt == "BalanceSheet" and add_parent is not None
+                    and (wmeta[4] if wmeta else None) == 1.0
+                    and not (wmeta[2] if wmeta else True)):
+                for tag, meta in sorted(contenders.items()):
+                    if tag == winner.source_tag:
+                        continue
+                    _score, val, is_dim, stmt, weight, _tax = meta
+                    if (val is None or stmt != "BalanceSheet" or is_dim
+                            or weight != 1.0 or _debt_additive_excluded(tag, winner.source_tag)):
+                        continue
+                    material = abs(val) > 50_000_000.0
+                    if not material and abs(winner.value) > 0:
+                        material = abs(val) > 0.01 * abs(winner.value)
+                    if not material:
+                        continue
+                    if abs(abs(val) - abs(winner.value)) <= 0.01 * abs(winner.value):
+                        continue
+                    if (_single_calc_parent(calc_trees, _tax, tag) or None) != add_parent:
+                        continue
+                    parts.append((tag, float(val)))
+        if parts and add_parent is not None:
+            total = winner.value + sum(v for _, v in parts)
+            parent_total = _parent_total(winner_tax, add_parent, winner.period_end_date)
+            if parent_total is None or abs(total) <= abs(parent_total) + 1.0:
+                joined = "+".join([winner.source_tag] + [t for t, _ in parts])
+                new_flags = tuple(dict.fromkeys((*winner.quality_flags, "DEBT_ADDITIVE")))
+                breakdown = "; ".join(f"DBA: +{t} {v:,.0f}" for t, v in parts)
+                new_notes = (f"{winner.notes}; {breakdown}" if winner.notes else breakdown)
+                chosen[key] = (winner_entry[0], replace(
+                    winner, value=total, source_tag=joined,
+                    quality_flags=new_flags, notes=new_notes,
+                ))
+                continue
+        # --- flag path (single-winner เดิม + กัน noise) ---
+        short_value = _winner_value("short_term_debt", winner.period_end_date)
+        losers: list[tuple[str, float]] = []
+        for tag, meta in sorted(contenders.items()):
+            if tag == winner.source_tag:
+                continue
+            _score, val, is_dim, stmt, weight, _tax = meta
+            if val is None:
+                continue
+            # mixed-statement (BS vs note/parenthetical) = view ซ้ำของบรรทัดเดียว
+            # → ไม่ flag (BHP ทั้งคู่ Disclosures → ยัง flag ได้)
+            if winner_stmt != stmt:
+                continue
+            material = abs(val) > 50_000_000.0
+            if not material and abs(winner.value) > 0:
+                material = abs(val) > 0.01 * abs(winner.value)
+            if not material:
+                continue
+            # (a) ค่าเท่ากัน/ใกล้กัน ≤1% = duplicate tag ของหนี้ก้อนเดียวกัน → ไม่ใช่ของหาย
+            if abs(abs(val) - abs(winner.value)) <= 0.01 * abs(winner.value):
+                continue
+            # (b) complement view: ส่วนเกิน = current portion ที่อยู่ฝั่ง short แล้ว
+            # (ใช้กับฝั่ง long เท่านั้น — short side ไม่มี complement pattern นี้)
+            if (winner.line_item == "long_term_debt"
+                    and abs(val) > abs(winner.value) and short_value is not None
+                    and abs(abs(val) - abs(winner.value) - short_value)
+                    <= 0.005 * abs(val)):
+                continue
+            losers.append((tag, float(val)))
+        if losers:
+            new_flags = tuple(dict.fromkeys(
+                (*winner.quality_flags,
+                 *(f"DEBT_TAG_COMPETITION:{tag}:{val:,.0f}"
+                   for tag, val in losers)),
+            ))
+            new_notes = "; ".join(
+                f"single-winner debt: {tag} {val:,.0f} แพ้ mapping ไม่ถูกบวก (tag หลักชนะ)"
+                for tag, val in losers)
+            chosen[key] = (winner_entry[0], replace(
+                winner, quality_flags=new_flags, notes=new_notes,
+            ))
 
     # cover-page shares outstanding (dei) — ไม่มี statement_type
     for row in records:
@@ -4064,6 +4601,7 @@ def pipeline_registry_sec(ticker: str, force_refresh: bool = False) -> dict:
         "auto_products": None,
         "auto_kpis": None,
         "product_summary": None,
+        "explicit_zeros": 0,
         "errors": [],
         "api": {},
     }
@@ -4130,7 +4668,11 @@ def pipeline_registry_sec(ticker: str, force_refresh: bool = False) -> dict:
     for form, limit, parse in filing_specs:
         for filing in _recent_filings(reg["edgar_company"], form, limit):
             result = _extract_filing_facts(
-                filing, active_reporting_currency, local_index, parse=parse, ticker=ticker
+                filing, active_reporting_currency, local_index, parse=parse, ticker=ticker,
+                debt_additive_allowed=(
+                    str(reg.get("capital_model") or "") != "bank"
+                    and not _is_bdc_reg(reg.get("sic_code"), reg.get("sic_description"))
+                ),
             )
             if (
                 result.detected_currency
@@ -4240,6 +4782,13 @@ def pipeline_registry_sec(ticker: str, force_refresh: bool = False) -> dict:
         stats["errors"].append(f"FX missing for {len(fx_missing)} periods (facts rejected)")
 
     canonical_result = canonicalize(canonical_company, raw_facts, fx_rates)
+    # R5.4 — explicit zero: เขียน short/long = 0 เมื่อ BS งวดล่าสุดไม่มี
+    # concept หนี้เลย (guards ภายใน; bank/BDC ข้ามอัตโนมัติ)
+    zero_facts = _explicit_zero_debt_facts(
+        reg["capital_model"], canonical_company, raw_facts, canonical_result.facts,
+        [result.debt_scan for result in filing_results],
+        sic_code=reg.get("sic_code"), sic_description=reg.get("sic_description"),
+    )
     metrics, debug = compute_fundamental_metrics(ticker, reg["capital_model"], canonical_result.facts)
 
     canonical_by_filing: dict[int, list] = {}
@@ -4301,6 +4850,25 @@ def pipeline_registry_sec(ticker: str, force_refresh: bool = False) -> dict:
             row = fact.as_row()
             row["filing_id"] = local_to_filing_id[fact.filing_id]
             _upsert_canonical(conn, row)
+
+        # R5.4 — เขียนแถว explicit zero (เฉพาะงวดที่ยังไม่มีแถวจริงใน DB)
+        zero_inserted = 0
+        for zf in zero_facts:
+            exists = conn.execute(
+                "SELECT 1 FROM canonical_financials WHERE ticker=? AND"
+                " statement_type='BS' AND line_item=? AND period_type='I'"
+                " AND period_end_date=?",
+                (ticker, zf.line_item, zf.period_end_date.isoformat()),
+            ).fetchone()
+            if exists:
+                continue
+            zrow = zf.as_row()
+            zrow["filing_id"] = local_to_filing_id.get(zf.filing_id)
+            if zrow["filing_id"] is None:
+                continue
+            if _upsert_canonical(conn, zrow):
+                zero_inserted += 1
+        stats["explicit_zeros"] = zero_inserted
 
         # Keep historical rows' provenance framework in sync with the
         # taxonomy-inferred accounting standard for the whole ticker.
@@ -7776,6 +8344,10 @@ def _auto_sync_adr_impl(
             extracted = _extract_filing_facts(
                 quarter_filing, company.get("reporting_currency") or "USD",
                 local_index=1, parse=True, ticker=ticker,
+                debt_additive_allowed=(
+                    str(company.get("capital_model") or "") != "bank"
+                    and not _is_bdc_reg(company.get("sic_code"), company.get("sic_description"))
+                ),
             )
         except Exception as exc:
             result["errors"].append(f"interim extract: {type(exc).__name__}: {exc}"[:200])

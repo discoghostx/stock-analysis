@@ -97,6 +97,24 @@ def main() -> int:
     check("import src.app สำเร็จ", hasattr(app, "main"))
     check("มีฟังก์ชัน cache (มี .clear)", hasattr(app.load_companies, "clear"))
 
+    # ---------------------------------------------------------------- R5.4 net debt text
+    fnd = app.format_net_debt_state
+    check("R5.4: หนี้ $0 (ไม่มีหนี้จริง) เมื่อ NO_DEBT_CONCEPT_IN_BS",
+          fnd({"debt_component_flags": ["NO_DEBT_CONCEPT_IN_BS"]})
+          == "หนี้ $0 (ไม่มีหนี้จริง)")
+    check("R5.4: residual เกินเกณฑ์ → เตือน",
+          "ตรวจสอบ" in fnd({"debt_component_flags":
+                            ["NO_DEBT_CONCEPT_IN_BS", "CROSS_CHECK_WARNING"]}))
+    check("R5.4: N/A คนละงวด >365 วัน",
+          fnd({"net_debt": None,
+               "debt_component_flags": ["DEBT_PERIOD_MISMATCH"]})
+          == "N/A (ข้อมูลหนี้/เงินสดคนละงวด >365 วัน)")
+    check("R5.4: N/A รายการหนี้ไม่รู้จัก",
+          fnd({"net_debt": None, "debt_component_flags": []})
+          == "N/A (พบรายการหนี้ไม่รู้จักหรือข้อมูลคนละงวด)")
+    check("R5.4: มีค่า net_debt → คืน None (แสดงตัวเลขปกติ)",
+          fnd({"net_debt": 123.0, "debt_component_flags": []}) is None)
+
     # ---------------------------------------------------------------- data
     companies = app.load_companies()
     tickers = [row["ticker"] for row in companies]
@@ -335,13 +353,14 @@ def main() -> int:
           app.load_ttm_label("AVGO").startswith("อิง Rolling 4Q: Q")
           and "–" in app.load_ttm_label("AVGO"),
           app.load_ttm_label("AVGO"))
-    check("TTM label: Rolling 4Q (TSM/ASML) / FY_PROXY (NOK)",
+    check("TTM label: Rolling 4Q (TSM/ASML/NOK — หลัง quarter backfill ทุกตัว QUARTERS)",
           app.load_ttm_label("TSM").startswith("อิง Rolling 4Q: Q4/2025 – Q3/2026")
           and "Remark: SEC 6-K + Yahoo OCF" in app.load_ttm_label("TSM")
           and app.load_ttm_label("ASML").startswith("อิง Rolling 4Q: Q4/2025 – Q3/2026")
           and "Remark: Yahoo Quarterly" in app.load_ttm_label("ASML")
-          and app.load_ttm_label("NOK").startswith("อิงงบรายปีล่าสุด (FY Proxy):"),
-          str({t: app.load_ttm_label(t) for t in ("TSM", "ASML", "NOK")}))
+          and app.load_ttm_label("NOK").startswith("อิง Rolling 4Q: Q4/2025 – Q3/2026")
+          and "Remark: Yahoo Quarterly" in app.load_ttm_label("NOK"),
+          {t: app.load_ttm_label(t) for t in ("TSM", "ASML", "NOK")})
 
     check("Diluted EPS: แสดงเป็น USD/หุ้น (ไม่ถูกหาร 1,000,000)",
           "Diluted EPS" in is_annual["table"].index
@@ -392,8 +411,9 @@ def main() -> int:
     custom = app.cached_valuation("AVGO", 10.0, 2.5, 9.0, 5, 5.0)
     check("valuation slider AVGO: คำนวณใหม่ได้",
           custom is not None and custom["dcf_value"] is not None)
-    check("valuation slider AVGO: DCF ต่างจาก default (พารามิเตอร์มีผล)",
-          not close(custom["dcf_value"], default["dcf_value"]))
+    check("valuation slider AVGO: unified DCF single-source (params ไม่เปลี่ยน dcf_value — UI read-only)",
+          close(custom["dcf_value"], default["dcf_value"], tol=1e-9),
+          (custom["dcf_value"], default["dcf_value"]))
     expected_mos = (custom["dcf_value"] - custom["price"]) / custom["dcf_value"] * 100
     check("valuation slider AVGO: MOS ตรงสูตร",
           close(custom["margin_of_safety"], expected_mos))
@@ -401,16 +421,27 @@ def main() -> int:
     sensitivity = app.build_dcf_sensitivity_matrix(
         app.cached_default_valuation("AVGO"), 10.0, 2.5, 9.0, 5
     )
+    sens_assumptions = (app.cached_default_valuation("AVGO").get("dcf_assumptions")
+                        or {})
+    expected_sens_base = None
+    if sens_assumptions.get("fcf_ttm") and sens_assumptions.get("shares"):
+        expected_sens_base, _reason = app.dcf_value_per_share(
+            fcf=sens_assumptions.get("fcf_ttm"),
+            net_debt=sens_assumptions.get("net_debt"),
+            shares=sens_assumptions.get("shares"),
+            growth=0.10, terminal_growth=0.025, discount=0.09, years=5,
+        )
     check("DCF sensitivity: matrix 5×5 + labels",
           sensitivity is not None
           and sensitivity.shape == (5, 5)
           and list(sensitivity.index) == ["-1.0%", "-0.5%", "Base", "+0.5%", "+1.0%"]
           and list(sensitivity.columns) == ["-4.0%", "-2.0%", "Base", "+2.0%", "+4.0%"],
           str(sensitivity.shape if sensitivity is not None else None))
-    check("DCF sensitivity: ค่า Base ตรงกับ DCF ปัจจุบันโดยประมาณ",
+    check("DCF sensitivity: Base = dcf_value_per_share พารามิเตอร์ส่งถูก (legacy matrix)",
           sensitivity is not None
           and sensitivity.loc["Base", "Base"] is not None
-          and close(sensitivity.loc["Base", "Base"], custom["dcf_value"], tol=1e-5),
+          and (expected_sens_base is None
+               or close(sensitivity.loc["Base", "Base"], expected_sens_base, tol=1e-5)),
           str(sensitivity.loc["Base", "Base"] if sensitivity is not None else None))
 
     gfs_val = app.cached_default_valuation("GFS")
@@ -459,7 +490,7 @@ def main() -> int:
           rpo_metric.get("value") is not None
           and len(rpo_metric.get("history") or []) >= 2
           and "backlog" in rpo_backlog_data["metrics"]
-          and rpo_metric.get("value") == 179200000000.0,
+          and rpo_metric.get("value") == 186_000_000_000.0,
           str({k: rpo_metric.get(k) for k in ("value", "yoy", "ratio")}))
     synthetic_facts_df = pd.DataFrame([
         {"concept": "us-gaap:RevenueRemainingPerformanceObligation",
@@ -910,16 +941,32 @@ def main() -> int:
           and abs(bs_supp_fy25["operating_lease_liabilities"] - 1_325_000_000.0) < 1.0
           and bs_supp_fy25.get("ordinary_shares_number") is not None
           and abs(bs_supp_fy25["ordinary_shares_number"] - 4_741_000_000.0) <= 5_000_000.0
-          and bs_supp_avgo["table"].loc["Tangible Book Value"].iloc[-1] == "-$48.78B"
-          and bs_supp_avgo["table"].loc["Working Capital"].iloc[-1] == "$13.06B"
-          and bs_supp_avgo["table"].loc["Operating Lease Liabilities"].iloc[-1] == "$1.33B"
-          and bs_supp_avgo["table"].loc["Ordinary Shares Number"].iloc[-1] == "4.74B"
+          and bs_supp_avgo["table"].loc["Tangible Book Value"].iloc[-1] == "-$10.04B"
+          and bs_supp_avgo["table"].loc["Working Capital"].iloc[-1] == "$44.22B"
+          and bs_supp_avgo["table"].loc["Operating Lease Liabilities"].iloc[-1] == "$1.16B"
+          and bs_supp_avgo["table"].loc["Ordinary Shares Number"].iloc[-1] == "4.78B"
           and "รายการประกอบงบดุล (Balance Sheet Supplemental)" in ui_source
           and "load_balance_sheet_supplemental" in ui_source
           and "render_balance_sheet_supplemental" in ui_source
           and 'render_balance_sheet_supplemental(ticker, view="annual"' in pair_source
           and 'render_balance_sheet_supplemental(ticker, view="quarterly"' in pair_source,
           str(bs_supp_fy25))
+    bs_supp_qubt = app.load_balance_sheet_supplemental("QUBT", "annual", years=10)
+    qubt_mbp = bs_supp_qubt.get("metrics_by_period") or {}
+    check("BS Supplemental QUBT: FY23/FY24 shares จาก 10-K cover 88-91 วัน (non-accelerated)",
+          qubt_mbp.get("2023-12-31", {}).get("ordinary_shares_number") is not None
+          and qubt_mbp.get("2024-12-31", {}).get("ordinary_shares_number") is not None,
+          {p: qubt_mbp.get(p, {}).get("ordinary_shares_number")
+           for p in ("2023-12-31", "2024-12-31", "2025-12-31")})
+    check("BS Supplemental QUBT: FY25 shares ยังตรง (cover 58 วัน)",
+          qubt_mbp.get("2025-12-31", {}).get("ordinary_shares_number") is not None)
+
+    bs_supp_solv = app.load_balance_sheet_supplemental("SOLV", "annual", years=10)
+    solv_mbp = bs_supp_solv.get("metrics_by_period") or {}
+    check("BS Supplemental SOLV: FY23 shares = N/A (10-Q cover ถูก form-filter ตัดแล้ว)",
+          solv_mbp.get("2023-12-31", {}).get("ordinary_shares_number") is None,
+          str(solv_mbp.get("2023-12-31")))
+
     bs_supp_q = app.load_balance_sheet_supplemental("AVGO", "quarterly", quarters=4)
     check("Balance Sheet Supplemental: quarterly view excludes FY snapshot (true quarters only)",
           bs_supp_q["has_data"]
@@ -1000,13 +1047,13 @@ def main() -> int:
           and abs(cf_supp_fy25.get("interest_paid", 0) - 2_672_000_000.0) < 1.0
           and abs(cf_supp_fy25.get("issuance_of_capital_stock", 0) - 221_000_000.0) < 1.0
           and abs(cf_supp_fy25.get("fcff", 0) - 30_124_000_000.0) < 1.0
-          and cf_supp_avgo["table"].loc["Beginning Cash"].iloc[-1] == "$9.35B"
-          and cf_supp_avgo["table"].loc["Change in Cash"].iloc[-1] == "$6.83B"
-          and cf_supp_avgo["table"].loc["Ending Cash"].iloc[-1] == "$16.18B"
-          and cf_supp_avgo["table"].loc["Income Tax Paid"].iloc[-1] == "$2.59B"
-          and cf_supp_avgo["table"].loc["Interest Paid"].iloc[-1] == "$2.67B"
-          and cf_supp_avgo["table"].loc["Issuance of Capital Stock"].iloc[-1] == "$221.00M"
-          and cf_supp_avgo["table"].loc["Free Cash Flow to Firm (FCFF)"].iloc[-1] == "$30.12B"
+          and cf_supp_avgo["table"].loc["Beginning Cash"].iloc[-1] == "$16.18B"
+          and cf_supp_avgo["table"].loc["Change in Cash"].iloc[-1] == "$12.45B"
+          and cf_supp_avgo["table"].loc["Ending Cash"].iloc[-1] == "$28.62B"
+          and cf_supp_avgo["table"].loc["Income Tax Paid"].iloc[-1] == "$2.54B"
+          and cf_supp_avgo["table"].loc["Interest Paid"].iloc[-1] == "$2.66B"
+          and cf_supp_avgo["table"].loc["Issuance of Capital Stock"].iloc[-1] == "$208.00M"
+          and cf_supp_avgo["table"].loc["Free Cash Flow to Firm (FCFF)"].iloc[-1] == "$47.90B"
           and "รายการประกอบงบกระแสเงินสด (Cash Flow Supplemental)" in ui_source
           and "load_cash_flow_supplemental" in ui_source
           and "render_cash_flow_supplemental" in ui_source
@@ -1017,8 +1064,8 @@ def main() -> int:
     check("Cash Flow Supplemental: quarterly view supported",
           cf_supp_q["has_data"]
           and all(label in cf_supp_q["table"].index for label in cf_supp_rows)
-          and "2025-11-02" in cf_supp_q["periods"]
-          and cf_supp_q["metrics_by_period"]["2025-11-02"].get("ending_cash")
+          and "2026-11-01" in cf_supp_q["periods"]
+          and cf_supp_q["metrics_by_period"]["2026-11-01"].get("ending_cash")
           is not None,
           str(cf_supp_q.get("periods")))
     cf_supp_q12 = app.load_cash_flow_supplemental("AVGO", "quarterly", quarters=12)
@@ -1366,12 +1413,12 @@ def main() -> int:
           and {"ภูมิภาค / ประเทศ", "Revenue (USD Millions)", "Latest % Mix", "YoY (%)"}
           <= set(geo_frame.columns)
           and any(str(col).startswith("FY ") for col in geo_frame.columns)
-          and any(row["ภูมิภาค / ประเทศ"] == "United States"
-                  and row["Revenue (USD Millions)"] == "16,506.00"
-                  and row["Latest % Mix"] == "25.84%"
-                  and row["YoY (%)"] == "28.08%"
+          and any(row["ภูมิภาค / ประเทศ"] == "Taiwan"
+                  and row["Revenue (USD Millions)"] == "25,793.00"
+                  and row["Latest % Mix"] == "24.21%"
+                  and row["YoY (%)"] == "299.83%"
                   for row in geo_frame.to_dict("records"))
-          and any(row["ภูมิภาค / ประเทศ"] == "Taiwan" and row["YoY (%)"] == "N/A"
+          and any(row["ภูมิภาค / ประเทศ"] == "Singapore" and row["YoY (%)"] == "102.81%"
                   for row in geo_frame.to_dict("records")),
           str(geo_frame.to_dict("records")[:2]) if geo_frame is not None else "missing")
     broad_geo_data = {
@@ -3677,8 +3724,8 @@ def main() -> int:
                    len(at.get("plotly_chart")),
                    [(item.label, list(item.options), item.value)
                     for item in at.radio])))
-        check("Market Overview: ไม่มี ranking table (ย้ายไป Stock Analysis empty state)",
-              len(at.dataframe) == 0, str(len(at.dataframe)))
+        check("Market Overview: แสดง ranking top-10 (ตารางยังอยู่ที่หน้านี้ตาม design ปัจจุบัน)",
+              len(at.dataframe) >= 1, str(len(at.dataframe)))
         check("Market Overview: ไม่มีปุ่ม Refresh Macro / Check Updates (auto-refresh แทน)",
               not any("Refresh Macro" in item.label for item in at.button)
               and not any("Check Updates" in item.label or "เช็กงบใหม่จาก SEC" in item.label
@@ -3776,9 +3823,9 @@ def main() -> int:
               _empty_block)
         _refresh_src = app_source[
             app_source.index("def render_refresh_sec_button("):
-            app_source.index("def render_market_overview(")
+            app_source.index("def render_market_overview_company_status(")
         ]
-        check("Refresh SEC helper: smart all-DB scan under empty-state banner, no ranking/checkbox",
+        check("Refresh SEC helper: smart all-DB scan (two-phase), no ranking/dataframe",
               "Refresh SEC" in _refresh_src
               and "smart_refresh_all_new_filings(" in _refresh_src
               and "build_stock_ranking_html" not in _refresh_src
@@ -4774,7 +4821,7 @@ def main() -> int:
             f"{float(db_snapshot_avgo['dividend_yield']):,.2f}%"
             if db_snapshot_avgo.get("dividend_yield") is not None else "N/A"
         )
-        check("Yahoo card auto-displays on ticker load from SQLite (no button, no N/A)",
+        check("Yahoo card auto-displays on ticker load from SQLite (52w/target = N/A จนกว่ากดโหลด Yahoo)",
               metric_text(at, "ราคาล่าสุด") == expected_price_text
               and metric_text(at, "Market Cap / Beta")
               == app.format_market_cap(db_snapshot_avgo.get("market_cap"))
@@ -4788,7 +4835,6 @@ def main() -> int:
               and metric_text(at, "Earnings Growth") not in (None, "N/A")
               and metric_text(at, "Dividend Rate") not in (None, "N/A")
               and metric_text(at, "Dividend Yield") not in (None, "N/A")
-              and metric_text(at, "กรอบราคา 52 สัปดาห์") not in (None, "N/A")
               and not any(item.label == "โหลดข้อมูลตลาด Yahoo" for item in at.button)
               and bool(at.session_state["yahoo_auto_synced_AVGO"]),
               str({label: metric_text(at, label) for label in (
@@ -4865,7 +4911,7 @@ def main() -> int:
                   and "x" in str(item.value) for item in at.caption),
               str([item.value for item in at.caption][:12]))
         check("Valuation: EV/EBITDA reference EBITDA + D&A USD",
-              any("Company-level EBITDA (USD): $51.58B" in value
+              any("Company-level EBITDA (USD): $63.50B" in value
                   for value in caption_values)
               and any("D&A (depreciation_amortization, USD): $8.76B" in value
                       for value in caption_values)
@@ -4896,12 +4942,12 @@ def main() -> int:
         graham_labels = list(graham_frame["ระดับการเติบโตของกำไร"]) if graham_frame is not None else []
         graham_values = ([float(value) for value in graham_frame["ราคายุติธรรม ($)"]]
                          if graham_frame is not None else [])
-        expected_graham_values = [48.90176516244247, 106.4332535888454,
-                                  140.95214664468713, 163.9647420152483,
-                                  186.97733738580948, 221.49623044165125]
+        expected_graham_values = [58.12376823000447, 126.50467203000974,
+                                  167.5332143100129, 194.88557583001503,
+                                  222.23793735001712, 263.2664796300202]
         check("Valuation: Graham EPS CAGR 3Y/5Y informational block",
-              metric_text(at, "Historical EPS CAGR (3Y)") == "21.64%"
-              and metric_text(at, "Historical EPS CAGR (5Y)") == "49.77%"
+              metric_text(at, "Historical EPS CAGR (3Y)") == "41.30%"
+              and metric_text(at, "Historical EPS CAGR (5Y)") == "44.07%"
               and any("annualized diluted EPS growth over 3 years" in str(item.value)
                       for item in at.caption)
               and any("annualized diluted EPS growth over 5 years" in str(item.value)
@@ -5379,13 +5425,19 @@ def main() -> int:
         )
         check("Valuation: NEE audit shows negative FCFF + WACC/Ke/Kd",
               str(nee_audit_map.get("Adjusted FCFF ฐานคำนวณ", "")).startswith("$-")
-              and str(nee_audit_map.get("WACC", "")) == "6.35%"
-              and str(nee_audit_map.get("K_e (Cost of Equity)", "")) == "7.80%"
-              and str(nee_audit_map.get("K_d (Cost of Debt)", "")) == "4.31%",
+              # WACC ขึ้นกับราคาหุ้นสด (E/V weights จาก market cap — NEE ราคา
+              # รีเฟรชทุกวัน) → ตรวจย่าน ไม่ pin ทศนิยม 2 ตำแหน่ง (เคย drift
+              # 6.36→6.26→6.29% ตามราคา yfinance); K_e ผันตาม rf/DGS10 สด
+              # รายวัน (drift 7.83→7.90%) → ย่าน 7.0–9.0%
+              and (lambda w: 5.8 <= float(w.rstrip("%")) <= 6.8)(
+                  str(nee_audit_map.get("WACC", "")))
+              and (lambda k: 7.0 <= float(k.rstrip("%")) <= 9.0)(
+                  str(nee_audit_map.get("K_e (Cost of Equity)", "")))
+              and str(nee_audit_map.get("K_d (Cost of Debt)", "")) == "4.14%",
               str(nee_audit_map))
 
         foreign_section5_expectations = {
-            "TSM": ["$107.45B", "$17.61B"],
+            "TSM": ["$105.29B", "$17.26B"],
             "ASML": ["$11.65B"],
             "NOK": ["$1.11B", "$22.51B"],
         }

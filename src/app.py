@@ -646,7 +646,7 @@ def load_data_quality_badges(ticker: str, status_map: dict | None = None) -> lis
     equity, equity_period = _latest_balance_equity(ticker)
     if equity is not None and float(equity) <= 0:
         badges.append(
-            f"Negative Equity ({equity_period or 'N/A'}) — ROE/P/B quarantined (N/A)"
+            f"Negative Equity ({equity_period or 'N/A'}) — ROE/P/B/D/E quarantined (N/A)"
         )
     return badges
 
@@ -1777,6 +1777,31 @@ def logo_bytes(ticker: str) -> bytes | None:
 # ---------------------------------------------------------------------------
 # Formatting helpers
 # ---------------------------------------------------------------------------
+
+
+def format_net_debt_state(valuation: dict) -> str | None:
+    """R5.4 — ข้อความ Net Debt 3 สถานะ (None = แสดงตัวเลขตามปกติ)
+
+    - หนี้ $0 (ไม่มีหนี้จริง)          : แถว explicit zero + NO_DEBT_CONCEPT_IN_BS
+    - N/A (รายการหนี้ไม่รู้จัก/คนละงวด) : net_debt=None
+    """
+    flags = list(valuation.get("debt_component_flags") or [])
+    if "NO_DEBT_CONCEPT_IN_BS" in flags:
+        if "CROSS_CHECK_WARNING" in flags:
+            return "หนี้ $0 ⚠ (residual หนี้สินเกินเกณฑ์ — ตรวจสอบ)"
+        return "หนี้ $0 (ไม่มีหนี้จริง)"
+    if valuation.get("net_debt") is None:
+        if "DEBT_PERIOD_MISMATCH" in flags:
+            return "N/A (ข้อมูลหนี้/เงินสดคนละงวด >365 วัน)"
+        return "N/A (พบรายการหนี้ไม่รู้จักหรือข้อมูลคนละงวด)"
+    return None
+
+
+# R5.4-ROIIC: caption บนการ์ด ROIIC เมื่อ guard กัน ΔIC เล็ก/ฐานไม่ปกติ
+_ROIIC_FLAG_CAPTIONS = {
+    "ROIIC_DELTA_IC_TOO_SMALL": "ΔIC < 5% ของฐานลงทุน — ค่าไม่น่าเชื่อถือ",
+    "ROIIC_NONPOSITIVE_IC_START": "Invested Capital ต้นงวด ≤ 0 — คำนวณไม่ได้",
+}
 
 
 def model_metric_cards(valuation: dict) -> list[tuple[str, str]]:
@@ -6177,6 +6202,41 @@ def load_balance_sheet_supplemental(ticker: str, view: str = "annual",
 
     values: dict[str, dict[str, float]] = {}
     period_forms: dict[str, list[str]] = {}
+    # R5.4-DBA: แถว shares จาก cover page (DEI) มี period_end = วัน cover
+    # ไม่ใช่งวดงบ — จับคู่กับงวดด้วยแถวที่ใกล้สุดในหน้าต่างตามชนิดงวด + กรอง
+    # ชนิดงบ (กัน 10-Q cover มาลงคอลัมน์ปีงบ เช่น SOLV FY23):
+    #   annual   = 10-K/10-K/A/20-F/20-F/A/40-F/40-F/A เท่านั้น, ≤110 วัน
+    #   quarterly = 10-Q/10-Q/A/6-K เท่านั้น, ≤50 วัน
+    _annual_share_forms = {"10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A"}
+    _quarter_share_forms = {"10-Q", "10-Q/A", "6-K"}
+    share_rows: list[tuple[str, float]] = sorted(
+        (str(r.get("period_end_date") or "")[:10], float(r["value_usd"]))
+        for r in rows if r.get("line_item") == "ordinary_shares_number"
+        and r.get("value_usd") is not None
+        and ((str(r.get("form_type") or "").upper() in _annual_share_forms)
+             if view == "annual" else
+             (str(r.get("form_type") or "").upper() in _quarter_share_forms))
+    )
+    _share_window_days = 110 if view == "annual" else 50
+
+    def _shares_for_period(period: str) -> float | None:
+        best: tuple[str, float] | None = None
+        try:
+            period_date = date.fromisoformat(period)
+        except ValueError:
+            return None
+        for share_period, value in share_rows:
+            try:
+                share_date = date.fromisoformat(share_period)
+            except ValueError:
+                continue
+            if (share_date < period_date
+                    or (share_date - period_date).days > _share_window_days):
+                continue
+            if best is None or share_period < best[0]:
+                best = (share_period, value)
+        return best[1] if best else None
+
     for row in sorted(rows, key=_filing_sort_key):
         period_end = str(row.get("period_end_date") or "")[:10]
         if not period_end:
@@ -6240,6 +6300,8 @@ def load_balance_sheet_supplemental(ticker: str, view: str = "annual",
             if lease_current is not None and lease_noncurrent is not None:
                 operating_lease = lease_current + lease_noncurrent
         ordinary_shares = period_values.get("ordinary_shares_number")
+        if ordinary_shares is None:
+            ordinary_shares = _shares_for_period(period)
         metrics = {
             "tangible_book_value": tangible,
             "working_capital": working_capital,
@@ -6985,8 +7047,15 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
         existing_caption = card[3] if len(card) > 3 else None
         entry = status_map.get(metric_name)
         status_caption = format_metric_status_badge(entry) if metric_name else ""
-        if negative_equity and label in ("P/B", "ROE (%)"):
+        if negative_equity and label in ("P/B", "ROE (%)", "D/E Ratio"):
             status_caption = "Negative Equity — quarantined (N/A)"
+        if metric_name in ("roiic_3y_pct", "roiic_5y_pct"):
+            _roiic_flag = valuation.get(
+                {"roiic_3y_pct": "roiic_3y_flag",
+                 "roiic_5y_pct": "roiic_5y_flag"}.get(metric_name))
+            if _roiic_flag:
+                status_caption = _ROIIC_FLAG_CAPTIONS.get(
+                    _roiic_flag, _roiic_flag)
         remark_caption = ""
         if adr_ttm_remark and (
             metric_name in ("ttm_eps_diluted", "ttm_revenue", "ttm_fcf")
@@ -7014,7 +7083,7 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
 
     sec_metric_names = (
         "ttm_eps_diluted", "ev_ebitda", None, "ttm_revenue", "ttm_fcf",
-        "roic", "roe", "debt_to_equity", None, None,
+        "roic", "roe", "debt_to_equity", "roiic_3y_pct", "roiic_5y_pct",
         "ttm_fcf", "ttm_fcf", "dividend_yield_pct", None,
     )
     raw_sec_cards = [
@@ -7288,6 +7357,12 @@ def render_valuation(ticker: str) -> None:
         fair_columns[2].caption(
             f"g = 8% · {_fair_value_compare(graham_base, price)}"
         )
+        # R5.4 — สรุปสถานะ Net Debt (หนี้ $0 / N/A / ตัวเลข)
+        net_debt_state = format_net_debt_state(valuation)
+        if net_debt_state:
+            st.caption(f"Net Debt: {net_debt_state}")
+        elif valuation.get("net_debt") is not None:
+            st.caption(f"Net Debt: {format_enterprise_value(valuation.get('net_debt'))}")
 
         anchor = resolve_buy_zone_anchor(
             dcf_fair.get("fair_value"),

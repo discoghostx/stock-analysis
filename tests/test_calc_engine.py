@@ -48,6 +48,8 @@ from src.calc_engine import (  # noqa: E402
     compute_enterprise_value,
     compute_ev_to_ebitda,
     compute_roiic,
+    _roiic_guard_reason,
+    _roiic_values,
     build_ai_analysis_context,
     build_price_zones,
     calculate_dcf_fair_value,
@@ -378,6 +380,44 @@ def main() -> int:
     check("ROIIC: สูตร incremental + ΔIC <= 0",
           close(compute_roiic(200, 100, 1000, 500), 20.0)
           and compute_roiic(200, 100, 1000, 1000) is None)
+    # R5.4-ROIIC guard: ΔIC เล็ก (<5% ของฐาน) / ฐาน <= 0 → None + flag
+    check("ROIIC guard: PM-like ΔIC 1.1% → None + TOO_SMALL flag",
+          compute_roiic(11_955.4, 9_884.0, 33_969.0, 33_605.0) is None
+          and _roiic_guard_reason(33_605.0, 33_969.0)
+          == "ROIIC_DELTA_IC_TOO_SMALL")
+    check("ROIIC guard: small-cap ΔIC 30% คำนวณปกติ (ไม่โดน floor บัง)",
+          close(compute_roiic(120.0, 100.0, 650.0, 500.0), 40.0 / 3.0)
+          and _roiic_guard_reason(500.0, 650.0) is None)
+    check("ROIIC guard: ic_start <= 0 → None + NONPOSITIVE flag",
+          compute_roiic(120.0, 100.0, 300.0, 0.0) is None
+          and _roiic_guard_reason(0.0, 300.0) == "ROIIC_NONPOSITIVE_IC_START"
+          and compute_roiic(120.0, 100.0, 100.0, -200.0) is None
+          and _roiic_guard_reason(-200.0, 100.0) == "ROIIC_NONPOSITIVE_IC_START")
+    check("ROIIC guard: ΔIC <= 0 คง None แบบเดิม (ไม่มี flag)",
+          compute_roiic(200.0, 100.0, 1000.0, 1000.0) is None
+          and _roiic_guard_reason(1000.0, 1000.0) is None
+          and compute_roiic(200.0, 100.0, 900.0, 1000.0) is None
+          and _roiic_guard_reason(1000.0, 900.0) is None)
+    _roiic_annual = {
+        2020: {"operating_income": 8_000.0, "income_tax_expense": 1_600.0,
+               "pretax_income": 8_000.0, "short_term_debt": 2_000.0,
+               "long_term_debt": 10_000.0, "total_equity": 1_000.0,
+               "cash_and_equivalents": 1_000.0},
+        2022: {"operating_income": 10_000.0, "income_tax_expense": 2_000.0,
+               "pretax_income": 10_000.0, "short_term_debt": 5_000.0,
+               "long_term_debt": 30_000.0, "total_equity": -1_000.0,
+               "cash_and_equivalents": 400.0},
+        2025: {"operating_income": 12_000.0, "income_tax_expense": 2_400.0,
+               "pretax_income": 12_000.0, "short_term_debt": 5_500.0,
+               "long_term_debt": 30_000.0, "total_equity": -900.0,
+               "cash_and_equivalents": 700.0},
+    }
+    _r3, _r5, _f3, _f5 = _roiic_values(_roiic_annual)
+    check("ROIIC _roiic_values: 3Y ΔIC 0.9% → None+flag, 5Y คำนวณปกติ",
+          _r3 is None and _f3 == "ROIIC_DELTA_IC_TOO_SMALL"
+          and _r5 is not None and _f5 is None
+          and close(_r5, 3_200.0 / 21_900.0 * 100.0),
+          f"{_r3}/{_r5}/{_f3}/{_f5}")
     check("ROIIC AVGO: 3Y/5Y คำนวณได้",
           avgo.roiic_3y_pct is not None and avgo.roiic_5y_pct is not None,
           f"{avgo.roiic_3y_pct}/{avgo.roiic_5y_pct}")

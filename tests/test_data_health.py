@@ -20,16 +20,18 @@ def _insert_company(conn, ticker, capital_model="asset_heavy"):
     )
 
 
-def _insert_bs(conn, ticker, item, end, value, tag="us-gaap:Test"):
+def _insert_bs(conn, ticker, item, end, value, tag="us-gaap:Test", flags=None):
+    import json
     conn.execute(
         "INSERT INTO canonical_financials (ticker, filing_id, statement_type,"
         " line_item, period_type, period_end_date, duration_days, fiscal_year,"
         " fiscal_period, unit_basis, value_local, value_usd,"
         " reporting_currency, de_cumulation, fx_to_usd, source_taxonomy,"
-        " status, source, source_tag) VALUES"
+        " status, source, source_tag, quality_flags) VALUES"
         " (?, 1, 'BS', ?, 'I', ?, NULL, ?, 'FY', 'currency_amount', ?, ?,"
-        " 'USD', 'NONE', 1.0, 'us-gaap', 'ACTIVE', 'SEC_20F', ?)",
-        (ticker, item, end, int(end[:4]), value, value, tag),
+        " 'USD', 'NONE', 1.0, 'us-gaap', 'ACTIVE', 'SEC_20F', ?, ?)",
+        (ticker, item, end, int(end[:4]), value, value, tag,
+         json.dumps(flags) if flags else "[]"),
     )
 
 
@@ -181,35 +183,78 @@ def test_yahoo_q_pseudo_filing_is_not_sync_lag(tmp_path):
     conn.close()
 
 
-def test_verified_debt_free_is_design(tmp_path):
+def test_explicit_zero_one_side_real_debt_not_design(tmp_path):
+    # ฝั่ง short เป็นหนี้จริง แต่ long เป็น 0-flag → ไม่ใช่ debt-free → ไม่ design
     db_path, conn = _mk(tmp_path)
-    _insert_company(conn, "QUBT")
-    _insert_bs(conn, "QUBT", "total_assets", "2026-09-30", 100.0)
-    _insert_bs(conn, "QUBT", "cash_and_equivalents", "2026-09-30", 50.0)
-    # แถวหนี้เก่า (ถูกไถ่ถอนจริง — ยืนยัน XBRL ว่าไม่มีหนี้แล้ว)
-    _insert_bs(conn, "QUBT", "short_term_debt", "2023-12-31", 5.0)
-    _insert_bs(conn, "QUBT", "long_term_debt", "2022-12-31", 10.0)
-    _insert_metric(conn, "QUBT", "ttm_revenue", status="OK", method="QUARTERS")
+    _insert_company(conn, "ACLS")
+    _insert_bs(conn, "ACLS", "total_assets", "2026-09-30", 100.0)
+    _insert_bs(conn, "ACLS", "cash_and_equivalents", "2026-09-30", 50.0)
+    _insert_bs(conn, "ACLS", "short_term_debt", "2026-09-30", 5.0,
+               tag="ShortTermBorrowings")
+    _insert_bs(conn, "ACLS", "long_term_debt", "2026-09-30", 0.0,
+               tag="EXPLICIT_ZERO", flags=["NO_DEBT_CONCEPT_IN_BS"])
+    _insert_metric(conn, "ACLS", "ttm_revenue", status="OK", method="QUARTERS")
     conn.commit()
-    rows = dh.data_health_rows(db_path)
-    row = next(r for r in rows if r["ticker"] == "QUBT")
-    assert row["category"] == dh.CATEGORY_DESIGN
-    assert "debt-free" in row["note"]
+    row = next(r for r in dh.data_health_rows(db_path) if r["ticker"] == "ACLS")
+    assert row["category"] != dh.CATEGORY_DESIGN
     conn.close()
 
 
-def test_verified_debt_free_new_debt_row_returns_to_tag(tmp_path):
+def test_explicit_zero_rows_are_design(tmp_path):
     db_path, conn = _mk(tmp_path)
-    _insert_company(conn, "QUBT")
-    _insert_bs(conn, "QUBT", "total_assets", "2026-09-30", 100.0)
-    _insert_bs(conn, "QUBT", "cash_and_equivalents", "2026-09-30", 50.0)
-    # แถวหนี้ใหม่กว่า งวดที่ยืนยัน debt-free → ต้องเตือนปกติ (tag)
-    _insert_bs(conn, "QUBT", "long_term_debt", "2026-09-30", 10.0)
-    _insert_metric(conn, "QUBT", "ttm_revenue", status="OK", method="QUARTERS")
+    _insert_company(conn, "ACLS")
+    _insert_bs(conn, "ACLS", "total_assets", "2026-09-30", 100.0)
+    _insert_bs(conn, "ACLS", "cash_and_equivalents", "2026-09-30", 50.0)
+    _insert_bs(conn, "ACLS", "short_term_debt", "2026-09-30", 0.0,
+               tag="EXPLICIT_ZERO", flags=["NO_DEBT_CONCEPT_IN_BS"])
+    _insert_bs(conn, "ACLS", "long_term_debt", "2026-09-30", 0.0,
+               tag="EXPLICIT_ZERO", flags=["NO_DEBT_CONCEPT_IN_BS"])
+    _insert_metric(conn, "ACLS", "ttm_revenue", status="OK", method="QUARTERS")
     conn.commit()
-    rows = dh.data_health_rows(db_path)
-    row = next(r for r in rows if r["ticker"] == "QUBT")
+    row = next(r for r in dh.data_health_rows(db_path) if r["ticker"] == "ACLS")
+    assert row["category"] == dh.CATEGORY_DESIGN
+    assert "หนี้ $0 (ไม่มีหนี้จริง" in row["note"]
+    assert "NO_DEBT_CONCEPT_IN_BS" in row["debt_zero_flags"]
+    conn.close()
+
+
+def test_explicit_zero_with_cross_check_warning_is_tag(tmp_path):
+    db_path, conn = _mk(tmp_path)
+    _insert_company(conn, "ACLS")
+    _insert_bs(conn, "ACLS", "total_assets", "2026-09-30", 100.0)
+    _insert_bs(conn, "ACLS", "cash_and_equivalents", "2026-09-30", 50.0)
+    _insert_bs(conn, "ACLS", "short_term_debt", "2026-09-30", 0.0,
+               tag="EXPLICIT_ZERO",
+               flags=["NO_DEBT_CONCEPT_IN_BS", "CROSS_CHECK_WARNING"])
+    _insert_bs(conn, "ACLS", "long_term_debt", "2026-09-30", 0.0,
+               tag="EXPLICIT_ZERO",
+               flags=["NO_DEBT_CONCEPT_IN_BS", "CROSS_CHECK_WARNING"])
+    _insert_metric(conn, "ACLS", "ttm_revenue", status="OK", method="QUARTERS")
+    conn.commit()
+    row = next(r for r in dh.data_health_rows(db_path) if r["ticker"] == "ACLS")
     assert row["category"] == dh.CATEGORY_TAG
+    assert "residual" in row["note"]
+    conn.close()
+
+
+def test_debt_additive_note_informational_not_tag(tmp_path):
+    # R5.4-DBA: DEBT_ADDITIVE = ข้อมูล (หนี้รวมหลายบรรทัด) ไม่ใช่ error/check
+    db_path, conn = _mk(tmp_path)
+    _insert_company(conn, "PM")
+    _insert_bs(conn, "PM", "total_assets", "2026-09-30", 100.0)
+    _insert_bs(conn, "PM", "cash_and_equivalents", "2026-09-30", 10.0)
+    _insert_bs(conn, "PM", "short_term_debt", "2026-09-30", 5.853,
+               tag="ShortTermBorrowings+LongTermDebtAndCapitalLeaseObligationsCurrent",
+               flags=["DEBT_ADDITIVE"])
+    _insert_bs(conn, "PM", "long_term_debt", "2026-09-30", 41.709,
+               tag="LongTermDebtAndCapitalLeaseObligations")
+    _insert_metric(conn, "PM", "ttm_revenue", status="OK", method="QUARTERS")
+    conn.commit()
+    row = next(r for r in dh.data_health_rows(db_path) if r["ticker"] == "PM")
+    assert row["category"] == dh.CATEGORY_OK
+    assert "หนี้รวมหลายบรรทัด (DEBT_ADDITIVE)" in row["note"]
+    assert ("ShortTermBorrowings+LongTermDebtAndCapitalLeaseObligationsCurrent"
+            in row["note"])
     conn.close()
 
 

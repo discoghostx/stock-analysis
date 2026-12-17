@@ -6,3 +6,7 @@ __pycache__/
 tmp/
 data/backups/
 data/logos/
+
+# runtime cache — เขียนใหม่ทุก ingest (กันปนใน repo)
+data/product_descriptions_cache.json
+data/product_summary_errors.log
