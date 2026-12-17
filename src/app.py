@@ -6827,6 +6827,226 @@ _FIN_NEG = "#f87171"
 _FIN_FONT = '"IBM Plex Sans Thai", "Inter", system-ui, -apple-system, sans-serif'
 _FIN_MONO = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
 
+# R5.6: Global Dark Theme — แชร์ทั้งแอป (แม่แบบจาก R5.5 หน้างบการเงิน)
+_GLOBAL_DARK_CSS = """
+<style>
+:root {
+  --fin-bg: #0e1117; --fin-panel: #141923; --fin-surface: #1b2230;
+  --fin-hover: #222b3c; --fin-border: #2a3342; --fin-text: #e6edf3;
+  --fin-muted: #8b949e;
+}
+html, body, .stApp, [class*="css"] {
+  font-family: "IBM Plex Sans Thai", "Inter", system-ui, -apple-system,
+               BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", sans-serif;
+}
+[data-testid="stMetricValue"], [data-testid="stMetric"],
+[data-testid="stCaptionContainer"], code, pre, .stDataFrame {
+  font-variant-numeric: tabular-nums;
+}
+[data-testid="stCaptionContainer"] { color: #8b949e; }
+.stApp a { color: #38bdf8; }
+[data-testid="stAlert"] {
+  background-color: #141923; border: 1px solid #2a3342;
+  border-radius: 10px;
+}
+[data-testid="stExpander"] details {
+  background-color: #141923; border: 1px solid #2a3342;
+  border-radius: 10px;
+}
+[data-testid="stMetric"] {
+  background-color: #141923; border: 1px solid #2a3342;
+  border-radius: 10px; padding: 0.5rem 0.6rem;
+}
+[data-testid="stMetricLabel"] { color: #8b949e; }
+div[data-testid="stHorizontalBlock"] > div[data-testid="column"] {
+  gap: 0.4rem;
+}
+div[data-baseweb="select"] > div, div[data-baseweb="base-input"] {
+  background-color: #1b2230; border-color: #3a4659; color: #e6edf3;
+}
+button[kind="secondary"], .stButton button, .stDownloadButton button {
+  background-color: #1b2230; color: #e6edf3; border: 1px solid #3a4659;
+}
+.stTabs [data-baseweb="tab-list"] { gap: 6px; }
+.stTabs [data-baseweb="tab"] {
+  background-color: #141923; border: 1px solid #2a3342; border-radius: 8px;
+  color: #8b949e; padding: 6px 12px;
+}
+.stTabs [aria-selected="true"] {
+  background-color: #172a45 !important; color: #e0f2fe !important;
+  border-color: rgba(56, 189, 248, 0.45) !important;
+}
+/* Health badge chips (Overview) */
+.fin-badge { display: inline-block; font-size: 10.5px; font-weight: 600;
+  padding: 1px 8px; border-radius: 999px; margin-top: 2px; }
+.fin-badge-good { background: rgba(34,197,94,0.14); color: #4ade80;
+  border: 1px solid rgba(34,197,94,0.35); }
+.fin-badge-mid { background: rgba(245,158,11,0.14); color: #fbbf24;
+  border: 1px solid rgba(245,158,11,0.35); }
+.fin-badge-bad { background: rgba(239,68,68,0.14); color: #f87171;
+  border: 1px solid rgba(239,68,68,0.35); }
+.fin-badge-info { background: rgba(56,189,248,0.12); color: #7dd3fc;
+  border: 1px solid rgba(56,189,248,0.32); }
+.fin-badge-na { background: rgba(148,163,184,0.12); color: #94a3b8;
+  border: 1px solid rgba(148,163,184,0.3); }
+.fin-group-head { font-size: 0.95rem; font-weight: 700; color: #e6edf3;
+  margin: 0.55rem 0 0.3rem 4px; padding-left: 8px;
+  border-left: 3px solid #38bdf8; }
+/* ---- R5.6 Overview: banners / chips / legend ---- */
+.fin-banners { display: grid; grid-template-columns: 1fr 1fr;
+  gap: 12px; margin: 8px 0 10px; }
+.fin-banner { background: #141923; border: 1px solid #2a3342;
+  border-left: 4px solid #94a3b8; border-radius: 10px;
+  padding: 13px 16px; }
+.fin-banner-green { border-left-color: #22c55e;
+  background: linear-gradient(90deg, rgba(34,197,94,0.08), #141923 45%); }
+.fin-banner-amber { border-left-color: #f59e0b;
+  background: linear-gradient(90deg, rgba(245,158,11,0.08), #141923 45%); }
+.fin-banner-red { border-left-color: #ef4444;
+  background: linear-gradient(90deg, rgba(239,68,68,0.08), #141923 45%); }
+.fin-banner-top { display: flex; align-items: center;
+  justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+.fin-banner-label { display: flex; align-items: center; gap: 8px;
+  flex-wrap: wrap; }
+.fin-banner-name { font-size: 13px; font-weight: 700; color: #e6edf3; }
+.fin-banner-score { font-size: 22px; font-weight: 700; }
+.fin-banner-score.green { color: #4ade80; }
+.fin-banner-score.amber { color: #fbbf24; }
+.fin-banner-score.red { color: #f87171; }
+.fin-banner-score.slate { color: #94a3b8; }
+.fin-banner-track { height: 7px; border-radius: 999px;
+  background: #1d2534; overflow: hidden; margin-bottom: 7px; }
+.fin-banner-fill { height: 100%; border-radius: 999px; }
+.fin-banner-fill.green { background: #22c55e; }
+.fin-banner-fill.amber { background: #f59e0b; }
+.fin-banner-fill.red { background: #ef4444; }
+.fin-banner-desc { font-size: 11.5px; color: #8b949e; }
+.fin-chip { display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11px; font-weight: 600; padding: 2px 8px;
+  border-radius: 999px; border: 1px solid #2a3342;
+  background: #1b2230; color: #b8c2d1; white-space: nowrap; }
+.fin-chip.green { background: rgba(34,197,94,0.14);
+  border-color: rgba(34,197,94,0.36); color: #4ade80; }
+.fin-chip.amber { background: rgba(245,158,11,0.14);
+  border-color: rgba(245,158,11,0.36); color: #fbbf24; }
+.fin-chip.red { background: rgba(239,68,68,0.14);
+  border-color: rgba(239,68,68,0.38); color: #f87171; }
+.fin-chip.slate { background: rgba(100,116,139,0.16);
+  border-color: rgba(100,116,139,0.36); color: #cbd5e1; }
+.fin-chip.blue { background: rgba(56,189,248,0.12);
+  border-color: rgba(56,189,248,0.32); color: #7dd3fc; }
+.fin-legend { display: flex; flex-wrap: wrap; align-items: center;
+  gap: 10px; padding: 8px 12px; border-radius: 7px;
+  background: #141923; border: 1px solid #2a3342;
+  margin: 6px 0 12px; font-size: 11.5px; color: #b8c2d1; }
+.fin-legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.fin-dot { width: 7px; height: 7px; border-radius: 50%;
+  display: inline-block; }
+.fin-dot-good { background: #22c55e; }
+.fin-dot-mid { background: #f59e0b; }
+.fin-dot-bad { background: #ef4444; }
+.fin-dot-na { background: #64748b; }
+/* ---- R5.6 Overview: metric card grids ---- */
+.fin-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0,1fr));
+  gap: 10px; margin-bottom: 12px; }
+.fin-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0,1fr));
+  gap: 10px; margin-bottom: 12px; }
+.fin-mc { position: relative; background: #141923;
+  border: 1px solid #2a3342; border-left: 3px solid #64748b;
+  border-radius: 10px; padding: 12px 14px; min-height: 112px;
+  display: flex; flex-direction: column; justify-content: space-between;
+  transition: background 0.15s ease, border-color 0.15s ease; }
+.fin-mc:hover { background: #222b3c; border-color: #3a4659; }
+.fin-mc-green { border-left-color: #22c55e; }
+.fin-mc-amber { border-left-color: #f59e0b; }
+.fin-mc-red { border-left-color: #ef4444; }
+.fin-mc-slate { border-left-color: #64748b; }
+.fin-mc-top { display: flex; align-items: flex-start;
+  justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.fin-mc-name { font-size: 12px; font-weight: 600; color: #b8c2d1;
+  line-height: 1.3; }
+.fin-mc-badge { font-size: 10.5px; font-weight: 600; padding: 1.5px 7px;
+  border-radius: 999px; white-space: nowrap; flex-shrink: 0; }
+.fin-mc-badge.green { background: rgba(34,197,94,0.14); color: #4ade80;
+  border: 1px solid rgba(34,197,94,0.36); }
+.fin-mc-badge.amber { background: rgba(245,158,11,0.14); color: #fbbf24;
+  border: 1px solid rgba(245,158,11,0.36); }
+.fin-mc-badge.red { background: rgba(239,68,68,0.14); color: #f87171;
+  border: 1px solid rgba(239,68,68,0.38); }
+.fin-mc-badge.slate { background: rgba(100,116,139,0.16); color: #cbd5e1;
+  border: 1px solid rgba(100,116,139,0.36); }
+.fin-mc-tag { display: inline-flex; align-items: center; gap: 4px;
+  font-size: 9.5px; font-weight: 700; padding: 1px 5px; margin-left: 5px;
+  border-radius: 4px; background: rgba(245,158,11,0.2); color: #fbbf24;
+  border: 1px solid rgba(245,158,11,0.45); }
+.fin-mc-val { font-size: 24px; font-weight: 700; color: #f8fafc;
+  line-height: 1.15; margin-bottom: 8px; }
+.fin-gauge { position: relative; height: 5px; border-radius: 999px;
+  background: #1d2534; margin-bottom: 7px; overflow: visible; }
+.fin-gauge-zones { display: flex; width: 100%; height: 100%;
+  border-radius: 999px; overflow: hidden; opacity: 0.78; }
+.fin-gauge-zones span { height: 100%; display: block; }
+.gz-g { background: rgba(34,197,94,0.75); }
+.gz-a { background: rgba(245,158,11,0.75); }
+.gz-r { background: rgba(239,68,68,0.75); }
+.fin-gauge-marker { position: absolute; top: 50%;
+  transform: translate(-50%, -50%); width: 10px; height: 10px;
+  border-radius: 50%; background: #ffffff; border: 2px solid #0b0e14;
+  box-shadow: 0 0 0 1px rgba(255,255,255,0.45); }
+.fin-mc-note { font-size: 11px; color: #8b949e; line-height: 1.35; }
+/* ---- R5.6 Overview: FY table / Yahoo strip ---- */
+.fin-fy-head { display: flex; flex-wrap: wrap; align-items: center;
+  justify-content: space-between; gap: 8px; margin: 10px 0 8px; }
+.fin-fy-title { font-size: 13px; font-weight: 700; color: #e6edf3;
+  display: flex; align-items: center; gap: 8px; }
+table.fin-fy-table { width: 100%; border-collapse: collapse; min-width: 760px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums; font-size: 14.5px; }
+table.fin-fy-table th { text-align: left; font-size: 11px; font-weight: 600;
+  color: #8b949e; padding: 8px 10px; border-bottom: 1px solid #2a3342;
+  white-space: nowrap;
+  font-family: "IBM Plex Sans Thai", "Inter", system-ui, sans-serif; }
+table.fin-fy-table td { padding: 10px; font-weight: 700; color: #f8fafc;
+  white-space: nowrap; }
+.fin-fy-sub { display: block; font-size: 10px; font-weight: 500;
+  color: #8b949e; margin-top: 2px; }
+/* ---- R5.6 Overview: Yahoo snapshot grid ---- */
+.fin-snap-grid { display: grid; grid-template-columns: repeat(4, minmax(0,1fr));
+  gap: 12px; margin-bottom: 10px; }
+.fin-snap-card { background: #1b2230; border: 1px solid #2a3342;
+  border-radius: 7px; padding: 11px 13px; }
+.fin-snap-title { font-size: 11.5px; color: #8b949e; margin-bottom: 4px; }
+.fin-snap-val { font-size: 21px; font-weight: 700; color: #f8fafc;
+  line-height: 1.2; margin-bottom: 6px; }
+.fin-snap-val-range { font-size: 16.5px; margin-bottom: 9px; }
+.fin-range-track { position: relative; height: 5px; border-radius: 999px;
+  background: #232c3d; margin-bottom: 5px; }
+.fin-range-fill { position: absolute; left: 0; top: 0; height: 100%;
+  border-radius: 999px; background: linear-gradient(90deg, #3b82f6, #22c55e); }
+.fin-range-dot { position: absolute; top: 50%;
+  transform: translate(-50%, -50%); width: 11px; height: 11px;
+  border-radius: 50%; background: #f8fafc; border: 2px solid #22c55e;
+  box-shadow: 0 0 0 2px rgba(17, 22, 31, 0.9); }
+.fin-range-meta { display: flex; justify-content: space-between;
+  font-size: 10.5px; color: #8b949e; }
+.fin-sec-strip { display: grid; grid-template-columns: repeat(4, minmax(0,1fr));
+  gap: 10px; padding-top: 10px; border-top: 1px dashed #2a3342; }
+.fin-sec-kpi { display: flex; align-items: baseline; justify-content: space-between;
+  gap: 8px; padding: 4px 8px; border-radius: 6px;
+  background: rgba(255,255,255,0.015); }
+.fin-sec-kpi-label { font-size: 11.5px; color: #8b949e; white-space: nowrap; }
+.fin-sec-kpi-right { text-align: right; }
+.fin-sec-kpi-val { font-size: 13.5px; font-weight: 600; color: #e6edf3; }
+.fin-sec-kpi-sub { font-size: 10px; color: #8b949e; margin-left: 5px; }
+@media (max-width: 1080px) {
+  .fin-snap-grid, .fin-grid-4, .fin-sec-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fin-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fin-banners { grid-template-columns: 1fr; }
+}
+</style>
+"""
+
 _FIN_CSS = """
 <style>
 .fin-table-card {
@@ -7534,6 +7754,251 @@ def render_dcf_sensitivity(valuation: dict, growth_pct: float,
     )
 
 
+# ---------------------------------------------------------------------------
+# R5.6: Overview health-dashboard (mockup design) — display-only rules
+# ---------------------------------------------------------------------------
+# ทิศทาง: "low_good" = ยิ่งต่ำยิ่งดี, "high_good" = ยิ่งสูงยิ่งดี,
+# "inverted" = กลับด้าน (high_good แบบกลับ), "info" = ไม่ให้เกรด
+# gauge: (lo, hi, zone_colors, zone_widths) สเกลสำหรับแถบวัด; None = ไม่มีแถบ
+_OVERVIEW_HEALTH_RULES: dict[str, dict] = {
+    "trailing_pe":   {"kind": "low_good", "good": 18.0, "warn": 25.0,
+                      "gauge": (0, 50, ("gz-g", "gz-a", "gz-r"), (35, 25, 40)),
+                      "note": "< 18x ถูก · 18–25x กลาง · > 25x แพง",
+                      "badge": {"good": "ถูก", "mid": "ปานกลาง", "bad": "แพง"}},
+    "ev_to_ebitda":  {"kind": "low_good", "good": 12.0, "warn": 18.0,
+                      "gauge": (0, 35, ("gz-g", "gz-a", "gz-r"), (35, 25, 40)),
+                      "note": "< 12x ถูก · 12–18x กลาง · > 18x แพง",
+                      "badge": {"good": "ถูก", "mid": "ปานกลาง", "bad": "แพง"}},
+    "ps_ratio":      {"kind": "low_good", "good": 3.0, "warn": 6.0,
+                      "gauge": (0, 12, ("gz-g", "gz-a", "gz-r"), (30, 30, 40)),
+                      "note": "< 3x ถูก · 3–6x กลาง · > 6x แพง (ดูคู่ Margin)",
+                      "badge": {"good": "ถูก", "mid": "ปานกลาง", "bad": "แพง"}},
+    "p_fcf":         {"kind": "low_good", "good": 18.0, "warn": 25.0,
+                      "gauge": (0, 50, ("gz-g", "gz-a", "gz-r"), (35, 25, 40)),
+                      "note": "< 18x ถูก · 18–25x กลาง · > 25x แพง",
+                      "badge": {"good": "ถูก", "mid": "ปานกลาง", "bad": "แพง"}},
+    "pb_ratio":      {"kind": "buyback_context",
+                      "gauge": (0, 50, ("gz-g", "gz-a", "gz-r"), (25, 45, 30)),
+                      "note": "Buyback / Asset-Light กดส่วนทุนให้บาง — ดูบริบท",
+                      "badge": {"good": "ดูบริบท", "mid": "ดูบริบท", "bad": "ดูบริบท"}},
+    "fcf_yield_pct": {"kind": "inverted", "good": 5.0, "warn": 3.0,
+                      "gauge": (0, 10, ("gz-r", "gz-a", "gz-g"), (35, 30, 35)),
+                      "note": "> 5% สูง (ถูก) · 3–5% กลาง · < 3% ต่ำ (ตึง)",
+                      "badge": {"good": "สูง (ถูก)", "mid": "กลาง", "bad": "ต่ำ (ตึง)"}},
+    "roic_pct":      {"kind": "high_good", "good": 15.0, "warn": 8.0,
+                      "gauge": (0, 30, ("gz-r", "gz-a", "gz-g"), (20, 25, 55)),
+                      "note": "> 15% ดีเยี่ยม · 8–15% พอใช้ · < 8% อ่อน",
+                      "badge": {"good": "ดีเยี่ยม", "mid": "พอใช้", "bad": "อ่อน"}},
+    "roe_pct":       {"kind": "high_good", "good": 20.0, "warn": 10.0,
+                      "gauge": (0, 40, ("gz-r", "gz-a", "gz-g"), (20, 25, 55)),
+                      "note": "> 20% ดีเยี่ยม · 10–20% พอใช้ · < 10% อ่อน",
+                      "badge": {"good": "ดีเยี่ยม", "mid": "พอใช้", "bad": "อ่อน"}},
+    "fcf_margin_pct": {"kind": "high_good", "good": 15.0, "warn": 8.0,
+                      "gauge": (0, 30, ("gz-r", "gz-a", "gz-g"), (20, 25, 55)),
+                      "note": "> 15% ดีเยี่ยม · 8–15% พอใช้ · < 8% อ่อน",
+                      "badge": {"good": "ดีเยี่ยม", "mid": "พอใช้", "bad": "อ่อน"}},
+    "de_ratio":      {"kind": "low_good", "good": 1.0, "warn": 2.0,
+                      "gauge": (0, 3, ("gz-g", "gz-a", "gz-r"), (40, 30, 30)),
+                      "note": "< 1.0x แข็งแกร่ง · 1.0–2.0x กลาง · > 2.0x ภาระสูง",
+                      "badge": {"good": "แข็งแกร่ง", "mid": "ปานกลาง", "bad": "ภาระสูง"}},
+    "roiic_3y_pct":  {"kind": "high_good", "good": 15.0, "warn": 8.0,
+                      "gauge": (0, 40, ("gz-r", "gz-a", "gz-g"), (20, 25, 55)),
+                      "note": "> 15% สูง · 8–15% พอใช้ · < 8% อ่อน — เช็กขนาด ΔIC ประกอบ",
+                      "badge": {"good": "สูงมาก", "mid": "พอใช้", "bad": "อ่อน"}},
+    "roiic_5y_pct":  {"kind": "high_good", "good": 15.0, "warn": 8.0,
+                      "gauge": (0, 40, ("gz-r", "gz-a", "gz-g"), (20, 25, 55)),
+                      "note": "> 15% สูง · 8–15% พอใช้ · < 8% อ่อน — เช็กขนาด ΔIC ประกอบ",
+                      "badge": {"good": "สูงมาก", "mid": "พอใช้", "bad": "อ่อน"}},
+    "ccc_days":      {"kind": "low_good", "good": 30.0, "warn": 75.0,
+                      "gauge": (-80, 90, ("gz-g", "gz-a", "gz-r"), (45, 30, 25)),
+                      "note": "< 30 วันดี (ติดลบ = เยี่ยม) · 30–75 กลาง · > 75 ช้า",
+                      "badge": {"good": "ดีเยี่ยม", "mid": "กลาง", "bad": "หมุนช้า"}},
+    "sbc_pct_revenue": {"kind": "low_good", "good": 2.0, "warn": 5.0,
+                      "gauge": (0, 10, ("gz-g", "gz-a", "gz-r"), (35, 35, 30)),
+                      "note": "< 2% เจือจางต่ำ · 2–5% ปานกลาง · > 5% สูง",
+                      "badge": {"good": "เจือจางต่ำ", "mid": "ปานกลาง", "bad": "สูง"}},
+    "dividend_yield_pct": {"kind": "info", "gauge": None,
+                      "note": "ไม่ให้เกรด — ใช้เปรียบเทียบเฉพาะหุ้นสายปันผล",
+                      "badge": {"good": "ข้อมูลบริบท", "mid": "ข้อมูลบริบท",
+                                "bad": "ข้อมูลบริบท"}},
+    "enterprise_value": {"kind": "info", "gauge": None,
+                      "note": "ไม่ให้เกรด — ใช้ดูขนาดกิจการและเป็นตัวตั้ง EV/EBITDA",
+                      "badge": {"good": "ข้อมูลขนาด", "mid": "ข้อมูลขนาด",
+                                "bad": "ข้อมูลขนาด"}},
+}
+
+_OVERVIEW_GROUPS: list[dict] = [
+    {
+        "title": "กลุ่ม 1 — ความถูก–แพง (Valuation Multiples)",
+        "grid": "fin-grid-3", "summary_kind": "valuation",
+        "items": [
+            ("Trailing P/E", "trailing_pe", "ratio"),
+            ("EV/EBITDA", "ev_to_ebitda", "ratio"),
+            ("P/S", "ps_ratio", "ratio"),
+            ("P/FCF", "p_fcf", "ratio"),
+            ("P/B", "pb_ratio", "ratio"),
+            ("FCF Yield (%)", "fcf_yield_pct", "percent"),
+        ],
+    },
+    {
+        "title": "กลุ่ม 2 — คุณภาพและฐานะการเงิน (Quality & Balance Sheet)",
+        "grid": "fin-grid-3", "summary_kind": "quality",
+        "items": [
+            ("ROIC (%)", "roic_pct", "percent"),
+            ("ROE (%)", "roe_pct", "percent"),
+            ("FCF Margin (%)", "fcf_margin_pct", "percent"),
+            ("D/E Ratio", "de_ratio", "ratio"),
+            ("ROIIC 3Y (%)", "roiic_3y_pct", "percent"),
+            ("ROIIC 5Y (%)", "roiic_5y_pct", "percent"),
+        ],
+    },
+    {
+        "title": "กลุ่ม 3 — ประสิทธิภาพเงินทุน & ข้อมูลบริบท (Efficiency & Context)",
+        "grid": "fin-grid-4", "summary_kind": "info",
+        "items": [
+            ("Cash Conversion Cycle (วัน)", "ccc_days", "raw"),
+            ("SBC % of Revenue", "sbc_pct_revenue", "percent"),
+            ("Dividend Yield (%)", "dividend_yield_pct", "percent"),
+            ("Enterprise Value", "enterprise_value", "ev"),
+        ],
+    },
+]
+
+_ROIIC_FLAG_CAPTIONS = {
+    "ROIIC_DELTA_IC_TOO_SMALL": "ΔIC < 5% ของฐานลงทุน — งดให้เกรด (ป้องกันตัวเลขหลอกตาจากการหารฐานเล็ก)",
+    "ROIIC_NONPOSITIVE_IC_START": "ฐานลงทุนเริ่มต้น ≤ 0 — งดให้เกรด (N/A)",
+    "ROIIC_NEGATIVE_DELTA_IC": "ΔIC ≤ 0 — งดคำนวณ",
+}
+
+
+def _overview_metric_level(key: str, value: float | None,
+                           negative_equity: bool,
+                           flag: str | None) -> tuple[str, str]:
+    """คืน (level, note) — level ∈ {good, mid, bad, info, na}."""
+    rule = _OVERVIEW_HEALTH_RULES.get(key, {})
+    kind = rule.get("kind")
+    if key in ("pb_ratio", "roe_pct", "de_ratio") and negative_equity:
+        return ("na", "Negative Equity — quarantined (N/A) ไม่ให้เกรด")
+    if kind == "info":
+        return ("info", "ไม่ให้เกรด (ข้อมูลบริบท / ขนาด)")
+    if value is None:
+        if flag:
+            return ("na", _ROIIC_FLAG_CAPTIONS.get(
+                str(flag), f"Guard: {flag}"))
+        return ("na", "ไม่มีข้อมูล — ไม่ให้เกรด")
+    if flag:
+        return ("na", _ROIIC_FLAG_CAPTIONS.get(
+            str(flag), f"Guard: {flag}"))
+    if kind == "buyback_context":
+        return ("mid", "ซื้อหุ้นคืน/Asset-Light กดส่วนทุนให้บาง — ดูบริบท ไม่ฟันธง")
+    good, warn = rule.get("good"), rule.get("warn")
+    if good is None or warn is None:
+        return ("info", "ไม่ให้เกรด")
+    if kind in ("high_good",):
+        if value >= good:
+            return ("good", rule.get("note", ""))
+        if value >= warn:
+            return ("mid", rule.get("note", ""))
+        return ("bad", rule.get("note", ""))
+    if kind in ("low_good", "inverted"):
+        if kind == "low_good":
+            if value <= good:
+                return ("good", rule.get("note", ""))
+            if value <= warn:
+                return ("mid", rule.get("note", ""))
+            return ("bad", rule.get("note", ""))
+        # inverted (fcf_yield): ยิ่งสูงยิ่งดี — good/warn เป็นขอบเขตแบบ inverted
+        if value >= good:
+            return ("good", rule.get("note", ""))
+        if value >= warn:
+            return ("mid", rule.get("note", ""))
+        return ("bad", rule.get("note", ""))
+    return ("info", "")
+
+
+def _overview_gauge_html(key: str, value: float | None, level: str) -> str:
+    rule = _OVERVIEW_HEALTH_RULES.get(key, {})
+    spec = rule.get("gauge")
+    if spec is None or value is None or level == "na":
+        return ""
+    lo, hi, zones, widths = spec
+    marker = min(max((float(value) - lo) / (hi - lo) * 100.0, 2.0), 98.0)
+    spans = "".join(
+        f'<span class="{zone}" style="width:{width}%"></span>'
+        for zone, width in zip(zones, widths)
+    )
+    return (
+        f'<div class="fin-gauge"><div class="fin-gauge-zones">{spans}</div>'
+        f'<div class="fin-gauge-marker" style="left:{marker:.1f}%"></div></div>'
+    )
+
+
+_LEVEL_BADGE_CLS = {"good": "green", "mid": "amber", "bad": "red",
+                    "info": "slate", "na": "slate"}
+
+
+def _overview_card_html(label: str, key: str, value: float | None,
+                        level: str, note: str, badge: str,
+                        formatted: str, flag: str | None = None) -> str:
+    cls = _LEVEL_BADGE_CLS[level]
+    special = ""
+    if flag:
+        special = '<span class="fin-mc-tag">Guard</span>'
+    if level == "na" and flag is None and value is not None:
+        special = ""
+    gauge = _overview_gauge_html(key, value, level)
+    return (
+        f'<div class="fin-mc fin-mc-{cls}">'
+        f'<div class="fin-mc-top"><div class="fin-mc-name">{label}</div>'
+        f'<span class="fin-mc-badge {cls}">{badge}{special}</span></div>'
+        f'<div class="fin-mc-val tabular">{formatted}</div>'
+        f'<div>{gauge}<div class="fin-mc-note">{note}</div></div>'
+        f'</div>'
+    )
+
+
+def _overview_format_value(key: str, value: float | None,
+                           valuation: dict) -> str:
+    if key == "enterprise_value":
+        return format_enterprise_value(valuation.get("enterprise_value"))
+    if key == "ccc_days":
+        return f"{value:,.2f}" if value is not None else "N/A"
+    if key == "dividend_yield_pct":
+        return format_metric(value, "percent")
+    if key == "sbc_pct_revenue":
+        return f"{value:,.2f}%" if value is not None else "N/A"
+    kind = "ratio"
+    for _label, _key, _kind in (
+            item for group in _OVERVIEW_GROUPS for item in group["items"]):
+        if _key == key:
+            kind = _kind
+            break
+    return format_metric(value, kind)
+
+
+def _overview_banner_html(title: str, score: float | None, verdict: str,
+                          desc: str) -> str:
+    if score is None:
+        cls, chip_cls, chip, bar = "slate", "slate", "N/A — ไม่ให้คะแนน", 0
+    elif score >= 70:
+        cls, chip_cls, chip, bar = "green", "green", "ดี / ถูก", min(100.0, score)
+    elif score >= 40:
+        cls, chip_cls, chip, bar = "amber", "amber", "ปานกลาง / ดูบริบท", min(100.0, score)
+    else:
+        cls, chip_cls, chip, bar = "red", "red", "แพง / อ่อน", max(0.0, score)
+    score_text = f"{score:.0f}%" if score is not None else "N/A"
+    return (
+        f'<div class="fin-banner fin-banner-{cls}">'
+        f'<div class="fin-banner-top"><div class="fin-banner-label">'
+        f'<span class="fin-banner-name">{title}</span>'
+        f'<span class="fin-chip {chip_cls}">{chip}</span></div>'
+        f'<span class="fin-banner-score {cls} tabular">{score_text}</span></div>'
+        f'<div class="fin-banner-track"><div class="fin-banner-fill {cls}" '
+        f'style="width:{bar:.1f}%"></div></div>'
+        f'<div class="fin-banner-desc">{desc}</div></div>'
+    )
+
+
 def render_multiples_overview(ticker: str, valuation: dict | None = None) -> None:
     """Overview ratios/quality cards moved out of the Valuation Engine tab."""
     if valuation is None:
@@ -7580,16 +8045,41 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
     definitions = get_ratio_definitions(valuation.get("capital_model"))
     quality_score_value = valuation.get("quality_score_pct")
     valuation_score_value = valuation.get("valuation_score_pct")
-    quality_text = (f"{quality_score_value:.0f}%"
-                    if quality_score_value is not None else "N/A")
-    valuation_text = (f"{valuation_score_value:.0f}%"
-                      if valuation_score_value is not None else "N/A")
-    verdict_columns = st.columns(2)
-    verdict_columns[0].success(
-        f"Quality: {valuation.get('quality_verdict')} ({quality_text})"
+    # R5.6: Health banners + legend (สีตามคะแนนจริง — แพง/อ่อน = แดง)
+    _quality_desc = (
+        "ROIC · ROE · FCF Margin · D/E · CCC เทียบเกณฑ์มาตรฐาน"
+        if quality_score_value is not None
+        else "คะแนนคุณภาพไม่พร้อม — แสดงเฉพาะตัวเลขดิบ"
     )
-    verdict_columns[1].success(
-        f"Valuation: {valuation.get('valuation_verdict')} ({valuation_text})"
+    _val_desc = (
+        "ตัวคูณ TTM เทียบเกณฑ์มาตรฐาน — P/E, EV/EBITDA, P/S, P/FCF"
+        if valuation_score_value is not None
+        else "คะแนน Valuation ไม่พร้อม — แสดงเฉพาะตัวเลขดิบ"
+    )
+    _banner_html = (
+        _overview_banner_html("Quality Score", quality_score_value,
+                              str(valuation.get("quality_verdict") or ""),
+                              _quality_desc)
+        + _overview_banner_html("Valuation Score", valuation_score_value,
+                                str(valuation.get("valuation_verdict") or ""),
+                                _val_desc)
+    )
+    st.markdown(f'<div class="fin-banners">{_banner_html}</div>',
+                unsafe_allow_html=True)
+    st.markdown(
+        '<div class="fin-legend">'
+        '<span class="fin-legend-item"><span class="fin-dot fin-dot-good"></span>'
+        'ดี / ถูก</span>'
+        '<span class="fin-legend-item"><span class="fin-dot fin-dot-mid"></span>'
+        'ปานกลาง / ต้องดูบริบท</span>'
+        '<span class="fin-legend-item"><span class="fin-dot fin-dot-bad"></span>'
+        'แพง / เสี่ยง</span>'
+        '<span class="fin-legend-item"><span class="fin-dot fin-dot-na"></span>'
+        'ข้อมูลบริบท / N/A (ไม่ให้เกรด)</span>'
+        '<span style="margin-left:auto;color:#7c899e;">'
+        'เกณฑ์มาตรฐานหุ้นใหญ่ — ปรับตาม Sector ได้ภายหลัง</span>'
+        '</div>',
+        unsafe_allow_html=True,
     )
 
     st.markdown("**[SEC EDGAR]**")
@@ -7600,6 +8090,8 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
     )
     if quality_badges:
         st.caption("Data quality: " + " · ".join(quality_badges))
+    if adr_ttm_remark:
+        st.caption(f"Remark: {adr_ttm_remark}")
     as_reported_lines: list[str] = []
     for _metric_name, _entry in status_map.items():
         _as_rec = _entry.get("as_reported") or {}
@@ -7668,124 +8160,84 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
         custom_help = card[2] if len(card) > 2 else None
         return (label, card[1], custom_help, caption_text)
 
-    sec_metric_names = (
-        "ttm_eps_diluted", "ev_ebitda", None, "ttm_revenue", "ttm_fcf",
-        "roic", "roe", "debt_to_equity", "roiic_3y_pct", "roiic_5y_pct",
-        "ttm_fcf", "ttm_fcf", "dividend_yield_pct", None,
-    )
-    raw_sec_cards = [
-        ("Trailing P/E", format_metric(valuation.get("trailing_pe"), "ratio")),
-        ("EV/EBITDA", format_metric(valuation.get("ev_to_ebitda"), "ratio")),
-        ("P/B", format_metric(valuation.get("pb_ratio"), "ratio")),
-        ("P/S", format_metric(valuation.get("ps_ratio"), "ratio")),
-        ("P/FCF", format_metric(valuation.get("p_fcf"), "ratio")),
-        ("ROIC (%)", format_metric(valuation.get("roic_pct"), "percent")),
-        ("ROE (%)", format_metric(valuation.get("roe_pct"), "percent")),
-        ("D/E Ratio", format_metric(valuation.get("de_ratio"), "ratio")),
-        ("ROIIC 3Y (%)", format_metric(valuation.get("roiic_3y_pct"), "percent")),
-        ("ROIIC 5Y (%)", format_metric(valuation.get("roiic_5y_pct"), "percent")),
-        ("FCF Yield (%)", format_metric(valuation.get("fcf_yield_pct"), "percent")),
-        ("FCF Margin (%)", format_metric(valuation.get("fcf_margin_pct"), "percent")),
-        ("Dividend Yield (%)", format_metric(valuation.get("dividend_yield_pct"), "percent")),
-        ("Enterprise Value", format_enterprise_value(valuation.get("enterprise_value"))),
-    ]
-    sec_cards = [
-        _decorate_card(card, metric_name)
-        for card, metric_name in zip(raw_sec_cards, sec_metric_names)
-    ]
-    for row_start in range(0, len(sec_cards), 5):
-        sec_row_columns = st.columns(5, gap="small")
-        _fill_metric_columns(
-            sec_row_columns, sec_cards[row_start:row_start + 5], definitions
-        )
+    # R5.6: grouped health cards (3 กลุ่ม: Valuation / Quality / Efficiency)
+    _flag_keys = {"roiic_3y_pct": "roiic_3y_flag",
+                  "roiic_5y_pct": "roiic_5y_flag"}
 
-    # 4th SEC EDGAR row directly below FCF Yield / FCF Margin /
-    # Dividend Yield / Enterprise Value.
-    extra_columns = st.columns(5, gap="small")
-    ccc = valuation.get("ccc_days")
-    ccc_help = definitions.get("Cash Conversion Cycle (วัน)", {}).get("formula", "") + " | " + (
-        f"DSO {valuation.get('dso_days'):,.2f} ± "
-        if valuation.get("dso_days") is not None else "DSO N/A · "
-    ) + (
-        f"DIO {valuation.get('dio_days'):,.2f} · "
-        if valuation.get("dio_days") is not None else "DIO N/A · "
-    ) + (
-        f"DPO {valuation.get('dpo_days'):,.2f}"
-        if valuation.get("dpo_days") is not None else "DPO N/A"
-    )
-    sbc_pct = valuation.get("sbc_pct_revenue")
-    extra_cards = [
-        (
-            "Cash Conversion Cycle (วัน)",
-            f"{ccc:,.2f}" if ccc is not None else "N/A",
-            ccc_help,
-        ),
-        (
-            "SBC % of Revenue",
-            f"{sbc_pct:,.2f}%" if sbc_pct is not None else "N/A",
-            definitions.get("SBC % of Revenue", {}).get("formula", ""),
-        ),
-    ]
-    _fill_metric_columns(extra_columns, extra_cards)
+    def _group_summary(kind: str) -> tuple[str, str]:
+        if kind == "valuation":
+            score = valuation_score_value
+            if score is None:
+                return ("slate", "N/A")
+            cls = "green" if score >= 70 else ("amber" if score >= 40 else "red")
+            word = "ถูก" if score >= 70 else ("ตึง" if score >= 40 else "แพง")
+            return (cls, f"{score:.0f}% · {word}")
+        if kind == "quality":
+            score = quality_score_value
+            if score is None:
+                return ("slate", "N/A")
+            cls = "green" if score >= 70 else ("amber" if score >= 40 else "red")
+            word = "แข็งแกร่ง" if score >= 70 else ("ปานกลาง" if score >= 40 else "อ่อน")
+            return (cls, f"{score:.0f}% · {word}")
+        return ("slate", "บริบท / ประสิทธิภาพ")
+
+    for _group in _OVERVIEW_GROUPS:
+        _summary_cls, _summary_text = _group_summary(_group["summary_kind"])
+        _cards_html: list[str] = []
+        for _label, _key, _kind in _group["items"]:
+            _value = valuation.get(_key)
+            _flag = valuation.get(_flag_keys[_key]) if _key in _flag_keys else None
+            _level, _note = _overview_metric_level(
+                _key, _value, negative_equity, _flag)
+            _badge = (_OVERVIEW_HEALTH_RULES.get(_key, {}).get("badge", {})
+                      .get(_level, "ไม่ให้เกรด"))
+            _formatted = _overview_format_value(_key, _value, valuation)
+            _cards_html.append(_overview_card_html(
+                _label, _key, _value, _level, _note, _badge, _formatted, _flag))
+        st.markdown(
+            f'<div class="fin-group-head">{_group["title"]}'
+            f'<span class="fin-chip {_summary_cls}" '
+            f'style="margin-left:8px;">{_summary_text}</span></div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            f'<div class="{_group["grid"]}">{"".join(_cards_html)}</div>',
+            unsafe_allow_html=True,
+        )
 
     _fy_ref = valuation.get("last_audited_fy") or {}
     _fy_label = _fy_ref.get("fiscal_year_label") or _fy_ref.get("label")
     if _fy_ref.get("available") and _fy_label:
-        st.markdown(f"**Last Audited FY Reference — {_fy_label}**")
-        st.caption(
-            "อ้างอิงงบปีล่าสุดที่ตรวจสอบแล้ว (Period End "
-            f"{_fy_ref.get('period_end') or 'N/A'}) — แยกจาก TTM Valuation และไม่ใช้ในสูตร TTM 12 เดือน"
-        )
         _fy_eps = _fy_ref.get("eps_diluted")
-        _fy_cards = [
-            (
-                f"Revenue ({_fy_label})",
-                format_enterprise_value(_fy_ref.get("revenue")),
-                None,
-                f"Period end {_fy_ref.get('period_end') or 'N/A'} · Audited FY",
-            ),
-            (
-                f"Net Income ({_fy_label})",
-                format_enterprise_value(_fy_ref.get("net_income")),
-                None,
-                f"Period end {_fy_ref.get('period_end') or 'N/A'} · Audited FY",
-            ),
-            (
-                f"Diluted EPS ({_fy_label})",
-                f"{float(_fy_eps):,.2f}" if _fy_eps is not None else "N/A",
-                None,
-                f"Period end {_fy_ref.get('period_end') or 'N/A'} · Audited FY",
-            ),
-            (
-                f"FCF ({_fy_label})",
-                format_enterprise_value(_fy_ref.get("fcf")),
-                None,
-                "Audited FY reference — ไม่ใช้ใน TTM Valuation",
-            ),
-            (
-                f"FY P/E ({_fy_label})",
-                format_metric(_fy_ref.get("fy_pe"), "ratio"),
-                None,
-                f"Price / FY EPS · {_fy_label}",
-            ),
-            (
-                f"FY P/S ({_fy_label})",
-                format_metric(_fy_ref.get("fy_ps"), "ratio"),
-                None,
-                f"Market Cap / FY Revenue · {_fy_label}",
-            ),
-            (
-                f"FY P/FCF ({_fy_label})",
-                format_metric(_fy_ref.get("fy_pfcf"), "ratio"),
-                None,
-                f"Market Cap / FY FCF · {_fy_label}",
-            ),
+        _fy_values = [
+            ("Revenue", format_enterprise_value(_fy_ref.get("revenue"))),
+            ("Net Income", format_enterprise_value(_fy_ref.get("net_income"))),
+            ("Diluted EPS",
+             f"{float(_fy_eps):,.2f}" if _fy_eps is not None else "N/A"),
+            ("FCF", format_enterprise_value(_fy_ref.get("fcf"))),
+            ("FY P/E", format_metric(_fy_ref.get("fy_pe"), "ratio")),
+            ("FY P/S", format_metric(_fy_ref.get("fy_ps"), "ratio")),
+            ("FY P/FCF", format_metric(_fy_ref.get("fy_pfcf"), "ratio")),
         ]
-        for _fy_row_start in range(0, len(_fy_cards), 5):
-            _fy_columns = st.columns(5, gap="small")
-            _fill_metric_columns(
-                _fy_columns, _fy_cards[_fy_row_start:_fy_row_start + 5], definitions
-            )
+        _fy_head = "".join(f"<th>{label}</th>" for label, _v in _fy_values)
+        _fy_body = "".join(
+            f'<td>{value}<span class="fin-fy-sub">แยกจาก TTM</span></td>'
+            for _label, value in _fy_values
+        )
+        st.markdown(
+            f'<div class="fin-fy-head"><span class="fin-fy-title">'
+            f'Last Audited FY Reference — {_fy_label}'
+            f'<span class="fin-chip blue" style="margin-left:8px;">'
+            f'10-K Audited</span></span>'
+            f'<span style="font-size:11.5px;color:#8b949e;" class="tabular">'
+            f'Period End {_fy_ref.get("period_end") or "N/A"} · '
+            f'แยกจาก TTM 12 เดือน</span></div>'
+            f'<div class="fin-table-card"><div class="fin-table-scroll">'
+            f'<table class="fin-fy-table tabular"><thead><tr>{_fy_head}</tr>'
+            f'</thead><tbody><tr>{_fy_body}</tr></tbody></table>'
+            f'</div></div>',
+            unsafe_allow_html=True,
+        )
     else:
         st.markdown("**Last Audited FY Reference — N/A**")
         st.caption("ไม่พบข้อมูลงบรายปีล่าสุดใน SQLite — แยกจาก TTM Valuation")
@@ -7828,43 +8280,49 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
         st.info(f"DCF ถูกปิดสำหรับโมเดล {format_capital_model(model)} ตามเกณฑ์ Capital Model")
 
     with st.container(key="overview_yahoo_section"):
-        st.markdown("**[Yahoo · Display-only]**")
         yahoo_dividend = load_yahoo_dividend_snapshot(ticker) or {}
         five_year_yield = yahoo_dividend.get("yahoo_five_year_avg_yield_pct")
-        five_year_caption = (
-            f"5Y Avg Yield: {format_metric(five_year_yield, 'percent')} · "
-            "Yahoo · Display-only"
-            if five_year_yield is not None
-            else "5Y Avg Yield: N/A · Yahoo · Display-only"
-        )
-        yahoo_dividend_cards = [
-            (
-                "Dividend Yield",
-                format_metric(yahoo_dividend.get("yahoo_dividend_yield_pct"), "percent"),
-                None,
-                five_year_caption,
-            ),
-            (
-                "Dividend Rate",
-                format_metric(yahoo_dividend.get("yahoo_dividend_rate"), "price"),
-                None,
-                None,
-            ),
-            (
-                "Ex-Dividend Date",
-                str(yahoo_dividend.get("yahoo_ex_dividend_date") or "N/A"),
-                None,
-                None,
-            ),
+        _yahoo_bits = [
+            f"Dividend Rate "
+            f"{format_metric(yahoo_dividend.get('yahoo_dividend_rate'), 'price')}",
+            f"Dividend Yield "
+            f"{format_metric(yahoo_dividend.get('yahoo_dividend_yield_pct'), 'percent')}",
+            f"Ex-Dividend "
+            f"{str(yahoo_dividend.get('yahoo_ex_dividend_date') or 'N/A')}",
+            "5Y Avg Yield "
+            + (format_metric(five_year_yield, "percent")
+               if five_year_yield is not None else "N/A"),
         ]
-        yahoo_dividend_columns = st.columns(5, gap="small")
-        _fill_metric_columns(yahoo_dividend_columns, yahoo_dividend_cards)
+        st.markdown(
+            '<div class="fin-fy-head" style="border-top:1px solid #2a3342;'
+            'padding-top:10px;">'
+            '<span class="fin-chip blue">[Yahoo · Display-only]</span>'
+            f'<span style="font-size:11.5px;color:#8b949e;" class="tabular">'
+            f'{" · ".join(_yahoo_bits)}</span></div>',
+            unsafe_allow_html=True,
+        )
 
 
     with st.expander("ที่มาและสูตรการคำนวณตัวชี้วัด (Formula & SEC Source)"):
+        def _rule_threshold_text(key: str) -> str:
+            rule = _OVERVIEW_HEALTH_RULES.get(key, {})
+            kind = rule.get("kind")
+            if kind in ("info", "buyback_context"):
+                return rule.get("note", "")
+            if kind is None:
+                return ""
+            good, warn = rule.get("good"), rule.get("warn")
+            if good is None or warn is None:
+                return rule.get("note", "")
+            if kind == "high_good":
+                return f"เขียว > {good:g} · เหลือง {warn:g}–{good:g} · แดง < {warn:g}"
+            if kind == "inverted":
+                return f"เขียว > {good:g} · เหลือง {warn:g}–{good:g} · แดง < {warn:g}"
+            return f"เขียว < {good:g} · เหลือง {good:g}–{warn:g} · แดง > {warn:g}"
         rows = [
             {"ตัวชี้วัด": key, "สูตร": value.get("formula", ""),
-             "แหล่งข้อมูล SEC": value.get("source", "")}
+             "แหล่งข้อมูล SEC": value.get("source", ""),
+             "เกณฑ์สี (R5.6)": _rule_threshold_text(key)}
             for key, value in definitions.items()
         ]
         if rows:
@@ -10964,8 +11422,18 @@ def build_price_figure(data: pd.DataFrame | None, ticker: str, timeframe: str,
         hovermode="x unified",
         legend={"orientation": "h", "y": 1.02, "x": 0},
         xaxis_rangeslider_visible=False,
-        template="plotly_white",
+        template="plotly_dark",
+        paper_bgcolor="#0d121a",
+        plot_bgcolor="#0d121a",
+        font={"family": '"IBM Plex Sans Thai", "Inter", sans-serif',
+              "color": "#e6edf3"},
+        hoverlabel={"bgcolor": "#141923", "bordercolor": "#3a4659",
+                    "font": {"color": "#e6edf3"}},
     )
+    fig.update_xaxes(gridcolor="#1c2433", linecolor="#232c3d",
+                     zerolinecolor="#1c2433")
+    fig.update_yaxes(gridcolor="#1c2433", linecolor="#232c3d",
+                     zerolinecolor="#1c2433")
     fig.update_yaxes(title_text="Price", row=1, col=1)
     fig.update_yaxes(title_text="Volume", row=2, col=1)
     fig.update_yaxes(title_text="MACD", row=3, col=1)
@@ -11525,84 +11993,137 @@ def format_earnings_line(snapshot: dict | None) -> str:
 def render_market_snapshot(snapshot: dict | None) -> None:
     st.markdown("### ข้อมูลตลาดล่าสุด (Yahoo Finance)")
     snapshot = snapshot or {}
-    sector = snapshot.get("sector") or "N/A"
-    industry = snapshot.get("industry") or "N/A"
-
-    columns = st.columns(4)
     price = snapshot.get("price")
     change = snapshot.get("change_pct")
-    columns[0].metric(
-        "ราคาล่าสุด",
-        f"${price:,.2f}" if price is not None else "N/A",
-        delta=f"{change:+.2f}%" if change is not None else None,
-    )
-
     low = snapshot.get("low_52w")
     high = snapshot.get("high_52w")
-    columns[1].metric(
-        "กรอบราคา 52 สัปดาห์",
-        f"{low:,.2f} – {high:,.2f}" if low is not None and high is not None else "N/A",
-    )
-
     cap = snapshot.get("market_cap")
     beta = snapshot.get("beta")
-    columns[2].metric(
-        "Market Cap / Beta",
-        format_market_cap(cap),
-        delta=f"β {beta:,.2f}" if beta is not None else None,
-    )
-
     target = snapshot.get("target_mean")
     recommendation = snapshot.get("recommendation")
     analysts = snapshot.get("analyst_count")
-    rec_text = ""
-    if recommendation:
-        rec_text = str(recommendation).replace("_", " ").title()
-        if analysts is not None:
-            rec_text += f" · {analysts} analysts"
-    columns[3].metric(
-        "เป้าหมายนักวิเคราะห์",
-        f"${target:,.2f}" if target is not None else "N/A",
-        delta=rec_text or None,
-        help=(
-            f"ช่วงเป้าหมาย ${snapshot.get('target_low', 0):,.2f} – "
-            f"${snapshot.get('target_high', 0):,.2f}" if target is not None else None
-        ),
+    rec_text = str(recommendation).replace("_", " ").title() if recommendation else ""
+
+    # --- การ์ด 1: ราคาล่าสุด ---
+    _change_cls = "green" if (change or 0) >= 0 else "red"
+    _change_chip = (
+        f'<span class="fin-chip {_change_cls} tabular">'
+        f'{"↑" if (change or 0) >= 0 else "↓"} {change:+.2f}%</span>'
+        if change is not None
+        else '<span class="fin-chip slate tabular">Δ N/A</span>'
     )
-    detail_columns = st.columns(4)
+    _price_html = (
+        f'<div class="fin-snap-card"><div class="fin-snap-title">ราคาล่าสุด</div>'
+        f'<div class="fin-snap-val tabular">${price:,.2f}</div>'
+        f'{_change_chip}</div>'
+        if price is not None
+        else '<div class="fin-snap-card"><div class="fin-snap-title">ราคาล่าสุด</div>'
+             '<div class="fin-snap-val tabular">N/A</div>'
+             '<span class="fin-chip slate">ไม่มีข้อมูล</span></div>'
+    )
+    # --- การ์ด 2: กรอบ 52 สัปดาห์ + position track ---
+    if low is not None and high is not None and price is not None:
+        _pos = min(max((price - low) / (high - low) * 100.0, 0.0), 100.0)
+        _range_html = (
+            f'<div class="fin-snap-card"><div class="fin-snap-title">'
+            f'กรอบราคา 52 สัปดาห์</div>'
+            f'<div class="fin-snap-val fin-snap-val-range tabular">'
+            f'{low:,.2f} – {high:,.2f}</div>'
+            f'<div class="fin-range-track"><div class="fin-range-fill" '
+            f'style="width:{_pos:.1f}%"></div>'
+            f'<div class="fin-range-dot" style="left:{_pos:.1f}%"></div></div>'
+            f'<div class="fin-range-meta tabular"><span>จุดต่ำ {low:,.2f}</span>'
+            f'<span style="color:#4ade80;font-weight:600;">'
+            f'{_pos:.1f}% · ตำแหน่งกรอบ</span></div></div>'
+        )
+    else:
+        _range_html = (
+            '<div class="fin-snap-card"><div class="fin-snap-title">'
+            'กรอบราคา 52 สัปดาห์</div>'
+            '<div class="fin-snap-val tabular">N/A</div>'
+            '<span class="fin-chip slate">ไม่มีข้อมูล</span></div>'
+        )
+    # --- การ์ด 3: Market Cap / Beta ---
+    _cap_html = (
+        f'<div class="fin-snap-card"><div class="fin-snap-title">'
+        f'Market Cap / Beta</div>'
+        f'<div class="fin-snap-val tabular">{format_market_cap(cap)}</div>'
+        f'<span class="fin-chip slate tabular">β {beta:,.2f}</span></div>'
+        if cap is not None
+        else '<div class="fin-snap-card"><div class="fin-snap-title">'
+             'Market Cap / Beta</div><div class="fin-snap-val tabular">N/A</div>'
+             '<span class="fin-chip slate">ไม่มีข้อมูล</span></div>'
+    )
+    # --- การ์ด 4: เป้าหมายนักวิเคราะห์ ---
+    if target is not None:
+        _upside = ((target / price - 1.0) * 100.0) if price else None
+        _rec_cls = "green" if (_upside or 0) >= 0 else "red"
+        _rec_bits = " · ".join(
+            bit for bit in (
+                rec_text if rec_text else None,
+                f"{analysts} analysts" if analysts is not None else None,
+                f"Upside {_upside:+.1f}%" if _upside is not None else None,
+            ) if bit
+        )
+        _target_html = (
+            f'<div class="fin-snap-card"><div class="fin-snap-title">'
+            f'เป้าหมายนักวิเคราะห์</div>'
+            f'<div class="fin-snap-val tabular">${target:,.2f}</div>'
+            f'<span class="fin-chip {_rec_cls} tabular">{_rec_bits}</span></div>'
+        )
+    else:
+        _target_html = (
+            '<div class="fin-snap-card"><div class="fin-snap-title">'
+            'เป้าหมายนักวิเคราะห์</div>'
+            '<div class="fin-snap-val tabular">N/A</div>'
+            '<span class="fin-chip slate">ไม่มีข้อมูล</span></div>'
+        )
+    st.markdown(
+        f'<div class="fin-snap-grid">{_price_html}{_range_html}'
+        f'{_cap_html}{_target_html}</div>',
+        unsafe_allow_html=True,
+    )
+    # --- แถบรอง: Forward EPS / Earnings Growth / Dividend Rate / Yield ---
     forward_eps = _safe_float(
         snapshot.get("forward_eps")
         if snapshot.get("forward_eps") is not None
         else snapshot.get("forward_eps_usd")
     )
-    detail_columns[0].metric(
-        "Forward EPS",
-        f"${forward_eps:,.2f}" if forward_eps is not None else "N/A",
-    )
+    _fwd_pe = (f"{price / forward_eps:,.1f}x" if forward_eps and price else "N/A")
     growth = snapshot.get("growth_estimate")
     if growth is None:
         growth = snapshot.get("earnings_growth")
-    detail_columns[1].metric(
-        "Earnings Growth",
-        _format_yahoo_growth_pct(growth),
-    )
+    growth_text = _format_yahoo_growth_pct(growth)
     dividend_rate = _safe_float(
         snapshot.get("dividend_rate")
         if snapshot.get("dividend_rate") is not None
         else snapshot.get("yahoo_dividend_rate")
-    )
-    detail_columns[2].metric(
-        "Dividend Rate",
-        f"${dividend_rate:,.2f}" if dividend_rate is not None else "N/A",
     )
     dividend_yield = _safe_float(
         snapshot.get("dividend_yield")
         if snapshot.get("dividend_yield") is not None
         else snapshot.get("yahoo_dividend_yield_pct")
     )
-    detail_columns[3].metric(
-        "Dividend Yield",
-        f"{dividend_yield:,.2f}%" if dividend_yield is not None else "N/A",
+
+    def _kpi(label: str, value: str, sub: str = "") -> str:
+        sub_html = f'<span class="fin-sec-kpi-sub">{sub}</span>' if sub else ""
+        return (
+            f'<div class="fin-sec-kpi"><span class="fin-sec-kpi-label">{label}</span>'
+            f'<div class="fin-sec-kpi-right tabular">'
+            f'<span class="fin-sec-kpi-val">{value}</span>{sub_html}</div></div>'
+        )
+    st.markdown(
+        '<div class="fin-sec-strip">'
+        + _kpi("Forward EPS",
+               f"${forward_eps:,.2f}" if forward_eps is not None else "N/A",
+               f"Implied Fwd P/E {_fwd_pe}")
+        + _kpi("Earnings Growth", growth_text)
+        + _kpi("Dividend Rate",
+               f"${dividend_rate:,.2f}" if dividend_rate is not None else "N/A")
+        + _kpi("Dividend Yield",
+               f"{dividend_yield:,.2f}%" if dividend_yield is not None else "N/A")
+        + "</div>",
+        unsafe_allow_html=True,
     )
 
 
@@ -13476,9 +13997,9 @@ def render_stock_analysis() -> None:
                 padding: 0.35rem 0.45rem;
                 min-height: 4.2rem;
                 box-sizing: border-box;
-                border: 1px solid rgba(128,128,128,0.22);
+                border: 1px solid #2a3342;
                 border-radius: 8px;
-                background: rgba(128,128,128,0.04);
+                background: #141923;
                 overflow: visible;
             }
             .st-key-overview_multiples_compact [data-testid="stMarkdownContainer"] p {
@@ -13494,7 +14015,7 @@ def render_stock_analysis() -> None:
                 margin-top: 0.85rem;
                 padding-top: 0.6rem;
                 padding-left: 2px;
-                border-top: 1px solid rgba(128,128,128,0.25);
+                border-top: 1px solid #2a3342;
                 overflow: visible;
             }
             .st-key-overview_multiples_compact [data-testid="stExpander"] {
@@ -13617,6 +14138,7 @@ def render_stock_analysis() -> None:
 
 def main() -> None:
     st.set_page_config(page_title="Stock Analysis Platform", layout="wide")
+    st.markdown(_GLOBAL_DARK_CSS, unsafe_allow_html=True)
     init_db()
     query_ticker = consume_ticker_query_param()
     auto_refresh_macro_indicators_once()
