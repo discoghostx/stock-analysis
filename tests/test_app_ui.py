@@ -4005,11 +4005,11 @@ def main() -> int:
               < fin_section.index('with fin_bs_tab:')
               < fin_section.index('with fin_cf_tab:')
               < fin_section.index('with fin_div_tab:')
-              and 'render_statement_pair(ticker, "IS", "งบกำไรขาดทุน", chart_type)'
+              and 'render_statement_pair(ticker, "IS", "งบกำไรขาดทุน", "กราฟแท่ง")'
               in fin_section
-              and 'render_statement_pair(ticker, "BS", "งบดุล", chart_type)'
+              and 'render_statement_pair(ticker, "BS", "งบดุล", "กราฟแท่ง")'
               in fin_section
-              and 'render_statement_pair(ticker, "CF", "งบกระแสเงินสด", chart_type)'
+              and 'render_statement_pair(ticker, "CF", "งบกระแสเงินสด", "กราฟแท่ง")'
               in fin_section
               and "render_dividends_buybacks_vs_fcf(ticker, chart_type)"
               in fin_section
@@ -4019,7 +4019,9 @@ def main() -> int:
               and app_source.count("render_payout_section(ticker, years") == 1
               and "render_payout_section" not in pair_source
               and 'render_net_income_bridge(ticker, view="annual"' in pair_source
-              and 'render_supplemental_non_gaap(ticker, view="annual"' in pair_source,
+              and 'render_supplemental_non_gaap(ticker, view="annual"' in pair_source
+              and '_fin_render_table(' in pair_source
+              and '_fin_stacked_charts(' in pair_source,
               "financial sub-tab mapping")
         check("งบการเงิน: 4 sub-menu bar above stock logo/header + beneath main nav",
               app_source.index('tab_overview, tab_financials') <
@@ -4029,19 +4031,19 @@ def main() -> int:
               < fin_section.index("render_compact_company_identity(")
               < fin_section.index('with fin_is_tab:')
               and fin_section.index("render_compact_company_identity(")
-              < fin_section.index('render_statement_pair(ticker, "IS", "งบกำไรขาดทุน", chart_type)')
+              < fin_section.index('render_statement_pair(ticker, "IS", "งบกำไรขาดทุน", "กราฟแท่ง")')
               and fin_section.index("render_compact_company_identity(")
-              < fin_section.index('render_statement_pair(ticker, "BS", "งบดุล", chart_type)')
+              < fin_section.index('render_statement_pair(ticker, "BS", "งบดุล", "กราฟแท่ง")')
               and fin_section.index("render_compact_company_identity(")
-              < fin_section.index('render_statement_pair(ticker, "CF", "งบกระแสเงินสด", chart_type)')
+              < fin_section.index('render_statement_pair(ticker, "CF", "งบกระแสเงินสด", "กราฟแท่ง")')
               and fin_section.index("render_compact_company_identity(")
               < fin_section.index("render_dividends_buybacks_vs_fcf(ticker, chart_type)")
               and fin_section.count('_render_financial_subtab_header("') == 4
-              and fin_section.index('chart_type = _render_financial_subtab_header("IS")')
+              and fin_section.index('_render_financial_subtab_header("IS", with_chart=False)')
               < fin_section.index('render_statement_pair(ticker, "IS"')
-              and fin_section.index('chart_type = _render_financial_subtab_header("BS")')
+              and fin_section.index('_render_financial_subtab_header("BS", with_chart=False)')
               < fin_section.index('render_statement_pair(ticker, "BS"')
-              and fin_section.index('chart_type = _render_financial_subtab_header("CF")')
+              and fin_section.index('_render_financial_subtab_header("CF", with_chart=False)')
               < fin_section.index('render_statement_pair(ticker, "CF"')
               and fin_section.index('chart_type = _render_financial_subtab_header("DIV")')
               < fin_section.index("render_dividends_buybacks_vs_fcf(ticker, chart_type)"),
@@ -4785,13 +4787,13 @@ def main() -> int:
                       for item in at.expander),
               str([getattr(item, "label", "") for item in at.expander]))
         check("Stock Analysis: annual/quarterly range controls อยู่ในหัวข้อ",
-              [item.label for item in at.selectbox[:11]] ==
+              [item.label for item in at.selectbox[:8]] ==
               ["Ticker ใน DB",
-               "ประเภทกราฟ", "งบรายปี (Annual)", "งบรายไตรมาส (Quarterly)",
-               "ประเภทกราฟ", "งบรายปี (Annual)", "งบรายไตรมาส (Quarterly)",
-               "ประเภทกราฟ", "งบรายปี (Annual)", "งบรายไตรมาส (Quarterly)",
+               "ช่วงเวลา", "ประเภทกราฟ",
+               "ช่วงเวลา", "ประเภทกราฟ",
+               "ช่วงเวลา", "ประเภทกราฟ",
                "ประเภทกราฟ"],
-              str([item.label for item in at.selectbox[:11]]))
+              str([item.label for item in at.selectbox[:8]]))
         metric_labels = [item.label for item in at.metric]
         markdown_after_valuation = [str(item.value) for item in at.markdown]
         check("Stock Analysis: การ์ดตลาด Yahoo 4 ใบก่อนกราฟ + ไม่มี (Yahoo) ใน metric labels",
@@ -5176,7 +5178,7 @@ def main() -> int:
                           for item in at.button),
               str([item.label for item in at.button][-10:]))
         check("ค่าเริ่มต้นกราฟงบการเงิน = กราฟแท่ง",
-              at.selectbox[1].value == "กราฟแท่ง", str(at.selectbox[1].value))
+              at.selectbox[2].value == "กราฟแท่ง", str(at.selectbox[2].value))
         timeframe_radios = [item for item in at.radio if item.label == "Timeframe (TF)"]
         check("Price timeframe: มี ALL และค่าเริ่มต้น 1D",
               bool(timeframe_radios)
@@ -5190,13 +5192,14 @@ def main() -> int:
         check("กราฟงบการเงิน: หัวข้อ USD Millions",
               any("USD Millions" in value for value in markdown_values),
               str(markdown_values[:8]))
-        check("กราฟงบการเงิน: USD Millions + % Margin เท่านั้น (ไม่มี % Ratio / EPS chart เกิน)",
-              any("**USD Millions**" in value for value in markdown_values)
-              and any("**% Margin**" in value for value in markdown_values)
-              and not any("**% Ratio**" in value for value in markdown_values)
-              and not any("**Diluted EPS**" in value for value in markdown_values),
+        check("กราฟงบการเงิน R5.5: unit note + แถวซ้อน 1-3 (IS) ไม่มี legacy chart header",
+              any("หน่วย: USD Millions" in value for value in markdown_values)
+              and any("แถว 1 —" in value for value in markdown_values)
+              and any("แถว 2 —" in value for value in markdown_values)
+              and any("แถว 3 —" in value for value in markdown_values)
+              and not any("**% Ratio**" in value for value in markdown_values),
               str([value for value in markdown_values
-                   if "Margin" in value or "EPS" in value or "Ratio" in value]))
+                   if "แถว" in value or "Margin" in value or "EPS" in value][:6]))
         def _markdown_section(values, start_marker, end_marker):
             start = next(i for i, value in enumerate(values) if start_marker in value)
             end = next(i for i, value in enumerate(values[start + 1:], start + 1)
@@ -5213,30 +5216,34 @@ def main() -> int:
             return sequence
         is_md = _markdown_section(markdown_values, "#### • งบกำไรขาดทุน", "#### • งบดุล")
         is_seq = _layout_sequence(is_md, [
-            ("usd", "**USD Millions**"),
-            ("margin", "**% Margin**"),
+            ("table", "หน่วย: USD Millions"),
+            ("chart", "แถว 1 —"),
+            ("chart", "แถว 2 —"),
+            ("chart", "แถว 3 —"),
             ("bridge", "GAAP Net Income Bridge"),
             ("ngaap", "Supplemental & Non-GAAP"),
         ])
-        check("Layout IS annual+quarterly: table -> Chart1 -> Chart2 -> Bridge -> Supplemental",
-              is_seq == ["usd", "margin", "bridge", "ngaap"] * 2,
+        check("Layout IS: table -> Chart1 -> Chart2 -> Chart3 -> Bridge -> Supplemental (annual default)",
+              is_seq == ["table", "chart", "chart", "chart", "bridge", "ngaap"],
               str(is_seq))
         bs_md = _markdown_section(markdown_values, "#### • งบดุล", "#### • งบกระแสเงินสด")
         bs_seq = _layout_sequence(bs_md, [
-            ("usd", "**USD Millions**"),
+            ("table", "หน่วย: USD Millions"),
+            ("chart", "แถว 1 —"),
             ("supp", "Balance Sheet Supplemental"),
         ])
-        check("Layout BS annual+quarterly: table -> main chart -> Supplemental",
-              bs_seq == ["usd", "supp"] * 2,
+        check("Layout BS: table -> main chart -> Supplemental (annual default)",
+              bs_seq == ["table", "chart", "supp"],
               str(bs_seq))
         cf_md = _markdown_section(markdown_values, "#### • งบกระแสเงินสด",
                                   "#### Dividends + Buybacks vs FCF")
         cf_seq = _layout_sequence(cf_md, [
-            ("usd", "**USD Millions**"),
+            ("table", "หน่วย: USD Millions"),
+            ("chart", "แถว 1 —"),
             ("supp", "Cash Flow Supplemental"),
         ])
-        check("Layout CF annual+quarterly: table -> main chart -> Supplemental (no extra chart)",
-              cf_seq == ["usd", "supp"] * 2
+        check("Layout CF: table -> main chart -> Supplemental (annual default, no extra chart)",
+              cf_seq == ["table", "chart", "supp"]
               and not any("Diluted Shares Trend" in value for value in cf_md),
               str(cf_seq))
         pair_layout_src = app_source[
@@ -5244,21 +5251,21 @@ def main() -> int:
             app_source.index("def format_enterprise_value(")
         ]
         check("render_statement_pair source: annual+quarterly table < charts < supplemental",
-              pair_layout_src.index("render_statement_section(annual")
-              < pair_layout_src.index('render_dual_charts(ticker, statement_type, "annual"')
+              pair_layout_src.index("_fin_render_table(annual,")
+              < pair_layout_src.index('_fin_stacked_charts(frames, statement_type, chart_type, row_count, "annual")')
               < pair_layout_src.index('render_net_income_bridge(ticker, view="annual"')
               < pair_layout_src.index('render_supplemental_non_gaap(ticker, view="annual"')
-              and pair_layout_src.index('render_dual_charts(ticker, statement_type, "annual"')
+              and pair_layout_src.index('_fin_stacked_charts(frames, statement_type, chart_type, row_count, "annual")')
               < pair_layout_src.index('render_balance_sheet_supplemental(ticker, view="annual"')
-              and pair_layout_src.index('render_dual_charts(ticker, statement_type, "annual"')
+              and pair_layout_src.index('_fin_stacked_charts(frames, statement_type, chart_type, row_count, "annual")')
               < pair_layout_src.index('render_cash_flow_supplemental(ticker, view="annual"')
-              and pair_layout_src.index("render_statement_section(quarterly")
-              < pair_layout_src.index('render_dual_charts(ticker, statement_type, "quarterly"')
+              and pair_layout_src.index("_fin_render_table(quarterly,")
+              < pair_layout_src.index('_fin_stacked_charts(frames, statement_type, chart_type, row_count, "quarterly")')
               < pair_layout_src.index('render_net_income_bridge(ticker, view="quarterly"')
               < pair_layout_src.index('render_supplemental_non_gaap(ticker, view="quarterly"')
-              and pair_layout_src.index('render_dual_charts(ticker, statement_type, "quarterly"')
+              and pair_layout_src.index('_fin_stacked_charts(frames, statement_type, chart_type, row_count, "quarterly")')
               < pair_layout_src.index('render_balance_sheet_supplemental(ticker, view="quarterly"')
-              and pair_layout_src.index('render_dual_charts(ticker, statement_type, "quarterly"')
+              and pair_layout_src.index('_fin_stacked_charts(frames, statement_type, chart_type, row_count, "quarterly")')
               < pair_layout_src.index('render_cash_flow_supplemental(ticker, view="quarterly"')
               and "render_share_trend(ticker)" not in pair_layout_src,
               "statement pair layout order")
@@ -5270,21 +5277,20 @@ def main() -> int:
             str(value) for value in markdown_values
             if "งบรายไตรมาส (Quarterly)" in str(value)
         ]
-        check("Prominent primary headers งบรายปี/งบรายไตรมาส across IS/BS/CF/Dividends",
-              len(annual_header_values) >= 4
-              and len(quarterly_header_values) >= 3
-              and all("font-size:1.4rem" in value
-                      and "font-weight:800" in value
-                      and "color:#FFFFFF" in value
-                      and "border-left:5px solid #38BDF8" in value
-                      for value in annual_header_values + quarterly_header_values)
-              and "---" in [str(value).strip() for value in markdown_values],
-              f"annual={len(annual_header_values)} quarterly={len(quarterly_header_values)}")
-        check("Quarterly block source has divider + top spacing before header",
-              pair_layout_src.index("quarter_label = _range_control(")
-              < pair_layout_src.index('"งบรายไตรมาส (Quarterly)"')
-              and 'if is_quarterly:\n        st.markdown("---")' in app_source,
-              "quarterly divider missing")
+        view_radios = [item for item in at.radio
+                       if "งบรายปี (Annual)" in list(item.options or [])]
+        check("R5.5 view toggle งบรายปี/งบรายไตรมาส across IS/BS/CF",
+              len(view_radios) == 3
+              and all("งบรายไตรมาส (Quarterly)" in list(item.options)
+                      for item in view_radios)
+              and all(item.value == "งบรายปี (Annual)" for item in view_radios),
+              str([(list(item.options), item.value) for item in view_radios]))
+        check("Quarterly block source: view toggle + divider หลังจบ statement",
+              'fin_view_' in pair_layout_src
+              and 'fin_range_' in pair_layout_src
+              and 'fin_rows_' in pair_layout_src
+              and 'st.divider()' in pair_layout_src,
+              "view/range/rows controls missing")
         check("กราฟ CF: Dividends + Buybacks vs FCF",
               any("Dividends + Buybacks vs FCF" in value for value in markdown_values),
               str([value for value in markdown_values if "Dividends" in value]))
@@ -5323,17 +5329,29 @@ def main() -> int:
               and not any("[Yahoo Finance • ข้อมูลตลาดและคาดการณ์" in value
                            for value in markdown_values),
               str([value for value in markdown_values if "SEC EDGAR" in value or "Yahoo Finance" in value]))
+        _is_view_radios = [item for item in at.radio
+                           if "งบรายปี (Annual)" in list(item.options or [])]
+        _is_view_radios[0].set_value("งบรายไตรมาส (Quarterly)").run()
         check("Quarterly: ป้าย Unaudited (10-Q / 6-K)",
               any("Unaudited (10-Q / 6-K)" in item.value for item in at.caption),
               str([item.value for item in at.caption][:8]))
+        _q_md = " ".join(str(item.value) for item in at.markdown)
+        check("Quarterly view: ตาราง + กราฟแถวซ้อนยัง render (0 exception)",
+              len(at.exception) == 0
+              and "fin-table" in _q_md
+              and "แถว 1 —" in _q_md,
+              str([str(e.value)[:80] for e in at.exception]))
+        _is_view_radios = [item for item in at.radio
+                           if "งบรายปี (Annual)" in list(item.options or [])]
+        _is_view_radios[0].set_value("งบรายปี (Annual)").run()
         check("กราฟงบการเงิน: ไม่มีข้อความ ซ้าย —/ขวา —",
               not any("ซ้าย —" in value or "ขวา —" in value for value in markdown_values),
               str([value for value in markdown_values if "ซ้าย" in value or "ขวา" in value]))
 
-        at.selectbox[2].set_value("5 ปี").run()
+        at.selectbox[1].set_value("5 ปี").run()
         check("sync ช่วงเวลารายปีทั้ง 3 งบ",
-              [at.selectbox[index].value for index in (2, 5, 8)] == ["5 ปี"] * 3,
-              str([at.selectbox[index].value for index in (2, 5, 8)]))
+              [at.selectbox[index].value for index in (1, 3, 5)] == ["5 ปี"] * 3,
+              str([at.selectbox[index].value for index in (1, 3, 5)]))
 
         at.selectbox[0].set_value("JPM").run()
         check("เลือก JPM: ไม่มี exception", len(at.exception) == 0, str(list(at.exception)))
@@ -5380,9 +5398,15 @@ def main() -> int:
         check("Stock Analysis: ไม่มีป้าย 6K_HTML_UNAUDITED ที่หัวหน้า",
               not any("Quality flags: 6K_HTML_UNAUDITED" in item.value for item in at.warning),
               str([item.value for item in at.warning]))
+        _tsm_view_radios = [item for item in at.radio
+                            if "งบรายปี (Annual)" in list(item.options or [])]
+        _tsm_view_radios[0].set_value("งบรายไตรมาส (Quarterly)").run()
         check("Stock Analysis: มีหมายเหตุ 6-K* ใต้ quarterly",
               any("6-K*" in item.value and "สอบบัญชี" in item.value for item in at.info),
               str([item.value for item in at.info]))
+        _tsm_view_radios = [item for item in at.radio
+                            if "งบรายปี (Annual)" in list(item.options or [])]
+        _tsm_view_radios[0].set_value("งบรายปี (Annual)").run()
         check("Stock Analysis: แสดง Remark ของ TTM บนหน้า TSM",
               any("Remark: SEC 6-K + Yahoo OCF" in item.value for item in at.caption),
               str([item.value for item in at.caption][:8]))

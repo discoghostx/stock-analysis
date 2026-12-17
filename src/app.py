@@ -281,6 +281,8 @@ CF_ITEMS = {
     "ocf": "Operating Cash Flow",
     "capex": "CapEx",
     "fcf": "Free Cash Flow",
+    "investing_cash_flow": "Investing Cash Flow",
+    "financing_cash_flow": "Financing Cash Flow",
     "depreciation_amortization": "Depreciation & Amortization",
     "stock_based_comp": "Stock-Based Compensation (SBC)",
     "dividends_paid": "Dividends Paid",
@@ -1140,6 +1142,9 @@ def load_statement(ticker: str, statement_type: str, view: str = "annual",
             begin, end = values[start], values[latest]
             if begin is None or end is None or begin <= 0 or end <= 0:
                 return "-"
+            if begin * end < 0:
+                # สลับเครื่องหมายระหว่างงวด → CAGR ไม่มีความหมาย
+                return "-"
             pct = (end / begin) ** (1.0 / years) - 1.0
             return f"{pct * 100:,.2f}%"
 
@@ -1180,6 +1185,36 @@ def load_statement(ticker: str, statement_type: str, view: str = "annual",
         sbc_map = dict(zip(date_columns, sbc_pct_row))
         table.loc["Real FCF (FCF - SBC)"] = [
             real_map.get(column, "-") for column in table.columns
+        ]
+        # R5.5: Real FCF 3Y/5Y CAGR (แสดงผลล้วน — เกณฑ์เดียวกับตาราง)
+        real_by_fy: dict[int, dict[str, float]] = {}
+        for record in records:
+            if (record["item"] in ("fcf", "stock_based_comp")
+                    and record["fiscal_year"] is not None):
+                real_by_fy.setdefault(int(record["fiscal_year"]), {})[
+                    record["item"]] = record["value_usd"]
+        real_series: dict[int, float] = {}
+        for _fy, _vals in real_by_fy.items():
+            _fcf_v = _vals.get("fcf")
+            _sbc_v = _vals.get("stock_based_comp")
+            if _fcf_v is not None and _sbc_v is not None:
+                real_series[_fy] = _fcf_v - _sbc_v
+
+        def _real_cagr(years: int) -> str:
+            if not real_series:
+                return "-"
+            latest = max(real_series)
+            start = latest - years
+            if start not in real_series:
+                return "-"
+            begin, end = real_series[start], real_series[latest]
+            if begin <= 0 or end <= 0 or begin * end < 0:
+                return "-"
+            pct = (end / begin) ** (1.0 / years) - 1.0
+            return f"{pct * 100:,.2f}%"
+
+        table.loc["Real FCF (FCF - SBC)", ["3Y CAGR", "5Y CAGR"]] = [
+            _real_cagr(3), _real_cagr(5),
         ]
         table.loc["SBC % of Revenue"] = [
             sbc_map.get(column, "-") for column in table.columns
@@ -6774,68 +6809,620 @@ def render_supplemental_non_gaap(ticker: str, view: str = "annual",
     st.dataframe(df, hide_index=True)
 
 
+# ---------------------------------------------------------------------------
+# R5.5: Financial Statements dark design system (mockup-inspired, scoped)
+# ---------------------------------------------------------------------------
+
+_FIN_C = {
+    "blue": "#38bdf8", "emerald": "#22c55e", "teal": "#14b8a6",
+    "amber": "#f59e0b", "purple": "#a855f7", "red": "#ef4444",
+    "pink": "#f472b6", "cyan": "#06b6d4", "slate": "#94a3b8",
+}
+_FIN_PANEL = "#141923"
+_FIN_BORDER = "#2a3342"
+_FIN_TEXT = "#e6edf3"
+_FIN_MUTED = "#8b949e"
+_FIN_POS = "#4ade80"
+_FIN_NEG = "#f87171"
+_FIN_FONT = '"IBM Plex Sans Thai", "Inter", system-ui, -apple-system, sans-serif'
+_FIN_MONO = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+
+_FIN_CSS = """
+<style>
+.fin-table-card {
+  background: #141923; border: 1px solid #2a3342; border-radius: 12px;
+  overflow: hidden; margin-bottom: 6px;
+}
+.fin-table-scroll { overflow-x: auto; }
+table.fin-table {
+  width: 100%; border-collapse: collapse; font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums; color: #e6edf3;
+}
+table.fin-table thead th {
+  background: #10151e; color: #8b949e; font-weight: 600;
+  padding: 8px 10px; border-bottom: 1px solid #2a3342;
+  text-align: right; white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+table.fin-table thead th.fin-label-head {
+  position: sticky; left: 0; z-index: 3; text-align: left;
+  background: #10151e; border-right: 1px solid #2a3342; min-width: 245px;
+  font-family: "IBM Plex Sans Thai", "Inter", system-ui, sans-serif;
+}
+table.fin-table thead th.fin-cagr-head { color: #94a3b8; }
+table.fin-table tbody td {
+  padding: 7px 10px; border-bottom: 1px solid rgba(42, 51, 66, 0.72);
+  text-align: right; white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+table.fin-table tbody td.fin-label {
+  position: sticky; left: 0; z-index: 2; text-align: left;
+  background: #141923; border-right: 1px solid #2a3342;
+  font-family: "IBM Plex Sans Thai", "Inter", system-ui, sans-serif;
+  font-weight: 500; color: #dbe4ee;
+}
+table.fin-table tbody tr:last-child td { border-bottom: none; }
+table.fin-table tbody tr:hover td { background: #222b3c; }
+table.fin-table tbody tr:hover td.fin-label { background: #222b3c; }
+table.fin-table td.fin-cagr { color: #cbd5e1; background: rgba(255,255,255,0.015); }
+table.fin-table td.fin-cagr-pos { color: #4ade80; }
+table.fin-table td.fin-cagr-neg { color: #f87171; }
+table.fin-table td.fin-val-pos { color: #4ade80; }
+table.fin-table td.fin-val-neg { color: #f87171; }
+.fin-unit-note {
+  font-size: 12px; color: #8b949e; padding: 2px 4px 8px;
+  font-family: "IBM Plex Sans Thai", "Inter", system-ui, sans-serif;
+}
+.fin-chart-note {
+  font-size: 11.5px; color: #8b949e; padding: 0 4px 6px;
+  font-family: "IBM Plex Sans Thai", "Inter", system-ui, sans-serif;
+}
+</style>
+"""
+
+
+def _fin_inject_css() -> None:
+    st.markdown(_FIN_CSS, unsafe_allow_html=True)
+
+
+def _fin_cagr_class(text: str) -> str:
+    if text in ("-", "", None):
+        return "fin-cagr"
+    try:
+        pct = float(str(text).replace("%", "").replace(",", ""))
+    except ValueError:
+        return "fin-cagr"
+    return "fin-cagr-pos" if pct >= 0 else "fin-cagr-neg"
+
+
+def _fin_cell_sign_class(text: str) -> str:
+    stripped = str(text).replace(",", "").strip()
+    if stripped.startswith("-") or stripped.startswith("("):
+        return "fin-val-neg"
+    try:
+        return "fin-val-pos" if float(stripped) >= 0 else "fin-val-neg"
+    except ValueError:
+        return ""
+
+
+def _fin_table_html(data: dict, statement_type: str) -> str:
+    """HTML table แบบ mockup: sticky คอลัมน์แรก, ตัวเลขชิดขวา, hover, CAGR สี."""
+    table = data["table"]
+    if not isinstance(table, pd.DataFrame) or table.empty:
+        return ""
+    df = table.reset_index()
+    label_col = df.columns[0]
+    sign_rows = {"Investing Cash Flow", "Financing Cash Flow"}
+    cagr_cols = {"3Y CAGR", "5Y CAGR"}
+    parts: list[str] = ['<div class="fin-table-card"><div class="fin-table-scroll">',
+                        '<table class="fin-table"><thead><tr>']
+    for column in df.columns:
+        if column == label_col:
+            parts.append('<th class="fin-label-head">Line Item</th>')
+        elif column in cagr_cols:
+            parts.append(f'<th class="fin-cagr-head">{column}</th>')
+        else:
+            parts.append(f"<th>{column}</th>")
+    parts.append("</tr></thead><tbody>")
+    for _, row in df.iterrows():
+        parts.append("<tr>")
+        for column in df.columns:
+            value = row[column]
+            text = "-" if value is None or (isinstance(value, float) and math.isnan(value)) else str(value)
+            if column == label_col:
+                parts.append(f'<td class="fin-label">{text}</td>')
+            elif column in cagr_cols:
+                cls = _fin_cagr_class(text)
+                parts.append(f'<td class="fin-cagr {cls}">{text}</td>')
+            elif str(row[label_col]) in sign_rows:
+                cls = _fin_cell_sign_class(text) if text not in ("-", "") else ""
+                parts.append(f'<td class="{cls}">{text}</td>')
+            else:
+                parts.append(f"<td>{text}</td>")
+        parts.append("</tr>")
+    parts.append("</tbody></table></div></div>")
+    return "".join(parts)
+
+
+def _fin_render_table(data: dict, statement_type: str,
+                      empty_message: str, show_warnings: bool = True) -> None:
+    if show_warnings:
+        for warning in data["warnings"]:
+            st.warning(warning)
+    if not data["has_data"]:
+        st.info(empty_message)
+        return
+    unit_note = (
+        "หน่วย: USD Millions (ยกเว้น Diluted EPS แสดงเป็น USD ต่อหุ้น/ADR)"
+        if statement_type == "IS" else "หน่วย: USD Millions"
+    )
+    st.markdown(f'<div class="fin-unit-note">{unit_note}</div>',
+                unsafe_allow_html=True)
+    html = _fin_table_html(data, statement_type)
+    if html:
+        st.markdown(html, unsafe_allow_html=True)
+
+
+@st.cache_data(show_spinner=False)
+def _fin_series(ticker: str, statement_type: str, view: str,
+                years: int | None = None, quarters: int | None = None) -> dict:
+    """Display-only series builder สำหรับกราฟซ้อน (อ่าน DB อย่างเดียว)."""
+    stmt = statement_type.upper()
+    cutoff = (
+        (date.today() - timedelta(days=int(years * 365.25))).isoformat()
+        if years else None
+    )
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT c.period_end_date, c.period_type, c.statement_type,"
+            " c.line_item, c.value_usd, c.duration_days, c.fiscal_year,"
+            " c.fiscal_period, c.unit_basis, f.form_type"
+            " FROM canonical_financials c"
+            " LEFT JOIN sec_filings f ON f.filing_id=c.filing_id"
+            " WHERE c.ticker=? AND c.value_usd IS NOT NULL"
+            " AND COALESCE(c.status, 'ACTIVE') != 'SUPERSEDED'",
+            (ticker.upper(),),
+        ).fetchall()
+    finally:
+        conn.close()
+    split_factors = load_split_factors(ticker)
+
+    def form_ok(row) -> bool:
+        form = (row["form_type"] or "").upper().split("/")[0]
+        if view == "annual":
+            return form in ("10-K", "20-F")
+        return form in ("10-Q", "6-K")
+
+    if view == "annual":
+        flow = [
+            row for row in rows
+            if row["statement_type"] in ("IS", "CF") and row["period_type"] == "Y"
+            and form_ok(row)
+            and (cutoff is None or row["period_end_date"] >= cutoff)
+        ]
+    else:
+        flow = [
+            row for row in rows
+            if row["statement_type"] in ("IS", "CF") and row["period_type"] == "Q"
+            and form_ok(row)
+            and 70 <= (row["duration_days"] or 0) <= 110
+            and (cutoff is None or row["period_end_date"] >= cutoff)
+        ]
+    dates = sorted({row["period_end_date"] for row in flow})
+    if view == "quarterly" and quarters:
+        dates = dates[-quarters:]
+    date_set = set(dates)
+    bs_rows = [
+        row for row in rows
+        if row["statement_type"] == "BS" and row["period_type"] == "I"
+        and form_ok(row) and row["period_end_date"] in date_set
+        and not (view == "quarterly"
+                 and str(row["fiscal_period"] or "").strip().upper() == "FY")
+    ]
+    values: dict[tuple[str, str, str], float] = {}
+    for row in flow + bs_rows:
+        values[(row["statement_type"], row["line_item"], row["period_end_date"])] = (
+            float(row["value_usd"])
+        )
+
+    def val(statement: str, item: str, period: str) -> float | None:
+        return values.get((statement, item, period))
+
+    frames: dict[str, list | dict] = {"dates": dates}
+    if stmt == "IS":
+        for label, item in (
+            ("Revenue", "revenue"), ("Gross Profit", "gross_profit"),
+            ("Operating Income", "operating_income"), ("Net Income", "net_income"),
+        ):
+            frames[label] = [
+                val("IS", item, p) / 1_000_000.0 if val("IS", item, p) is not None else None
+                for p in dates
+            ]
+        frames["Gross Margin %"] = [
+            _safe_ratio(val("IS", "gross_profit", p), val("IS", "revenue", p), 100)
+            for p in dates
+        ]
+        frames["Operating Margin %"] = [
+            _safe_ratio(val("IS", "operating_income", p), val("IS", "revenue", p), 100)
+            for p in dates
+        ]
+        frames["Net Margin %"] = [
+            _safe_ratio(val("IS", "net_income", p), val("IS", "revenue", p), 100)
+            for p in dates
+        ]
+        eps_year = {
+            row["period_end_date"]: int(row["fiscal_year"])
+            for row in flow
+            if row["statement_type"] == "IS" and row["line_item"] == "eps_diluted"
+            and row["fiscal_year"] is not None
+        }
+        frames["Diluted EPS ($)"] = [
+            (val("IS", "eps_diluted", p) / split_factors.get(eps_year.get(p, 0), 1.0))
+            if val("IS", "eps_diluted", p) is not None else None
+            for p in dates
+        ]
+        frames["Diluted Shares (M)"] = [
+            val("IS", "shares_diluted_wa", p) / 1_000_000.0
+            if val("IS", "shares_diluted_wa", p) is not None else None
+            for p in dates
+        ]
+    elif stmt == "BS":
+        for label, item in (
+            ("Total Assets", "total_assets"),
+            ("Total Liabilities", "total_liabilities"),
+            ("Total Equity", "total_equity"),
+        ):
+            frames[label] = [
+                val("BS", item, p) / 1_000_000.0 if val("BS", item, p) is not None else None
+                for p in dates
+            ]
+        cash = [
+            val("BS", "cash_and_equivalents", p) / 1_000_000.0
+            if val("BS", "cash_and_equivalents", p) is not None else None
+            for p in dates
+        ]
+        debt = []
+        for p in dates:
+            short = val("BS", "short_term_debt", p)
+            long = val("BS", "long_term_debt", p)
+            debt.append((short + long) / 1_000_000.0
+                        if short is not None and long is not None else None)
+        frames["Cash & Equivalents"] = cash
+        frames["Total Debt"] = debt
+        frames["Net Debt"] = [
+            d - c if d is not None and c is not None else None
+            for d, c in zip(debt, cash)
+        ]
+        current_assets = [
+            val("BS", "current_assets", p) / 1_000_000.0
+            if val("BS", "current_assets", p) is not None else None
+            for p in dates
+        ]
+        current_liabilities = [
+            val("BS", "current_liabilities", p) / 1_000_000.0
+            if val("BS", "current_liabilities", p) is not None else None
+            for p in dates
+        ]
+        frames["Current Assets"] = current_assets
+        frames["Current Liabilities"] = current_liabilities
+        frames["Current Ratio (x)"] = [
+            ca / cl if ca is not None and cl not in (None, 0) else None
+            for ca, cl in zip(current_assets, current_liabilities)
+        ]
+    else:  # CF
+        for label, item in (
+            ("Operating Cash Flow", "ocf"), ("Free Cash Flow", "fcf"),
+            ("CapEx", "capex"), ("Investing Cash Flow", "investing_cash_flow"),
+            ("Financing Cash Flow", "financing_cash_flow"),
+        ):
+            frames[label] = [
+                val("CF", item, p) / 1_000_000.0 if val("CF", item, p) is not None else None
+                for p in dates
+            ]
+        frames["Real FCF"] = []
+        for p in dates:
+            fcf_v = val("CF", "fcf", p)
+            sbc_v = val("CF", "stock_based_comp", p)
+            frames["Real FCF"].append(
+                (fcf_v - sbc_v) / 1_000_000.0
+                if fcf_v is not None and sbc_v is not None else None
+            )
+        frames["Dividends Paid"] = [
+            val("CF", "dividends_paid", p) / 1_000_000.0
+            if val("CF", "dividends_paid", p) is not None else None
+            for p in dates
+        ]
+        frames["Buybacks"] = [
+            val("CF", "buybacks", p) / 1_000_000.0
+            if val("CF", "buybacks", p) is not None else None
+            for p in dates
+        ]
+    return frames
+
+
+_FIN_ROW_SPECS = {
+    "IS": [
+        {
+            "title": "แถว 1 — รายได้และกำไร (Income Scale · USD Millions)",
+            "subtitle": "ขนาดเงินดอลลาร์ล้วน — ไล่ดูการแปลงยอดขายเป็นกำไรแต่ละขั้น",
+            "series": [("Revenue", "blue", "bar", "left"),
+                       ("Gross Profit", "teal", "bar", "left"),
+                       ("Operating Income", "amber", "bar", "left"),
+                       ("Net Income", "emerald", "bar", "left")],
+            "secondary": False,
+        },
+        {
+            "title": "แถว 2 — อัตรากำไร (Margins · %)",
+            "subtitle": "แยกหน่วย % ออกจาก USD เพื่อให้เห็นเทรนด์ Margin ชัดเจน",
+            "series": [("Gross Margin %", "teal", "bar", "left"),
+                       ("Operating Margin %", "amber", "bar", "left"),
+                       ("Net Margin %", "emerald", "bar", "left")],
+            "secondary": False,
+        },
+        {
+            "title": "แถว 3 — ผลตอบแทนต่อหุ้น (Per-Share & Dilution)",
+            "subtitle": "เทียบกำไรต่อหุ้นกับจำนวนหุ้นปรับลด (ช่วยเห็นผลของการซื้อหุ้นคืน)",
+            "series": [("Diluted EPS ($)", "blue", "bar", "left"),
+                       ("Diluted Shares (M)", "purple", "line", "right")],
+            "secondary": True,
+        },
+    ],
+    "BS": [
+        {
+            "title": "แถว 1 — โครงสร้างเงินทุน (Capital Structure · USD Millions)",
+            "subtitle": "ใช้แท่งแบบกลุ่มเพื่อรองรับหุ้น Equity ติดลบ (เช่น PM, MCD) โดยแกนไม่เพี้ยน",
+            "series": [("Total Assets", "blue", "bar", "left"),
+                       ("Total Liabilities", "red", "bar", "left"),
+                       ("Total Equity", "emerald", "bar", "left")],
+            "secondary": False,
+        },
+        {
+            "title": "แถว 2 — เงินสด vs หนี้สิน (Cash & Debt · USD Millions)",
+            "subtitle": "+ ใน Net Debt = หนี้สุทธิ / − = มีเงินสดสุทธิมากกว่าหนี้",
+            "series": [("Cash & Equivalents", "emerald", "bar", "left"),
+                       ("Total Debt", "amber", "bar", "left"),
+                       ("Net Debt", "purple", "bar", "left")],
+            "secondary": False,
+            "zero_line": True,
+        },
+        {
+            "title": "แถว 3 — สภาพคล่องระยะสั้น (Short-Term Liquidity)",
+            "subtitle": "เทียบสินทรัพย์หมุนเวียนกับหนี้สั้น — เส้นประ 1.0x คือจุดคุ้มสภาพคล่อง",
+            "series": [("Current Assets", "blue", "bar", "left"),
+                       ("Current Liabilities", "red", "bar", "left"),
+                       ("Current Ratio (x)", "amber", "line", "right")],
+            "secondary": True,
+            "ref_line": 1.0,
+        },
+    ],
+    "CF": [
+        {
+            "title": "แถว 1 — สร้างเงินสด (Cash Generation · USD Millions)",
+            "subtitle": "ทุกตัวเป็นบวกเมื่อสร้างเงินสดได้จริง — เปรียบเทียบแนวโน้มได้ตรงไปตรงมา",
+            "series": [("Operating Cash Flow", "blue", "bar", "left"),
+                       ("Free Cash Flow", "emerald", "bar", "left"),
+                       ("Real FCF", "teal", "bar", "left")],
+            "secondary": False,
+        },
+        {
+            "title": "แถว 2 — ทิศทางเงิน 3 ก้อน (3-Bucket Direction · USD Millions)",
+            "subtitle": "+ = เงินเข้า / − = เงินออก (Financing ติดลบ = จ่ายปันผล/ซื้อหุ้นคืน/คืนหนี้)",
+            "series": [("Operating Cash Flow", "blue", "bar", "left"),
+                       ("Investing Cash Flow", "purple", "bar", "left"),
+                       ("Financing Cash Flow", "red", "bar", "left")],
+            "secondary": False,
+            "zero_line": True,
+        },
+        {
+            "title": "แถว 3 — การใช้เงิน (Capital Allocation · USD Millions)",
+            "subtitle": "ยอดจ่ายจริงทุกแท่งเป็นบวก — ดูเส้นเขียว FCF ว่าครอบคลุมหรือไม่",
+            "series": [("CapEx", "amber", "bar", "left"),
+                       ("Dividends Paid", "cyan", "bar", "left"),
+                       ("Buybacks", "pink", "bar", "left"),
+                       ("Free Cash Flow", "emerald", "line", "left")],
+            "secondary": False,
+        },
+    ],
+}
+
+
+def _fin_stacked_charts(frames: dict, statement_type: str, chart_type: str,
+                        row_count: int, view: str) -> None:
+    specs = _FIN_ROW_SPECS[statement_type][:row_count]
+    dates = list(frames.get("dates") or [])
+    if not dates:
+        return
+    specs = [
+        spec for spec in specs
+        if any(any(v is not None for v in (frames.get(name) or []))
+               for name, _c, _k, _a in spec["series"])
+    ]
+    if not specs:
+        return
+    fig = make_subplots(
+        rows=len(specs), cols=1, shared_xaxes=True,
+        vertical_spacing=0.07,
+        specs=[[{"secondary_y": spec.get("secondary", False)}] for spec in specs],
+        row_heights=[225 if spec.get("secondary") else 215 for spec in specs],
+    )
+    for idx, spec in enumerate(specs, start=1):
+        for name, color, kind, axis in spec["series"]:
+            y_values = [v if v is not None else None for v in (frames.get(name) or [])]
+            if len(y_values) != len(dates):
+                continue
+            as_line = chart_type == "กราฟเส้น" or kind == "line"
+            if as_line:
+                fig.add_trace(
+                    go.Scatter(
+                        x=dates, y=y_values, name=name, mode="lines+markers",
+                        line={"color": _FIN_C[color], "width": 2.5},
+                        marker={"size": 5}, connectgaps=False,
+                    ),
+                    row=idx, col=1, secondary_y=(axis == "right"),
+                )
+            else:
+                fig.add_trace(
+                    go.Bar(
+                        x=dates, y=y_values, name=name,
+                        marker_color=_FIN_C[color],
+                    ),
+                    row=idx, col=1, secondary_y=(axis == "right"),
+                )
+        if spec.get("zero_line"):
+            fig.update_yaxes(
+                zeroline=True, zerolinecolor="rgba(230, 237, 243, 0.45)",
+                zerolinewidth=1.2, row=idx, col=1,
+            )
+        if spec.get("ref_line") is not None:
+            fig.add_hline(
+                y=spec["ref_line"], line_dash="5 4",
+                line_color=_FIN_C["amber"], line_width=1.2, opacity=0.65,
+                row=idx, col=1, secondary_y=True,
+                annotation_text="1.0x",
+                annotation_font={"size": 10, "color": _FIN_C["amber"]},
+                annotation_position="top left",
+            )
+    x_tick = dict(
+        tickfont={"size": 10, "color": _FIN_MUTED, "family": _FIN_MONO},
+        gridcolor="rgba(139, 148, 158, 0.16)", gridwidth=1,
+        zerolinecolor="rgba(139, 148, 158, 0.3)",
+        linecolor=_FIN_BORDER,
+    )
+    fig.update_xaxes(**x_tick)
+    if view == "quarterly":
+        fig.update_xaxes(tickformat="%Y-%m-%d", tickangle=30, tickfont={"size": 9,
+                        "color": _FIN_MUTED, "family": _FIN_MONO})
+    fig.update_yaxes(
+        gridcolor="rgba(139, 148, 158, 0.16)", gridwidth=1,
+        zerolinecolor="rgba(139, 148, 158, 0.3)",
+        tickfont={"size": 10, "color": _FIN_MUTED, "family": _FIN_MONO},
+        linecolor=_FIN_BORDER,
+    )
+    fig.update_layout(
+        paper_bgcolor=_FIN_PANEL, plot_bgcolor=_FIN_PANEL,
+        font={"family": _FIN_FONT, "color": _FIN_TEXT, "size": 12},
+        hovermode="x unified",
+        hoverlabel={"bgcolor": "#0e1117", "bordercolor": "#3a4659",
+                    "font": {"color": "#e6edf3", "size": 12}},
+        barmode="group",
+        legend={
+            "orientation": "h", "yanchor": "bottom", "y": 1.02,
+            "xanchor": "right", "x": 1, "bgcolor": "rgba(0,0,0,0)",
+            "font": {"size": 11, "color": "#cbd5e1"},
+        },
+        height=215 * len(specs) + 90,
+        margin={"l": 52, "r": 52, "t": 46, "b": 40},
+    )
+    st.plotly_chart(
+        fig, use_container_width=True, theme=None,
+        config={"displayModeBar": False},
+    )
+    for spec in specs:
+        st.markdown(
+            f'<div class="fin-chart-note">{spec["title"]} — '
+            f'{spec["subtitle"]}</div>', unsafe_allow_html=True,
+        )
+
+
 def render_statement_pair(ticker: str, statement_type: str, title: str,
                           chart_type: str, earnings: dict | None = None,
                           snapshot: dict | None = None) -> None:
     st.markdown(f"#### • {title}")
+    _fin_inject_css()
 
-    annual_label = _range_control(
-        "งบรายปี (Annual)", ANNUAL_OPTIONS, "10 ปี",
-        key=f"annual_range_{statement_type}", prefix="annual_range",
-        state_key="annual_range_label",
-    )
-    annual_years = ANNUAL_YEARS[annual_label]
-    annual = load_statement(ticker, statement_type, "annual", years=annual_years)
-    if isinstance(annual.get("table"), pd.DataFrame):
-        df = _coalesce_duplicate_columns(annual["table"])
-        df = df.loc[:, ~df.columns.duplicated(keep="last")]
-        annual["table"] = df
-    render_statement_section(annual, "ไม่พบงบรายปีในช่วงเวลาที่เลือก")
-    if annual["has_data"]:
-        render_dual_charts(ticker, statement_type, "annual", annual_years, None, chart_type)
-    # 3-tier layout: main table -> primary chart(s) -> supplemental/bridge tables.
-    if statement_type == "IS":
-        render_net_income_bridge(ticker, view="annual", years=annual_years)
-        render_supplemental_non_gaap(ticker, view="annual", years=annual_years)
-    elif statement_type == "BS":
-        render_balance_sheet_supplemental(ticker, view="annual", years=annual_years)
-    elif statement_type == "CF":
-        render_cash_flow_supplemental(ticker, view="annual", years=annual_years)
+    # Control bar แถวเดียว (mockup): งบรายปี/ไตรมาส · ช่วงเวลา · ประเภทกราฟ · โครงสร้าง
+    col_view, col_range, col_chart, col_rows = st.columns([1.5, 1.0, 1.0, 1.2])
+    with col_view:
+        view_label = st.radio(
+            "งบ", ["งบรายปี (Annual)", "งบรายไตรมาส (Quarterly)"],
+            horizontal=True, key=f"fin_view_{statement_type}",
+            label_visibility="collapsed",
+        )
+    view = "annual" if str(view_label).startswith("งบรายปี") else "quarterly"
+    with col_range:
+        range_label = st.selectbox(
+            "ช่วงเวลา",
+            ANNUAL_OPTIONS if view == "annual" else QUARTER_OPTIONS,
+            index=(ANNUAL_OPTIONS if view == "annual" else QUARTER_OPTIONS).index(
+                "10 ปี" if view == "annual" else "ทั้งหมด"
+            ),
+            key=f"fin_range_{statement_type}",
+            on_change=_sync_fin_range,
+            args=(f"fin_range_{statement_type}",),
+        )
+    with col_chart:
+        widget_key = f"chart_type_fin_{statement_type}"
+        st.session_state.setdefault(widget_key, "กราฟแท่ง")
+        chart_type = st.selectbox(
+            "ประเภทกราฟ",
+            options=["กราฟแท่ง", "กราฟเส้น"],
+            index=0,
+            key=widget_key,
+            on_change=_sync_financial_chart_type,
+            args=(widget_key,),
+        )
+    with col_rows:
+        rows_label = st.radio(
+            "โครงสร้างกราฟ", ["3 แถว (แนะนำ)", "2 แถว (กระชับ)"],
+            horizontal=True, key=f"fin_rows_{statement_type}",
+            label_visibility="collapsed",
+        )
+    row_count = 3 if str(rows_label).startswith("3") else 2
 
-    st.markdown("")
-    quarter_label = _range_control(
-        "งบรายไตรมาส (Quarterly)", QUARTER_OPTIONS, "ทั้งหมด",
-        key=f"quarter_range_{statement_type}", prefix="quarter_range",
-        state_key="quarter_range_label",
-    )
-    quarter_count = QUARTER_COUNTS[quarter_label]
-    st.caption("Unaudited (10-Q / 6-K)")
-    quarterly = load_statement(ticker, statement_type, "quarterly", quarters=quarter_count)
-    if isinstance(quarterly.get("table"), pd.DataFrame):
-        df = _coalesce_duplicate_columns(quarterly["table"])
-        df = df.loc[:, ~df.columns.duplicated(keep="last")]
-        quarterly["table"] = df
-
-    if not quarterly["has_data"]:
-        st.info(_no_quarter_note(ticker, title))
-    else:
-        if any("(6-K*)" in column for column in quarterly["table"].columns):
-            st.info(_sixk_note(ticker))
-        render_statement_section(quarterly, "ไม่พบงบรายไตรมาสในช่วงเวลาที่เลือก",
-                                 show_warnings=False)
-        render_dual_charts(ticker, statement_type, "quarterly", None,
-                           quarter_count, chart_type)
-        # 3-tier layout (quarterly): main table -> charts -> supplemental/bridge.
+    if view == "annual":
+        annual_years = ANNUAL_YEARS[range_label]
+        annual = load_statement(ticker, statement_type, "annual", years=annual_years)
+        if isinstance(annual.get("table"), pd.DataFrame):
+            df = _coalesce_duplicate_columns(annual["table"])
+            df = df.loc[:, ~df.columns.duplicated(keep="last")]
+            annual["table"] = df
+        _fin_render_table(annual, statement_type, "ไม่พบงบรายปีในช่วงเวลาที่เลือก")
+        if annual["has_data"]:
+            frames = _fin_series(ticker, statement_type, "annual", years=annual_years)
+            _fin_stacked_charts(frames, statement_type, chart_type, row_count, "annual")
+        # 3-tier layout: main table -> primary chart(s) -> supplemental/bridge tables.
         if statement_type == "IS":
-            render_net_income_bridge(ticker, view="quarterly", quarters=quarter_count)
-            render_supplemental_non_gaap(ticker, view="quarterly",
-                                         quarters=quarter_count)
+            render_net_income_bridge(ticker, view="annual", years=annual_years)
+            render_supplemental_non_gaap(ticker, view="annual", years=annual_years)
         elif statement_type == "BS":
-            render_balance_sheet_supplemental(ticker, view="quarterly",
-                                              quarters=quarter_count)
+            render_balance_sheet_supplemental(ticker, view="annual", years=annual_years)
         elif statement_type == "CF":
-            render_cash_flow_supplemental(ticker, view="quarterly",
-                                          quarters=quarter_count)
+            render_cash_flow_supplemental(ticker, view="annual", years=annual_years)
+    else:
+        quarter_count = QUARTER_COUNTS[range_label]
+        st.caption("Unaudited (10-Q / 6-K)")
+        quarterly = load_statement(ticker, statement_type, "quarterly",
+                                   quarters=quarter_count)
+        if isinstance(quarterly.get("table"), pd.DataFrame):
+            df = _coalesce_duplicate_columns(quarterly["table"])
+            df = df.loc[:, ~df.columns.duplicated(keep="last")]
+            quarterly["table"] = df
+        if not quarterly["has_data"]:
+            st.info(_no_quarter_note(ticker, title))
+        else:
+            if any("(6-K*)" in column for column in quarterly["table"].columns):
+                st.info(_sixk_note(ticker))
+            _fin_render_table(quarterly, statement_type,
+                              "ไม่พบงบรายไตรมาสในช่วงเวลาที่เลือก",
+                              show_warnings=False)
+            frames = _fin_series(ticker, statement_type, "quarterly",
+                                 quarters=quarter_count)
+            _fin_stacked_charts(frames, statement_type, chart_type, row_count, "quarterly")
+            # 3-tier layout (quarterly): main table -> charts -> supplemental/bridge.
+            if statement_type == "IS":
+                render_net_income_bridge(ticker, view="quarterly",
+                                         quarters=quarter_count)
+                render_supplemental_non_gaap(ticker, view="quarterly",
+                                             quarters=quarter_count)
+            elif statement_type == "BS":
+                render_balance_sheet_supplemental(ticker, view="quarterly",
+                                                  quarters=quarter_count)
+            elif statement_type == "CF":
+                render_cash_flow_supplemental(ticker, view="quarterly",
+                                              quarters=quarter_count)
     st.divider()
 
 
@@ -12684,6 +13271,23 @@ def _sync_financial_chart_type(source_key: str) -> None:
             st.session_state[key] = value
 
 
+def _sync_fin_range(source_key: str) -> None:
+    """R5.5: ซิงก์ตัวเลือกช่วงเวลาข้าม 3 งบ — เฉพาะแท็บที่อยู่ใน view เดียวกัน
+    (กันค่าของ view annual ไปปน selectbox ของแท็บที่เปิด quarterly อยู่)."""
+    value = st.session_state.get(source_key)
+    if value is None:
+        return
+    source_view = str(st.session_state.get(
+        f"fin_view_{source_key.rsplit('_', 1)[1]}", "") or "")
+    for key in ("fin_range_IS", "fin_range_BS", "fin_range_CF"):
+        if key == source_key:
+            continue
+        target_view = str(st.session_state.get(
+            f"fin_view_{key.rsplit('_', 1)[1]}", "") or "")
+        if target_view == source_view:
+            st.session_state[key] = value
+
+
 def render_stock_analysis() -> None:
     st.title("Stock Analysis")
 
@@ -12945,12 +13549,16 @@ def render_stock_analysis() -> None:
             "Dividends + Buybacks vs FCF",
         ])
 
-        def _render_financial_subtab_header(tab_key: str) -> str:
-            # Shared header + chart selector rendered INSIDE the active
-            # sub-menu panel, below the sub-menu bar and above its content.
+        def _render_financial_subtab_header(tab_key: str,
+                                            with_chart: bool = True) -> str | None:
+            # Shared header rendered INSIDE the active sub-menu panel, below the
+            # sub-menu bar and above its content. R5.5: IS/BS/CF ย้ายตัวเลือก
+            # ประเภทกราฟไปอยู่ใน control bar ของ render_statement_pair แล้ว.
             render_compact_company_identity(
                 ticker, badges["company_name"], badges["capital_model"]
             )
+            if not with_chart:
+                return None
             st.session_state.setdefault("chart_type_global", "กราฟแท่ง")
             widget_key = f"chart_type_fin_{tab_key}"
             st.session_state.setdefault(
@@ -12966,16 +13574,16 @@ def render_stock_analysis() -> None:
             )
 
         with fin_is_tab:
-            chart_type = _render_financial_subtab_header("IS")
-            render_statement_pair(ticker, "IS", "งบกำไรขาดทุน", chart_type)
+            _render_financial_subtab_header("IS", with_chart=False)
+            render_statement_pair(ticker, "IS", "งบกำไรขาดทุน", "กราฟแท่ง")
         with fin_bs_tab:
-            chart_type = _render_financial_subtab_header("BS")
-            render_statement_pair(ticker, "BS", "งบดุล", chart_type)
+            _render_financial_subtab_header("BS", with_chart=False)
+            render_statement_pair(ticker, "BS", "งบดุล", "กราฟแท่ง")
         with fin_cf_tab:
-            chart_type = _render_financial_subtab_header("CF")
-            render_statement_pair(ticker, "CF", "งบกระแสเงินสด", chart_type)
+            _render_financial_subtab_header("CF", with_chart=False)
+            render_statement_pair(ticker, "CF", "งบกระแสเงินสด", "กราฟแท่ง")
         with fin_div_tab:
-            chart_type = _render_financial_subtab_header("DIV")
+            chart_type = _render_financial_subtab_header("DIV") or "กราฟแท่ง"
             render_dividends_buybacks_vs_fcf(ticker, chart_type)
 
     with tab_revenue:
