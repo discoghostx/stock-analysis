@@ -38,6 +38,16 @@ DEBT_LABELS = {"cash_and_equivalents": "cash",
                "short_term_debt": "short_debt",
                "long_term_debt": "long_debt"}
 
+# Debt-free ที่พิสูจน์จาก XBRL แล้ว (audit 2026-12-17 — ไล่ทุก BalanceSheet
+# concept ใน filing งวดที่ระบุ ไม่พบ debt concept เลย): ค่า = งวด BS ล่าสุด
+# ที่ยืนยัน หากมีงบใหม่กว่างวดนี้ หรือมีแถวหนี้ใหม่กว่าโผล่ → กลับไปเตือน
+# ปกติ (เช็ก tag) อัตโนมัติ
+DEBT_FREE_VERIFIED = {
+    "QUBT": "2026-09-30",   # 10-Q 2026-09-30 (filed 2026-11-09): 32 BS concepts ไม่มีหนี้
+    "PLTR": "2026-09-30",   # 10-Q 2026-09-30 (filed 2026-11-03): 26 BS concepts ไม่มีหนี้
+    "ACLS": "2026-09-30",   # 10-Q 2026-09-30: ไม่มี borrowings (มีแต่ AFS investments)
+}
+
 
 def _d(x) -> datetime.date | None:
     if x is None:
@@ -166,11 +176,11 @@ def data_health_rows(db_path: str = "data/stock_analysis.db") -> list[dict]:
 
             # องค์ประกอบ BS ที่ค้าง/หาย (>365 วันเทียบ bs_anchor)
             stale_parts: list[str] = []
-            has_long = False
+            debt_max = None
             for item in DEBT_ITEMS:
                 d, _ = _max_period(conn, tk, "BS", "I", item)
-                if item == "long_term_debt" and d is not None:
-                    has_long = True
+                if item in ("short_term_debt", "long_term_debt") and d is not None:
+                    debt_max = d if debt_max is None else max(debt_max, d)
                 label = DEBT_LABELS[item]
                 if d is None:
                     stale_parts.append(f"{label}=NONE")
@@ -220,6 +230,7 @@ def data_health_rows(db_path: str = "data/stock_analysis.db") -> list[dict]:
                 "filed": filed_latest.isoformat() if filed_latest else None,
                 "source": _source_label(conn, tk, bs_anchor),
                 "stale_parts": stale_parts,
+                "debt_max": debt_max.isoformat() if debt_max else None,
                 "ttm_method": metrics["ttm_method"],
                 "ttm_status": metrics["ttm_status"],
                 "fallback": metrics["fallback"],
@@ -288,6 +299,20 @@ def _categorize(row: dict, today: datetime.date) -> tuple[str, str, str]:
         return (CATEGORY_DESIGN,
                 "TTM = HALVES (รายครึ่งปี — SEC ล้วน ตาม design)",
                 "—")
+
+    # 4b) Debt-free ที่พิสูจน์ XBRL แล้ว (DEBT_FREE_VERIFIED ผูกงวด)
+    verified_until = DEBT_FREE_VERIFIED.get(row["ticker"])
+    if verified_until:
+        vd = _d(verified_until)
+        bs_d = _d(row["bs"])
+        debt_max = _d(row["debt_max"])
+        debt_ok = debt_max is None or (vd is not None and debt_max < vd)
+        bs_ok = bs_d is not None and vd is not None and bs_d <= vd
+        still_verified = debt_ok and bs_ok
+        if still_verified:
+            return (CATEGORY_DESIGN,
+                    f"debt-free ยืนยันจาก XBRL ณ งวด {verified_until} (audit 2026-12-17)",
+                    "—")
 
     # 5) องค์ประกอบ BS ค้าง/หาย ที่ยังไม่ถูก mitigate → tag mapping
     if stale:

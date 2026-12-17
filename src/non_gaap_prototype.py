@@ -251,8 +251,12 @@ def normalized_diluted_eps(
     return float(income / shares)
 
 
-def compute_avgo_benchmark(conn=None) -> dict:
-    """Load latest AVGO FY canonical inputs and refined prototype outputs."""
+def compute_avgo_benchmark(conn=None, fiscal_year: int | None = None) -> dict:
+    """Load latest AVGO FY canonical inputs and refined prototype outputs.
+
+    ``fiscal_year`` เป็น optional สำหรับ pin งวดตรวจเฉพาะ (prototype test)
+    — ค่า default (None) = ปีล่าสุดใน canonical (พฤติกรรมเดิมของ UI)
+    """
     own_conn = conn is None
     if conn is None:
         db_path = Path(__file__).resolve().parents[1] / "data" / "stock_analysis.db"
@@ -260,13 +264,14 @@ def compute_avgo_benchmark(conn=None) -> dict:
         conn.row_factory = sqlite3.Row
     try:
         ticker = "AVGO"
-        year_row = conn.execute(
-            "SELECT MAX(fiscal_year) AS fy FROM canonical_financials"
-            " WHERE ticker=? AND statement_type='IS' AND line_item='revenue'"
-            " AND period_type='Y' AND value_usd IS NOT NULL",
-            (ticker,),
-        ).fetchone()
-        fiscal_year = int(year_row["fy"]) if year_row and year_row["fy"] is not None else None
+        if fiscal_year is None:
+            year_row = conn.execute(
+                "SELECT MAX(fiscal_year) AS fy FROM canonical_financials"
+                " WHERE ticker=? AND statement_type='IS' AND line_item='revenue'"
+                " AND period_type='Y' AND value_usd IS NOT NULL",
+                (ticker,),
+            ).fetchone()
+            fiscal_year = int(year_row["fy"]) if year_row and year_row["fy"] is not None else None
         if fiscal_year is None:
             return {"ticker": ticker, "fiscal_year": None}
         rows = conn.execute(

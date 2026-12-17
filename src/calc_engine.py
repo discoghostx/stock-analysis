@@ -1190,7 +1190,11 @@ def _net_debt_cash_meta(conn, ticker: str, company=None) -> tuple[dict | None, s
         row = conn.execute(
             "SELECT MAX(period_end_date) AS d FROM canonical_financials"
             " WHERE ticker=? AND statement_type='BS' AND period_type='I'"
-            " AND value_usd IS NOT NULL",
+            " AND value_usd IS NOT NULL"
+            # R5.3: กรองแถว cover-page DEI (EntityCommonStockSharesOutstanding
+            # ฯลฯ) — period_end เป็นวัน cover/ยื่นเอกสาร ไม่ใช่งบดุลจริง
+            # (NVDA 2026-12-07) ไม่งั้น anchor เลื่อน 1–2 เดือน
+            " AND (source_tag IS NULL OR source_tag NOT LIKE 'Entity%')",
             (ticker.upper(),),
         ).fetchone()
         latest_bs_d = _ar_as_date(row["d"]) if row is not None else None

@@ -181,6 +181,38 @@ def test_yahoo_q_pseudo_filing_is_not_sync_lag(tmp_path):
     conn.close()
 
 
+def test_verified_debt_free_is_design(tmp_path):
+    db_path, conn = _mk(tmp_path)
+    _insert_company(conn, "QUBT")
+    _insert_bs(conn, "QUBT", "total_assets", "2026-09-30", 100.0)
+    _insert_bs(conn, "QUBT", "cash_and_equivalents", "2026-09-30", 50.0)
+    # แถวหนี้เก่า (ถูกไถ่ถอนจริง — ยืนยัน XBRL ว่าไม่มีหนี้แล้ว)
+    _insert_bs(conn, "QUBT", "short_term_debt", "2023-12-31", 5.0)
+    _insert_bs(conn, "QUBT", "long_term_debt", "2022-12-31", 10.0)
+    _insert_metric(conn, "QUBT", "ttm_revenue", status="OK", method="QUARTERS")
+    conn.commit()
+    rows = dh.data_health_rows(db_path)
+    row = next(r for r in rows if r["ticker"] == "QUBT")
+    assert row["category"] == dh.CATEGORY_DESIGN
+    assert "debt-free" in row["note"]
+    conn.close()
+
+
+def test_verified_debt_free_new_debt_row_returns_to_tag(tmp_path):
+    db_path, conn = _mk(tmp_path)
+    _insert_company(conn, "QUBT")
+    _insert_bs(conn, "QUBT", "total_assets", "2026-09-30", 100.0)
+    _insert_bs(conn, "QUBT", "cash_and_equivalents", "2026-09-30", 50.0)
+    # แถวหนี้ใหม่กว่า งวดที่ยืนยัน debt-free → ต้องเตือนปกติ (tag)
+    _insert_bs(conn, "QUBT", "long_term_debt", "2026-09-30", 10.0)
+    _insert_metric(conn, "QUBT", "ttm_revenue", status="OK", method="QUARTERS")
+    conn.commit()
+    rows = dh.data_health_rows(db_path)
+    row = next(r for r in rows if r["ticker"] == "QUBT")
+    assert row["category"] == dh.CATEGORY_TAG
+    conn.close()
+
+
 def test_kpi_and_frame_ordering(tmp_path):
     db_path, conn = _mk(tmp_path)
     _insert_company(conn, "AAA")          # OK

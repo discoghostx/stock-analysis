@@ -408,7 +408,7 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
         "AdjustedWeightedAverageShares",
     ),
     ("IS", "dividends_per_share"): ("CommonStockDividendsPerShareDeclared", "DividendsPerShare"),
-    ("BS", "cash_and_equivalents"): ("CashAndCashEquivalentsAtCarryingValue", "CashAndCashEquivalents"),
+    ("BS", "cash_and_equivalents"): ("CashAndCashEquivalentsAtCarryingValue", "CashAndCashEquivalents", "Cash"),
     ("BS", "short_term_investments"): ("ShortTermInvestments", "MarketableSecuritiesCurrent", "CurrentInvestments"),
     ("BS", "accounts_receivable"): (
         "AccountsReceivableNetCurrent", "ReceivablesNetCurrent",
@@ -442,12 +442,21 @@ TAG_PRIORITY: dict[tuple[str, str], tuple[str, ...]] = {
         # borrowings" เป็น OtherShortTermBorrowings หลัง FY2019 — ไว้ท้ายสุด
         # (priority ต่ำสุด) เพื่อไม่ให้ไปแย่ง tag หลักของหุ้นตัวอื่น
         "OtherShortTermBorrowings",
+        # Tag Batch R5.3 (2026-12-17, อนุมัติแล้ว): KO เปลี่ยนจาก LongTermDebtCurrent
+        # เป็น LongTermDebtAndCapitalLeaseObligationsCurrent หลัง FY2024 (long tag
+        # plain เป็น noncurrent — ไม่ซ้อน); NOK ใช้ IFRS
+        # CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings
+        "LongTermDebtAndCapitalLeaseObligationsCurrent",
+        "CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings",
     ),
     ("BS", "current_liabilities"): ("LiabilitiesCurrent", "CurrentLiabilities"),
     ("BS", "long_term_debt"): (
         "LongTermDebtNoncurrent", "LongTermDebt", "LongTermDebtAndCapitalLeaseObligations",
         "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
         "NoncurrentBorrowings", "LongtermBorrowings",
+        # Tag Batch R5.3 (2026-12-17): TMDX ใช้ ConvertibleDebtNoncurrent
+        # (convertible notes 2028) — ไว้ท้ายสุด กันไม่ให้ไปแย่ง tag หลัก
+        "ConvertibleDebtNoncurrent",
     ),
     ("BS", "operating_lease_liability"): ("OperatingLeaseLiability",),
     ("BS", "operating_lease_liabilities"): ("OperatingLeaseLiability",),

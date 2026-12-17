@@ -28,7 +28,7 @@ def check(name: str, condition: bool, detail: str = "") -> None:
         failures.append(name)
 
 
-bench = ng.compute_avgo_benchmark()
+bench = ng.compute_avgo_benchmark(fiscal_year=2025)
 inputs = bench.get("inputs") or {}
 bm = bench.get("benchmarks") or {}
 print(f"[AVGO FY{bench.get('fiscal_year')}] benchmark")
