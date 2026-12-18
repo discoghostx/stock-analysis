@@ -62,7 +62,8 @@ def test_read_only_does_not_block_load_ohlcv_and_skip_returns_none(monkeypatch):
 
     src = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
     assert "@st.cache_data(ttl=3600, show_spinner=False)\ndef load_ohlcv(" in src
-    assert "@st.cache_data(ttl=3600, show_spinner=False)\ndef cached_sector_fair_value(" in src
+    assert "@cache_data_with_db_fingerprint(ttl=3600, show_spinner=False)\ndef cached_sector_fair_value(" in src
+    assert "def _db_cache_fingerprint() -> tuple[int, int]:" in src
     assert callable(getattr(app.load_ohlcv, "clear", None))
     assert callable(getattr(app.cached_sector_fair_value, "clear", None))
 

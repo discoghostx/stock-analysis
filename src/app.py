@@ -19,6 +19,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 import base64
+import functools
 import html
 import io
 import json
@@ -73,6 +74,7 @@ from src.calc_engine import (
     build_price_zones,
     calculate_dcf_fair_value,
     calculate_sector_fair_value,
+    classify_mos_verdict,
     compute_balance_sheet_supplementals,
     compute_cash_flow_supplementals,
     compute_effective_tax_rate,
@@ -103,6 +105,17 @@ from src.canonical import (  # noqa: E402
     detect_split_events,
     geography_member_level,
     split_factor_for_year,
+)
+from src.ranking_scores import (  # noqa: E402
+    COVERAGE_COMPLETE_MIN,
+    SCORE_LABELS,
+    SORT_OPTIONS as RANKING_SORT_OPTIONS,
+    build_scorecard_row,
+    load_fcf_continuity,
+    load_quarterly_growth,
+    score_color,
+    score_status,
+    sort_ranking_rows,
 )
 from src.database import (  # noqa: E402
     DEFAULT_DB_PATH,
@@ -337,7 +350,40 @@ PERIOD_ORDER = {"Q": 0, "H": 0, "9M": 0, "Y": 1, "I": 0}
 # ---------------------------------------------------------------------------
 
 
-@st.cache_data(show_spinner=False)
+def _db_cache_fingerprint() -> tuple[int, int]:
+    """(mtime_ns, size) of data/stock_analysis.db — part of every DB-backed cache key."""
+    try:
+        st = Path(DEFAULT_DB_PATH).stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (0, 0)
+
+
+def cache_data_with_db_fingerprint(ttl=None, show_spinner: bool = False):
+    """@st.cache_data wrapper whose cache key starts with the DB file fingerprint.
+
+    Keeps RAM cache valid only for the exact DB file version (mtime_ns + size),
+    so replacing/pushing data/stock_analysis.db never serves stale web data.
+    """
+    def _decorator(fn):
+        fn_key = f"{fn.__module__}.{fn.__qualname__}"
+
+        def _cached(db_fingerprint, cache_fn_key, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        cached = st.cache_data(ttl=ttl, show_spinner=show_spinner)(_cached)
+
+        @functools.wraps(fn)
+        def _wrapper(*args, **kwargs):
+            return cached(_db_cache_fingerprint(), fn_key, *args, **kwargs)
+
+        _wrapper.clear = cached.clear  # type: ignore[attr-defined]
+        return _wrapper
+
+    return _decorator
+
+
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_companies() -> list[dict]:
     conn = get_connection()
     try:
@@ -387,7 +433,7 @@ def reset_ticker_assumptions(ticker: str) -> bool:
         conn.close()
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_latest_macro() -> dict[str, dict]:
     conn = get_connection()
     try:
@@ -409,7 +455,7 @@ def load_latest_macro() -> dict[str, dict]:
         conn.close()
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_macro_history(series_code: str) -> pd.DataFrame:
     conn = get_connection()
     try:
@@ -694,7 +740,7 @@ def format_data_quality_badge_line(ticker: str) -> str:
     return " · ".join(badges)
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_ticker_badges(ticker: str) -> dict | None:
     conn = get_connection()
     try:
@@ -770,7 +816,7 @@ def load_ticker_badges(ticker: str) -> dict | None:
         conn.close()
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_split_factors(ticker: str) -> dict[int, float]:
     conn = get_connection()
     try:
@@ -792,7 +838,7 @@ def load_split_factors(ticker: str) -> dict[int, float]:
     return {year: split_factor_for_year(events, year) for year in years}
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_share_trend(ticker: str) -> pd.DataFrame:
     conn = get_connection()
     try:
@@ -834,7 +880,7 @@ def load_share_trend(ticker: str) -> pd.DataFrame:
     return pd.DataFrame(records).set_index("period")
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_ttm_label(ticker: str) -> str:
     conn = get_connection()
     try:
@@ -936,7 +982,7 @@ def _coalesce_duplicate_columns(df: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_statement(ticker: str, statement_type: str, view: str = "annual",
                    years: int | None = None, quarters: int | None = None) -> dict:
     """คืน table (formatted), chart (USD millions), warnings — annual/quarterly + ช่วงปี"""
@@ -1308,7 +1354,7 @@ def load_statement(ticker: str, statement_type: str, view: str = "annual",
     }
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def latest_audited_period(ticker: str) -> dict | None:
     conn = get_connection()
     try:
@@ -1346,7 +1392,7 @@ def _safe_ratio(numerator, denominator, scale: float = 1.0) -> float | None:
         return None
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_dual_series(ticker: str, statement_type: str, view: str,
                      years: int | None = None, quarters: int | None = None) -> dict:
     """สร้างซีรีส์กราฟแยกชุด: money / margin / EPS / cash-debt / ratio / shareholder."""
@@ -1607,7 +1653,7 @@ def load_dual_series(ticker: str, statement_type: str, view: str,
     }
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_yahoo_dividend_snapshot(ticker: str) -> dict | None:
     """Read display-only Yahoo dividend snapshot from market_daily."""
     conn = get_connection()
@@ -1626,7 +1672,7 @@ def load_yahoo_dividend_snapshot(ticker: str) -> dict | None:
         conn.close()
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_dividend_history(ticker: str) -> list[dict]:
     """Read display-only yfinance dividend history rows from SQLite."""
     conn = get_connection()
@@ -1729,7 +1775,7 @@ def build_dividend_payout_frame(rows: list[dict]) -> pd.DataFrame:
     return pd.DataFrame(display, columns=columns)
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def cached_default_valuation(ticker: str) -> dict | None:
     try:
         return value_stock(ticker).to_dict()
@@ -1737,7 +1783,7 @@ def cached_default_valuation(ticker: str) -> dict | None:
         return None
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def cached_valuation(
     ticker: str,
     growth_pct: float,
@@ -1775,7 +1821,7 @@ def cached_valuation(
         return None
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def cached_dcf_fair_value(ticker: str, mode: str | None = None) -> dict | None:
     try:
         return calculate_dcf_fair_value(ticker, mode=mode)
@@ -1783,7 +1829,7 @@ def cached_dcf_fair_value(ticker: str, mode: str | None = None) -> dict | None:
         return None
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@cache_data_with_db_fingerprint(ttl=3600, show_spinner=False)
 def cached_sector_fair_value(ticker: str) -> dict | None:
     try:
         return calculate_sector_fair_value(ticker)
@@ -1820,14 +1866,83 @@ def cached_saved_valuation(ticker: str) -> dict | None:
     )
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def cached_rank(criterion: str) -> list[dict]:
     return rank_stocks(criterion)
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def cached_value_all() -> list[dict]:
     return [item.to_dict() for item in value_all()]
+
+
+def _ranking_business_type(meta: dict, extras: dict) -> str:
+    """'Sector · Industry' standard; SIC fallback only when sector/industry missing."""
+    sector = str((extras or {}).get("sector") or "").strip()
+    industry = str((extras or {}).get("industry") or "").strip()
+    if sector and industry:
+        return f"{sector} · {industry}"
+    sic_code = str(meta.get("sic_code") or "").strip()
+    sic_description = " ".join(str(meta.get("sic_description") or "").split())
+    if sic_description and sic_code:
+        return f"SIC {sic_code} · {sic_description}"
+    if sic_description:
+        return f"SIC · {sic_description}"
+    if sic_code:
+        return f"SIC {sic_code}"
+    return "N/A"
+
+
+def _ranking_snapshot_extras() -> dict[str, dict]:
+    """Latest __YAHOO_SNAPSHOT_JSON__ extras per ticker (read-only)."""
+    extras_by_ticker: dict[str, dict] = {}
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT ticker, quality_notes FROM market_daily"
+            " WHERE quality_notes LIKE '%__YAHOO_SNAPSHOT_JSON__%'"
+            " ORDER BY ticker, price_date DESC"
+        ).fetchall()
+    finally:
+        conn.close()
+    for row in rows:
+        ticker = str(row["ticker"] or "").upper()
+        if ticker in extras_by_ticker:
+            continue
+        parsed = _parse_yahoo_snapshot_note(row["quality_notes"])
+        if isinstance(parsed, dict):
+            extras_by_ticker[ticker] = parsed
+    return extras_by_ticker
+
+
+@cache_data_with_db_fingerprint(show_spinner=False)
+def cached_ranking_scorecard() -> list[dict]:
+    """New 4-category scorecard rows for Stock Ranking (computed from DB/SEC only)."""
+    conn = get_connection()
+    try:
+        meta_rows = conn.execute(
+            "SELECT ticker, company_name, security_type, capital_model,"
+            " sic_code, sic_description FROM companies WHERE is_active=1 ORDER BY ticker"
+        ).fetchall()
+        metas = {str(r["ticker"]).upper(): dict(r) for r in meta_rows}
+        quarterly = {t: load_quarterly_growth(conn, t) for t in metas}
+        fcf = {t: load_fcf_continuity(conn, t) for t in metas}
+    finally:
+        conn.close()
+    valuations = {
+        str(item.ticker or "").upper(): item.to_dict()
+        for item in (value_all() or [])
+    }
+    extras_map = _ranking_snapshot_extras()
+    rows: list[dict] = []
+    for ticker, meta in metas.items():
+        valuation = valuations.get(ticker) or {}
+        business_type = _ranking_business_type(meta, extras_map.get(ticker) or {})
+        rows.append(build_scorecard_row(
+            ticker, meta, valuation, quarterly.get(ticker) or {},
+            fcf.get(ticker) or {}, business_type,
+        ))
+    return sort_ranking_rows(rows, "composite")
 
 
 @st.cache_data(show_spinner=False)
@@ -2176,7 +2291,7 @@ def invalidate_ticker_caches() -> None:
         pass
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@cache_data_with_db_fingerprint(ttl=300, show_spinner=False)
 def cached_data_health_rows() -> list:
     """Snapshot Data Health — read-only เหนือ DB + calc_engine (cache 5 นาที)."""
     from src import data_health
@@ -3749,7 +3864,7 @@ def macro_delta(history: pd.DataFrame, unit: str) -> tuple[str | None, str | Non
     return text, window
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_macro_ohlc(series_code: str) -> pd.DataFrame:
     conn = get_connection()
     try:
@@ -4342,7 +4457,7 @@ def _build_market_ticker_strip_items(allow_network: bool = True) -> list[dict]:
     return [item for group in groups for item in group["items"]]
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@cache_data_with_db_fingerprint(ttl=3600, show_spinner=False)
 def _load_market_ticker_groups_cached(allow_network: bool = True) -> list[dict]:
     return _build_market_ticker_groups(allow_network=allow_network)
 
@@ -5025,7 +5140,7 @@ def _build_market_heatmap_items(
     return items
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@cache_data_with_db_fingerprint(ttl=3600, show_spinner=False)
 def _load_market_heatmap_data_cached(
     tickers: tuple[str, ...], allow_network: bool = True
 ) -> list[dict]:
@@ -5665,35 +5780,119 @@ def consume_ticker_query_param(ticker_options: list[str] | None = None) -> str |
     return ticker
 
 
-def build_stock_ranking_html(rows: list[dict], criterion: str) -> str:
-    """Build a dark-themed scrollable HTML ranking table with ticker links."""
-    frame = ranking_frame(rows, criterion)
-    columns = [str(column) for column in frame.columns]
-    header_cells = "".join(
-        f"<th>{html.escape(column)}</th>" for column in columns
+RANKING_SCORECARD_COLUMNS = [
+    ("rank", "Rank"), ("ticker", "Ticker"), ("business", "ประเภทธุรกิจ"),
+    ("composite", "Composite Score"), ("coverage", "Coverage"),
+    ("cat_profitability", "Profitability (30%)"),
+    ("cat_business", "Business (25%)"),
+    ("cat_balance_sheet", "Balance Sheet (25%)"),
+    ("cat_latest_quarter", "Latest Quarter (20%)"),
+    ("valuation_factor", "Valuation / MOS (25%)"),
+    ("price", "Close Price"),
+    ("metric:roic", "ROIC (%)"), ("metric:roe", "ROE (%)"),
+    ("metric:fcf_margin", "FCF Margin (%)"),
+    ("metric:operating_margin", "Operating Margin (%)"),
+    ("metric:revenue_cagr_3y", "Revenue CAGR 3Y (%)"),
+    ("metric:eps_cagr_3y", "EPS CAGR 3Y (%)"),
+    ("metric:ccc_days", "CCC (days)"),
+    ("metric:sbc_pct_revenue", "SBC % Revenue"),
+    ("metric:fcf_continuity", "FCF Positive Years"),
+    ("metric:de_ratio", "D/E Ratio"),
+    ("metric:net_debt_ebitda", "Net Debt / EBITDA"),
+    ("metric:interest_coverage", "Interest Coverage"),
+    ("latest_q", "Latest Q"),
+    ("metric:ni_yoy", "NI YoY (%)"), ("metric:ni_qoq", "NI QoQ (%)"),
+    ("metric:eps_yoy", "EPS YoY (%)"), ("metric:eps_qoq", "EPS QoQ (%)"),
+    ("metric:revenue_yoy", "Revenue YoY (%)"),
+    ("metric:revenue_qoq", "Revenue QoQ (%)"),
+    ("metric:margin_of_safety", "Margin of Safety (%)"),
+    ("metric:dcf_mos", "DCF MoS (%)"),
+    ("metric:forward_pe", "Forward P/E"),
+    ("metric:trailing_pe", "Trailing P/E"),
+    ("metric:peg_forward", "PEG (Forward)"),
+    ("metric:peg_trailing", "PEG (Trailing)"),
+    ("metric:ev_ebitda", "EV/EBITDA"),
+    ("metric:fcf_yield", "FCF Yield (%)"),
+    ("metric:dividend_yield", "Div Yield (%)"),
+    ("metric:quality_score", "Quality (%)"),
+    ("metric:valuation_score", "Valuation (%)"),
+]
+
+
+def _ranking_status_chip_html(color: str, label: str) -> str:
+    color = color if color in ("green", "amber", "red", "gray") else "gray"
+    return f'<span class="rank-chip {color}">{html.escape(str(label))}</span>'
+
+
+def _ranking_score_cell_html(score, *, strong: bool = False) -> str:
+    if score is None:
+        return '<td class="rank-num">' + _ranking_status_chip_html("gray", "N/A") + "</td>"
+    cls = "rank-highlight" if strong else ""
+    return (
+        f'<td class="rank-num {cls}">'
+        f'<span class="rank-score">{float(score):,.1f}</span>'
+        f'{_ranking_status_chip_html(score_color(score), score_status(score))}'
+        "</td>"
     )
-    body_rows: list[str] = []
-    for _, record in frame.iterrows():
-        cells: list[str] = []
-        for column in columns:
-            value = record.get(column)
-            text = "" if value is None else str(value)
-            if column == "Ticker":
-                ticker = text.strip().upper()
-                safe_ticker = html.escape(ticker)
-                cells.append(
-                    "<td><a class=\"ranking-ticker-link\" "
-                    f"href=\"?ticker={safe_ticker}\" target=\"_self\" "
-                    f"title=\"เปิด Stock Overview: {safe_ticker}\">{safe_ticker}</a></td>"
-                )
-            else:
-                cells.append(f"<td>{html.escape(text)}</td>")
-        body_rows.append("<tr>" + "".join(cells) + "</tr>")
+
+
+def _ranking_metric_cell_html(cell: dict | None) -> str:
+    cell = cell or {}
+    display = str(cell.get("display") or "N/A")
+    color = str(cell.get("color") or "gray")
+    status = str(cell.get("status") or SCORE_LABELS.get(color, "N/A"))
+    return (
+        '<td class="rank-metric">'
+        f'<span class="rank-val">{html.escape(display)}</span>'
+        f'{_ranking_status_chip_html(color, status)}'
+        "</td>"
+    )
+
+
+def ranking_summary_html(rows: list[dict], criterion: str) -> str:
+    """Summary banner above the Stock Ranking table: sort, weights, coverage counts."""
+    total = len(rows)
+    complete = sum(1 for row in rows if row.get("coverage_complete"))
+    incomplete = total - complete
+    label = RANKING_SORT_OPTIONS.get(criterion, criterion)
+    coverage_cut = int(round(COVERAGE_COMPLETE_MIN * 100))
+    return (
+        '<div class="ranking-summary">'
+        f'<div class="ranking-summary-title">เรียงตาม: {html.escape(str(label))}</div>'
+        "<div><b>สูตรน้ำหนัก:</b> Composite Score = พื้นฐาน 75% "
+        "(Profitability 30% · Business 25% · Balance Sheet 25% · Latest Quarter 20%) "
+        "+ Valuation/MOS 25%; ขาดข้อมูล → renormalize เฉพาะส่วนที่มีจริง</div>"
+        f"<div><b>ความครบของข้อมูล:</b> ครบ (coverage ≥ {coverage_cut}%) "
+        f"{complete}/{total} ตัว · ข้อมูลขาดเกินครึ่ง (อยู่ท้ายตาราง) {incomplete} ตัว</div>"
+        "<div><b>เกณฑ์สีคะแนน:</b> ≥70 ดี (เขียว) · 45–69 ปานกลาง (เหลือง) · "
+        "&lt;45 อ่อน (แดง) · ข้อมูลไม่พอ = N/A (เทา)</div>"
+        "</div>"
+    )
+
+
+def build_stock_ranking_html(rows: list[dict], criterion: str = "composite") -> str:
+    """Build the Stock Ranking HTML scorecard table (or legacy rows fallback)."""
     style = """
     <style>
+    .ranking-summary {
+        margin: 6px 0 12px 0;
+        padding: 10px 14px;
+        border: 1px solid var(--fin-border);
+        border-left: 4px solid var(--fin-accent);
+        border-radius: 10px;
+        background: var(--fin-panel);
+        font-size: 0.84rem;
+        line-height: 1.55;
+        color: var(--fin-text-soft);
+    }
+    .ranking-summary-title {
+        font-weight: 700;
+        color: var(--fin-text);
+        margin-bottom: 4px;
+    }
     .stock-ranking-wrap {
-        max-height: 560px;
-        overflow-y: auto;
+        max-height: 640px;
+        overflow: auto;
         border: 1px solid var(--fin-border-slate);
         border-radius: 10px;
         background: var(--fin-ranking-bg);
@@ -5702,7 +5901,7 @@ def build_stock_ranking_html(rows: list[dict], criterion: str) -> str:
         width: 100%;
         border-collapse: separate;
         border-spacing: 0;
-        font-size: 0.88rem;
+        font-size: 0.82rem;
         color: var(--fin-ranking-text);
         background: transparent;
     }
@@ -5719,14 +5918,39 @@ def build_stock_ranking_html(rows: list[dict], criterion: str) -> str:
         white-space: nowrap;
     }
     table.stock-ranking-table tbody td {
-        padding: 8px 10px;
+        padding: 7px 10px;
         border-bottom: 1px solid var(--fin-border-slate-row);
         white-space: nowrap;
         background: transparent;
+        vertical-align: middle;
     }
     table.stock-ranking-table tbody tr:hover td {
         background: var(--fin-accent-tint);
     }
+    table.stock-ranking-table tbody tr.rank-row-low-coverage td {
+        background: rgba(239, 68, 68, 0.06);
+    }
+    td.rank-num { font-variant-numeric: tabular-nums; }
+    td.rank-highlight .rank-score { font-weight: 800; }
+    .rank-score { font-weight: 700; margin-right: 6px; }
+    .rank-val { margin-right: 6px; }
+    .rank-chip {
+        display: inline-flex;
+        align-items: center;
+        font-size: 10px;
+        font-weight: 700;
+        padding: 1px 6px;
+        border-radius: 999px;
+        border: 1px solid var(--fin-border);
+        background: var(--fin-neutral-bg);
+        color: var(--fin-neutral-chip-text);
+        white-space: nowrap;
+    }
+    .rank-chip.green { background: var(--fin-pos-bg); border-color: var(--fin-pos-border); color: var(--fin-pos-text); }
+    .rank-chip.amber { background: var(--fin-warn-bg); border-color: var(--fin-warn-border); color: var(--fin-warn-text); }
+    .rank-chip.red { background: var(--fin-neg-bg); border-color: var(--fin-neg-border); color: var(--fin-neg-text); }
+    .rank-chip.gray { background: var(--fin-neutral-bg); border-color: var(--fin-neutral-border); color: var(--fin-neutral-chip-text); }
+    .ranking-business { max-width: 300px; white-space: normal !important; line-height: 1.3; }
     a.ranking-ticker-link {
         color: var(--fin-accent-link);
         font-weight: 700;
@@ -5740,6 +5964,95 @@ def build_stock_ranking_html(rows: list[dict], criterion: str) -> str:
     }
     </style>
     """
+    if not rows:
+        return style + '<div class="ranking-summary">ไม่มีข้อมูลหุ้นสำหรับจัดอันดับ</div>'
+
+    # Legacy rows (rank/ticker/value/capital_model/na_reason) compatibility path.
+    if "composite_score" not in rows[0] and "category_scores" not in rows[0]:
+        col_label = RANKING_LABELS.get(criterion, criterion)
+        header = "".join(f"<th>{html.escape(c)}</th>" for c in
+                         ["Rank", "Ticker", col_label, "Price", "N/A reason"])
+        body = []
+        for row in rows:
+            ticker = str(row.get("ticker") or "").strip().upper()
+            value = row.get("value")
+            if value is None:
+                text = "N/A"
+            elif criterion in ("roiic", "roic", "roe", "margin_of_safety"):
+                text = f"{float(value) * 100:,.2f}%" if abs(float(value)) <= 3 else f"{float(value):,.2f}%"
+            else:
+                text = f"{float(value):,.2f}"
+            cells = (
+                f"<td>{html.escape(str(row.get('rank','')))}</td>"
+                f'<td><a class="ranking-ticker-link" href="?ticker={html.escape(ticker)}" '
+                f'target="_self" title="เปิด Stock Overview: {html.escape(ticker)}">'
+                f"{html.escape(ticker)}</a></td>"
+                f"<td>{html.escape(text)}</td>"
+                f"<td>{html.escape(format_metric(row.get('price'), 'price'))}</td>"
+                f"<td>{html.escape(str(row.get('na_reason') or ''))}</td>"
+            )
+            body.append("<tr>" + cells + "</tr>")
+        return (style + '<div class="stock-ranking-wrap">'
+                '<table class="stock-ranking-table"><thead><tr>' + header
+                + "</tr></thead><tbody>" + "".join(body) + "</tbody></table></div>")
+
+    header_cells = "".join(
+        f"<th>{html.escape(label)}</th>" for _, label in RANKING_SCORECARD_COLUMNS
+    )
+    body_rows: list[str] = []
+    for row in rows:
+        ticker = str(row.get("ticker") or "").upper()
+        safe_ticker = html.escape(ticker)
+        scores = row.get("category_scores") or {}
+        metrics = row.get("metrics") or {}
+        coverage_pct = row.get("coverage_pct")
+        complete = bool(row.get("coverage_complete"))
+        cov_color = "green" if complete else "red"
+        cov_label = "ครบ" if complete else "ไม่ครบ"
+        cells: list[str] = []
+        for key, _label in RANKING_SCORECARD_COLUMNS:
+            if key == "rank":
+                cells.append(f'<td class="rank-num"><b>{int(row.get("rank") or 0)}</b></td>')
+            elif key == "ticker":
+                cells.append(
+                    '<td><a class="ranking-ticker-link" '
+                    f'href="?ticker={safe_ticker}" target="_self" '
+                    f'title="เปิด Stock Overview: {safe_ticker}">{safe_ticker}</a></td>'
+                )
+            elif key == "business":
+                cells.append(f'<td class="ranking-business">{html.escape(str(row.get("business_type") or "N/A"))}</td>')
+            elif key == "composite":
+                cells.append(_ranking_score_cell_html(row.get("composite_score"), strong=True))
+            elif key == "coverage":
+                cov_text = f"{float(coverage_pct):,.0f}%" if coverage_pct is not None else "N/A"
+                cells.append(
+                    '<td class="rank-num">'
+                    f'<span class="rank-score">{html.escape(cov_text)}</span>'
+                    f'{_ranking_status_chip_html(cov_color, cov_label)}</td>'
+                )
+            elif key.startswith("cat_"):
+                cells.append(_ranking_score_cell_html(scores.get(key[4:])))
+            elif key == "valuation_factor":
+                cells.append(_ranking_score_cell_html(row.get("valuation_factor_score")))
+            elif key == "price":
+                cells.append(
+                    '<td class="rank-metric">'
+                    f'<span class="rank-val">{html.escape(format_metric(row.get("price"), "price"))}</span>'
+                    f'{_ranking_status_chip_html("gray", "ข้อมูลอ้างอิง")}</td>'
+                )
+            elif key == "latest_q":
+                period = str(row.get("latest_quarter_period") or "N/A")
+                cells.append(
+                    '<td class="rank-metric">'
+                    f'<span class="rank-val">{html.escape(period)}</span>'
+                    f'{_ranking_status_chip_html("gray", "ข้อมูลอ้างอิง")}</td>'
+                )
+            elif key.startswith("metric:"):
+                cells.append(_ranking_metric_cell_html(metrics.get(key.split(":", 1)[1])))
+            else:
+                cells.append("<td></td>")
+        row_class = "" if complete else ' class="rank-row-low-coverage"'
+        body_rows.append(f"<tr{row_class}>" + "".join(cells) + "</tr>")
     return (
         style
         + '<div class="stock-ranking-wrap">'
@@ -5949,21 +6262,28 @@ def ranking_full_rows(criterion: str, model_filter: str,
 def render_stock_ranking() -> None:
     st.title("Stock Ranking")
     st.caption("เปรียบเทียบหุ้นทั้งหมด · คลิกชื่อ Ticker เพื่อเปิด Stock Overview")
+    st.caption(
+        "คะแนน 4 ด้าน (0–100) + Composite Score = พื้นฐาน 75% + Valuation/MOS 25% · "
+        "ข้อมูลขาดเกินครึ่งถูกจัดไว้ท้ายตารางเสมอ"
+    )
 
     criterion = st.selectbox(
         "เรียงลำดับตาม",
-        options=list(RANKING_LABELS),
-        format_func=lambda key: RANKING_LABELS[key],
+        options=list(RANKING_SORT_OPTIONS),
+        format_func=lambda key: RANKING_SORT_OPTIONS[key],
         index=0,
         key="ranking_page_criterion",
     )
-    rows = cached_rank(criterion)
+    rows = cached_ranking_scorecard()
     if not rows:
         st.info("ยังไม่มีหุ้นในระบบ — เพิ่ม ticker ได้ที่หน้า Stock Analysis")
         return
-    st.markdown(build_stock_ranking_html(rows, criterion), unsafe_allow_html=True)
+    ordered = sort_ranking_rows(rows, criterion)
+    st.markdown(ranking_summary_html(ordered, criterion), unsafe_allow_html=True)
+    st.markdown(build_stock_ranking_html(ordered, criterion), unsafe_allow_html=True)
     st.caption(
-        f"แสดงทั้งหมด {len(rows)} ticker · เรียงตาม {RANKING_LABELS[criterion]} — "
+        f"แสดงทั้งหมด {len(ordered)} ticker · เรียงตาม "
+        f"{RANKING_SORT_OPTIONS.get(criterion, criterion)} — "
         "คลิกชื่อ Ticker เพื่อเปิด Stock Overview"
     )
 
@@ -6331,7 +6651,7 @@ def render_payout_section(ticker: str, years: int | None, chart_type: str) -> No
 
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_net_income_bridge(ticker: str, view: str = "annual",
                            years: int | None = None,
                            quarters: int | None = None) -> dict:
@@ -6527,7 +6847,7 @@ def _format_bs_supplemental_value(value, kind: str) -> str:
     return f"{sign}${magnitude:,.2f}"
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_balance_sheet_supplemental(ticker: str, view: str = "annual",
                                     years: int | None = None,
                                     quarters: int | None = None) -> dict:
@@ -6757,7 +7077,7 @@ CF_SUPPLEMENTAL_ROWS = (
 )
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_cash_flow_supplemental(ticker: str, view: str = "annual",
                                 years: int | None = None,
                                 quarters: int | None = None) -> dict:
@@ -6959,7 +7279,7 @@ SUPPLEMENTAL_NON_GAAP_ROWS = (
 )
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_supplemental_non_gaap(ticker: str, view: str = "annual",
                                years: int | None = None,
                                quarters: int | None = None) -> dict:
@@ -7667,7 +7987,7 @@ def _fin_render_table(data: dict, statement_type: str,
         st.markdown(html, unsafe_allow_html=True)
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def _fin_series(ticker: str, statement_type: str, view: str,
                 years: int | None = None, quarters: int | None = None) -> dict:
     """Display-only series builder สำหรับกราฟซ้อน (อ่าน DB อย่างเดียว)."""
@@ -8689,6 +9009,7 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
             return (cls, f"{score:.0f}% · {word}")
         return ("slate", "บริบท / ประสิทธิภาพ")
 
+    _group_sections_html: list[str] = []
     for _group in _OVERVIEW_GROUPS:
         _summary_cls, _summary_text = _group_summary(_group["summary_kind"])
         _cards_html: list[str] = []
@@ -8702,16 +9023,19 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
             _formatted = _overview_format_value(_key, _value, valuation)
             _cards_html.append(_overview_card_html(
                 _label, _key, _value, _level, _note, _badge, _formatted, _flag))
-        st.markdown(
-            f'<div class="fin-group-head">{_group["title"]}'
+        _group_sections_html.append(
+            '<section class="fin-overview-group">'
+            f'<div class="fin-group-head fin-overview-group-head">{_group["title"]}'
             f'<span class="fin-chip {_summary_cls}" '
-            f'style="margin-left:8px;">{_summary_text}</span></div>',
-            unsafe_allow_html=True,
+            f'style="margin-left:8px;">{_summary_text}</span></div>'
+            f'<div class="{_group["grid"]} fin-overview-group-grid">'
+            f'{"".join(_cards_html)}</div>'
+            '</section>'
         )
-        st.markdown(
-            f'<div class="{_group["grid"]}">{"".join(_cards_html)}</div>',
-            unsafe_allow_html=True,
-        )
+    st.markdown(
+        '<div class="fin-overview-groups">' + "".join(_group_sections_html) + '</div>',
+        unsafe_allow_html=True,
+    )
 
     _fy_ref = valuation.get("last_audited_fy") or {}
     _fy_label = _fy_ref.get("fiscal_year_label") or _fy_ref.get("label")
@@ -8850,7 +9174,65 @@ def _fair_value_compare(value, price) -> str:
     return format_graham_comparison(value, price)
 
 
-@st.cache_data(show_spinner=False)
+# Valuation Engine status badges — thresholds match calc_engine.classify_mos_verdict
+VALUATION_STATUS_GOOD_MOS_PCT = 15.0   # >= 15% MOS → green (Undervalued or better)
+VALUATION_STATUS_FAIR_MOS_PCT = -10.0  # >= -10% → amber (Fairly Valued); below → red
+
+
+def valuation_fair_value_mos_pct(fair_value, price) -> float | None:
+    """((fair_value - price) / fair_value) × 100 — same MoS formula as calc_engine."""
+    try:
+        fv = float(fair_value) if fair_value is not None else None
+        px = float(price) if price is not None else None
+    except (TypeError, ValueError):
+        return None
+    if fv is None or px is None or px <= 0 or fv <= 0:
+        return None
+    return (fv - px) / fv * 100.0
+
+
+def classify_valuation_status(fair_value, price) -> dict:
+    mos = valuation_fair_value_mos_pct(fair_value, price)
+    if mos is None:
+        return {"color": "gray", "label": "N/A", "mos_pct": None}
+    if mos >= VALUATION_STATUS_GOOD_MOS_PCT:
+        return {"color": "green", "label": "ถูก / มี MOS ดี", "mos_pct": mos}
+    if mos >= VALUATION_STATUS_FAIR_MOS_PCT:
+        return {"color": "amber", "label": "พอใช้ / ปานกลาง", "mos_pct": mos}
+    return {"color": "red", "label": "แพง / ด้อยกว่าเกณฑ์", "mos_pct": mos}
+
+
+def valuation_status_card_html(title: str, fair_value, price,
+                              subtitle: str | None = None) -> str:
+    status = classify_valuation_status(fair_value, price)
+    mos = status["mos_pct"]
+    if subtitle is None:
+        verdict = classify_mos_verdict(mos)
+        subtitle = (f"MOS {mos:+.1f}% · {verdict}" if mos is not None
+                    else "ไม่มีข้อมูล Fair Value / ราคาเพียงพอ")
+    return (
+        f'<div class="val-status-card {status["color"]}">'
+        f'<div class="val-status-main">'
+        f'<div class="val-status-title">{html.escape(str(title))}</div>'
+        f'<div class="val-status-value tabular">'
+        f'{html.escape(format_metric(fair_value, "price"))}</div>'
+        f'<div class="val-status-sub">{html.escape(str(subtitle))}</div>'
+        f'</div>'
+        f'<span class="val-status-badge {status["color"]}">'
+        f'{html.escape(status["label"])}</span>'
+        f'</div>'
+    )
+
+
+def valuation_inline_badge_html(fair_value, price, *, reference: bool = False) -> str:
+    if reference:
+        return '<span class="val-status-badge gray inline">ข้อมูลอ้างอิง</span>'
+    status = classify_valuation_status(fair_value, price)
+    return (f'<span class="val-status-badge {status["color"]} inline">'
+            f'{html.escape(status["label"])}</span>')
+
+
+@cache_data_with_db_fingerprint(show_spinner=False)
 def _latest_annual_form(ticker: str) -> str:
     """R5.7: form งบปีล่าสุด (10-K/20-F/40-F ตัด /A) — สำหรับป้าย '... Audited'."""
     conn = get_connection()
@@ -8901,6 +9283,28 @@ def render_valuation(ticker: str) -> None:
         .st-key-valuation_summary_compact [data-testid="stVerticalBlock"] { gap: 0.45rem; }
         .st-key-valuation_summary_compact [data-testid="stHorizontalBlock"] { gap: 0.75rem; }
         .st-key-valuation_summary_compact [data-testid="stCaptionContainer"] { margin-top: -0.15rem; }
+        .val-status-card { position: relative; display: flex; align-items: center;
+            justify-content: space-between; gap: 12px; background: var(--fin-panel);
+            border: 1px solid var(--fin-border); border-left: 4px solid var(--fin-faint);
+            border-radius: 10px; padding: 10px 14px; margin: 8px 0 10px 0; }
+        .val-status-card.green { border-left-color: var(--fin-pos); }
+        .val-status-card.amber { border-left-color: var(--fin-warn); }
+        .val-status-card.red { border-left-color: var(--fin-neg); }
+        .val-status-card.gray { border-left-color: var(--fin-faint); }
+        .val-status-title { font-size: 12px; font-weight: 700; color: var(--fin-muted); }
+        .val-status-value { font-size: 20px; font-weight: 700; color: var(--fin-text); line-height: 1.25; }
+        .val-status-sub { font-size: 11.5px; color: var(--fin-muted); }
+        .val-status-badge { display: inline-flex; align-items: center; font-size: 11px;
+            font-weight: 700; padding: 2px 9px; border-radius: 999px;
+            border: 1px solid var(--fin-border); white-space: nowrap;
+            background: var(--fin-neutral-bg); color: var(--fin-neutral-chip-text); }
+        .val-status-badge.green { background: var(--fin-pos-bg); border-color: var(--fin-pos-border); color: var(--fin-pos-text); }
+        .val-status-badge.amber { background: var(--fin-warn-bg); border-color: var(--fin-warn-border); color: var(--fin-warn-text); }
+        .val-status-badge.red { background: var(--fin-neg-bg); border-color: var(--fin-neg-border); color: var(--fin-neg-text); }
+        .val-status-badge.gray { background: var(--fin-neutral-bg); border-color: var(--fin-neutral-border); color: var(--fin-neutral-chip-text); }
+        .val-status-card > .val-status-badge { position: absolute; top: 8px; right: 12px; }
+        .val-status-badge.inline { position: static; margin-top: 3px; }
+        .val-status-ref-row { margin: 2px 0 6px 0; }
         </style>
         """,
         unsafe_allow_html=True,
@@ -9005,6 +9409,13 @@ def render_valuation(ticker: str) -> None:
     selected_mode = next(key for key, label in mode_labels.items() if label == selected)
     st.session_state[f"dcf_mode_{ticker}"] = selected_mode
     dcf_fair = cached_dcf_fair_value(ticker, selected_mode) or {}
+    st.markdown(
+        valuation_status_card_html(
+            f"DCF Fair Value — {mode_labels.get(selected_mode, selected_mode)}",
+            dcf_fair.get("fair_value"), price,
+        ),
+        unsafe_allow_html=True,
+    )
     warnings = dcf_fair.get("warnings") or []
     if model == "utility":
         st.info(
@@ -9120,11 +9531,24 @@ def render_valuation(ticker: str) -> None:
 
     st.divider()
     st.markdown("## 2. Sector / Relative Fair Value (มูลค่าเทียบเคียงตามกลุ่มธุรกิจ)")
+    st.markdown(
+        valuation_status_card_html(
+            "Sector / Relative Fair Value",
+            sector_fair.get("fair_value"), price,
+            subtitle=(f"วิธีหลัก: {sector_fair.get('primary_method') or 'N/A'} · "
+                      f"{classify_mos_verdict(valuation_fair_value_mos_pct(sector_fair.get('fair_value'), price))}"),
+        ),
+        unsafe_allow_html=True,
+    )
     sector_methods = sector_fair.get("methods") or []
     if sector_methods:
         method_columns = st.columns(len(sector_methods), gap="small", vertical_alignment="top")
         for column, method in zip(method_columns, sector_methods):
             column.metric(method.get("method"), format_metric(method.get("fair_value"), "price"))
+            column.markdown(
+                valuation_inline_badge_html(method.get("fair_value"), price),
+                unsafe_allow_html=True,
+            )
             column.caption(
                 f"{method.get('basis') or 'N/A'} · "
                 f"{method.get('multiple_source') or ''} · "
@@ -9163,6 +9587,11 @@ def render_valuation(ticker: str) -> None:
 
     st.divider()
     st.markdown("## 3. Benjamin Graham (ประเมินแบบสายหุ้นคุณค่า/ปันผล)")
+    st.markdown(
+        valuation_status_card_html("Benjamin Graham — Graham Intrinsic Value (g = 8%)",
+                                   graham_base, price),
+        unsafe_allow_html=True,
+    )
     st.caption(
         "ประเมินมูลค่าหุ้นตามกำไรต่อหุ้น อัตราการเติบโต และผลตอบแทนพันธบัตร AAA "
         "ตามกรอบการประเมินของ Benjamin Graham ใช้เป็นมุมมองเปรียบเทียบเสริม"
@@ -9175,13 +9604,22 @@ def render_valuation(ticker: str) -> None:
     summary_columns[0].metric(
         "ราคาตลาดอ้างอิง (Close Price)", format_metric(price, "price")
     )
+    summary_columns[0].markdown(
+        valuation_inline_badge_html(None, None, reference=True), unsafe_allow_html=True
+    )
     summary_columns[1].metric(
         "กำไรต่อหุ้น 12 เดือน (TTM EPS)",
         format_metric(valuation.get("graham_ttm_eps"), "price"),
     )
+    summary_columns[1].markdown(
+        valuation_inline_badge_html(None, None, reference=True), unsafe_allow_html=True
+    )
     summary_columns[2].metric(
         "ดอกเบี้ยพันธบัตร AAA (Y)",
         format_metric(valuation.get("graham_aaa_yield"), "percent"),
+    )
+    summary_columns[2].markdown(
+        valuation_inline_badge_html(None, None, reference=True), unsafe_allow_html=True
     )
     eps_cagr_3y = valuation.get("eps_cagr_3y")
     if eps_cagr_3y is None:
@@ -9223,11 +9661,17 @@ def render_valuation(ticker: str) -> None:
     reference_columns[0].metric(
         "Historical EPS CAGR (3Y)", _format_eps_cagr(eps_cagr_3y)
     )
+    reference_columns[0].markdown(
+        valuation_inline_badge_html(None, None, reference=True), unsafe_allow_html=True
+    )
     reference_columns[0].caption(
         "annualized diluted EPS growth over 3 years (split-adjusted)"
     )
     reference_columns[1].metric(
         "Historical EPS CAGR (5Y)", _format_eps_cagr(eps_cagr_5y)
+    )
+    reference_columns[1].markdown(
+        valuation_inline_badge_html(None, None, reference=True), unsafe_allow_html=True
     )
     reference_columns[1].caption(
         "annualized diluted EPS growth over 5 years (split-adjusted)"
@@ -9235,6 +9679,9 @@ def render_valuation(ticker: str) -> None:
     reference_columns[2].metric(
         "Yahoo Finance Earnings Growth",
         _format_market_growth(market_growth_value),
+    )
+    reference_columns[2].markdown(
+        valuation_inline_badge_html(None, None, reference=True), unsafe_allow_html=True
     )
     reference_columns[2].caption(
         "Market Growth Reference · Source: market_daily.growth_estimate"
@@ -10721,7 +11168,7 @@ def load_backlog_rpo_note(ticker: str) -> str | None:
     return note or None
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_ticker_kpi_fx_map(ticker: str) -> dict:
     conn = get_connection()
     try:
@@ -11301,7 +11748,7 @@ def _narrative_point_to_usd_row(
     }
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def load_rpo_backlog_data(ticker: str) -> dict:
     """Load separate canonical RPO/Order Backlog history in USD.
 
@@ -12506,7 +12953,7 @@ def _clear_market_dependent_caches() -> None:
     for cache_func_name in (
         "cached_default_valuation", "cached_valuation", "cached_dcf_fair_value",
         "cached_sector_fair_value", "cached_rank", "cached_value_all",
-        "load_yahoo_dividend_snapshot", "cached_ai_preview_context",
+        "cached_ranking_scorecard", "load_yahoo_dividend_snapshot", "cached_ai_preview_context",
         "cached_ai_context",
     ):
         fn = globals().get(cache_func_name)
@@ -13331,7 +13778,7 @@ def _db_mtime_ns() -> int:
         return 0
 
 
-@st.cache_data(show_spinner=False)
+@cache_data_with_db_fingerprint(show_spinner=False)
 def cached_ai_preview_context(ticker: str, db_mtime: int) -> str:
     """SQLite-only context preview cached by (ticker, db_mtime)."""
     conn = get_connection()
@@ -13389,7 +13836,7 @@ def _session_cached_news_key(ticker: str) -> tuple:
     )
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+@cache_data_with_db_fingerprint(ttl=900, show_spinner=False)
 def cached_ai_context(ticker: str, include_narrative: bool = False,
                       cached_news: tuple = ()) -> str:
     """Build full prompt context with SEC narrative only on button click."""
@@ -14681,6 +15128,27 @@ def render_stock_analysis() -> None:
             .st-key-overview_multiples_compact [data-testid="stExpander"] {
                 margin-top: 0.15rem;
             }
+            /* Scoped Stock Analysis → Overview: breathing room for the 3 health groups only */
+            .st-key-overview_multiples_compact .fin-overview-groups {
+                display: flex;
+                flex-direction: column;
+                gap: 18px;
+                margin: 14px 0 12px 0;
+            }
+            .st-key-overview_multiples_compact .fin-overview-group {
+                margin: 0;
+                padding: 0;
+            }
+            .st-key-overview_multiples_compact .fin-overview-group-head {
+                margin: 0 0 10px 4px;
+                padding: 0 0 0 8px;
+                line-height: 1.4;
+            }
+            .st-key-overview_multiples_compact .fin-overview-group-grid {
+                margin-top: 0;
+                margin-bottom: 0;
+                gap: 10px;
+            }
             </style>
             """,
             unsafe_allow_html=True,
@@ -14797,8 +15265,8 @@ PUSH_ONLINE_DB_RELPATH = "data/stock_analysis.db"
 PUSH_ONLINE_LOGOS_RELDIR = "data/logos"
 PUSH_ONLINE_ALLOWLIST_PATTERNS = ("data/stock_analysis.db", "data/logos/*.png")
 PUSH_ONLINE_GIT_TIMEOUT_SECONDS = 120
-_PUSH_ONLINE_STATE_KEY = "push_online_confirm_step"
 _PUSH_ONLINE_RESULT_KEY = "push_online_result"
+_PUSH_ONLINE_RUNNING_KEY = "push_online_running"
 
 
 def _push_online_repo_root() -> Path:
@@ -14820,8 +15288,8 @@ def _push_online_git(args: list[str], repo_root: Path,
 
 
 def push_online_last_update_text(repo_root=None) -> str:
-    """'Push Online ครั้งสุดท้าย DD MM YY' (Asia/Bangkok) from git log; '--' on any error."""
-    prefix = "Push Online ครั้งสุดท้าย "
+    """'Update DD/MM/YY (HH:MM)' (Asia/Bangkok) from data git commit; '--' on any error."""
+    prefix = "Update "
     root = Path(repo_root) if repo_root is not None else _push_online_repo_root()
     try:
         result = _push_online_git(
@@ -14835,7 +15303,7 @@ def push_online_last_update_text(repo_root=None) -> str:
             return prefix + "--"
         timestamp = int(raw.splitlines()[0].strip())
         stamp = datetime.fromtimestamp(timestamp, tz=timezone.utc).astimezone(_BANGKOK_TZ)
-        return prefix + stamp.strftime("%d %m %y")
+        return prefix + stamp.strftime("%d/%m/%y (%H:%M)")
     except Exception:
         return prefix + "--"
 
@@ -14898,14 +15366,27 @@ def push_online_changed_files(repo_root=None, timeout=None) -> tuple[list[str] |
 
 
 def push_online_check_db(db_path) -> tuple[bool, str]:
-    """Run PRAGMA wal_checkpoint(TRUNCATE) + integrity_check; ok only if integrity == 'ok'."""
+    """Run PRAGMA wal_checkpoint(TRUNCATE) + integrity_check; ok only if both pass."""
     path = Path(db_path)
     if not path.is_file():
         return False, f"ตรวจสอบฐานข้อมูลไม่ผ่าน: ไม่พบไฟล์ {path} — หยุด Push Online"
     conn = None
     try:
         conn = sqlite3.connect(str(path), timeout=30)
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        checkpoint_row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        # SQLite: (busy, log, checkpointed); busy != 0 => checkpoint did not finish
+        if not checkpoint_row:
+            return False, (
+                "wal_checkpoint(TRUNCATE) ไม่ผ่าน (ไม่มีผลลัพธ์) — หยุด Push Online ทันที "
+                "ยังไม่มีการ stage/commit/push"
+            )
+        busy = int(checkpoint_row[0] or 0)
+        if busy != 0:
+            return False, (
+                f"wal_checkpoint(TRUNCATE) ไม่ผ่าน (busy={busy}) — มีการอ่าน/เขียน DB ค้างอยู่ "
+                "หยุด Push Online ทันที ยังไม่มีการ stage/commit/push"
+            )
         row = conn.execute("PRAGMA integrity_check").fetchone()
         value = str(row[0]).strip() if row else ""
         if value.lower() != "ok":
@@ -14913,7 +15394,7 @@ def push_online_check_db(db_path) -> tuple[bool, str]:
                 f"ตรวจสอบความสมบูรณ์ของฐานข้อมูลไม่ผ่าน (integrity_check = {value or 'N/A'})"
                 " — หยุด Push Online ทันที ยังไม่มีการ stage/commit/push"
             )
-        return True, "integrity_check = ok"
+        return True, "wal_checkpoint(TRUNCATE) = ok · integrity_check = ok"
     except Exception as exc:
         return False, (
             f"ตรวจสอบฐานข้อมูลไม่ผ่าน: {type(exc).__name__}: {exc}"
@@ -14936,63 +15417,112 @@ def _push_online_unstage(repo_root: Path, files: list[str], timeout: int) -> Non
         pass
 
 
+def _push_online_new_steps() -> list[dict]:
+    return [
+        {"key": "db_check", "label": "wal_checkpoint + ตรวจ DB integrity",
+         "status": "–", "detail": ""},
+        {"key": "stage", "label": "ตรวจและ stage data/stock_analysis.db และ data/logos/*.png",
+         "status": "–", "detail": ""},
+        {"key": "commit", "label": "git commit", "status": "–", "detail": ""},
+        {"key": "push", "label": "git push", "status": "–", "detail": ""},
+    ]
+
+
+def _push_online_result(ok: bool, status: str, message: str, files: list[str],
+                        steps: list[dict]) -> dict:
+    return {"ok": bool(ok), "status": status, "message": message,
+            "files": list(files), "steps": steps}
+
+
 def push_online_perform(repo_root=None, db_path=None, timeout=None) -> dict:
     """Validate DB, then commit + push ONLY allowlisted data files (never src/tests).
 
-    Never uses `git add -A` or `--force`; every git command has a timeout.
-    On commit/push/add failure or timeout -> unstage only the files added by this run.
+    Single-call flow with 4-step checklist (✓ / ✗ / –). Never uses `git add -A`
+    or `--force`; every git command has a timeout. If `git add`/`git commit`
+    fails -> unstage only the files added by this run. If `git push` fails the
+    local commit is KEPT (never rolled back); the checklist shows the fix command.
     """
     root = Path(repo_root) if repo_root is not None else _push_online_repo_root()
     db_file = Path(db_path) if db_path is not None else (root / PUSH_ONLINE_DB_RELPATH)
     timeout = int(timeout or PUSH_ONLINE_GIT_TIMEOUT_SECONDS)
+    steps = _push_online_new_steps()
+
     ok, db_msg = push_online_check_db(db_file)
+    steps[0]["status"] = "✓" if ok else "✗"
+    steps[0]["detail"] = db_msg
     if not ok:
-        return {"ok": False, "status": "db_check_failed", "message": db_msg, "files": []}
+        return _push_online_result(
+            False, "db_check_failed", db_msg, [], steps
+        )
+
     changed, status_err = push_online_changed_files(root, timeout=timeout)
     if status_err is not None:
-        return {"ok": False, "status": "git_status_failed",
-                "message": status_err, "files": []}
+        steps[1]["status"] = "✗"
+        steps[1]["detail"] = status_err
+        return _push_online_result(False, "git_status_failed", status_err, [], steps)
     changed = [path for path in (changed or []) if _push_online_is_allowlisted(path)]
     if not changed:
-        return {"ok": True, "status": "up_to_date",
-                "message": ("ข้อมูลเป็นปัจจุบันแล้ว — ไม่มีไฟล์ข้อมูลใน allowlist "
-                            "ที่ต้อง Push Online (ไม่สร้าง empty commit)"),
-                "files": []}
+        steps[1]["status"] = "–"
+        steps[1]["detail"] = "ไม่มีไฟล์ข้อมูลใน allowlist ที่เปลี่ยนแปลง (ข้อมูลเป็นปัจจุบันแล้ว)"
+        return _push_online_result(
+            True, "up_to_date",
+            ("ข้อมูลเป็นปัจจุบันแล้ว — ไม่มีไฟล์ข้อมูลใน allowlist "
+             "ที่ต้อง Push Online (ไม่สร้าง empty commit)"),
+            [], steps,
+        )
     stamp = datetime.now(tz=_BANGKOK_TZ).strftime("%d %m %y %H:%M")
     commit_message = f"data: Push Online {stamp} — stock_analysis.db + logos"
     added: list[str] = []
 
-    def _fail(status: str, step: str, result=None, timed_out: bool = False):
-        _push_online_unstage(root, added, timeout)
+    def _detail_from_result(prefix: str, result=None, timed_out: bool = False) -> str:
         if timed_out:
-            detail = f"{step} ใช้เวลานานเกินกำหนด ({timeout} วินาที)"
-        else:
-            raw = ""
-            if result is not None:
-                raw = (result.stderr or result.stdout or "").strip().replace("\n", " ")[:200]
-            detail = f"{step} ล้มเหลว" + (f" ({raw})" if raw else "")
-        return {
-            "ok": False,
-            "status": status,
-            "message": (
-                f"Push Online ไม่สำเร็จ: {detail} — ยกเลิกการ stage เฉพาะไฟล์ข้อมูล"
-                " ที่เพิ่มไว้แล้ว (ไฟล์โค้ด/ไฟล์อื่นที่แก้ค้างไม่ถูกแตะ)"
-            ),
-            "files": list(added),
-        }
+            return f"{prefix} ใช้เวลานานเกินกำหนด ({timeout} วินาที)"
+        raw = ""
+        if result is not None:
+            raw = (result.stderr or result.stdout or "").strip().replace("\n", " ")[:200]
+        return prefix + (f" ({raw})" if raw else "")
 
     # 1) git add -- <explicit allowlisted files> (never -A)
     try:
         add_res = _push_online_git(["add", "--", *changed], root, timeout=timeout)
+        added = list(changed)
     except subprocess.TimeoutExpired:
         added = list(changed)
-        return _fail("git_add_timeout", "git add", timed_out=True)
+        detail = _detail_from_result("git add", timed_out=True)
+        steps[1]["status"] = "✗"
+        steps[1]["detail"] = detail
+        _push_online_unstage(root, added, timeout)
+        return _push_online_result(
+            False, "git_add_timeout",
+            (f"Push Online ไม่สำเร็จ: {detail} — ยกเลิกการ stage เฉพาะไฟล์ข้อมูล "
+             "ที่เพิ่มไว้แล้ว (ไฟล์โค้ด/ไฟล์อื่นที่แก้ค้างไม่ถูกแตะ)"),
+            added, steps,
+        )
     except Exception as exc:
         added = list(changed)
-        return _fail("git_add_failed", f"git add ({type(exc).__name__}: {exc})")
-    added = list(changed)
+        detail = f"git add ({type(exc).__name__}: {exc})"
+        steps[1]["status"] = "✗"
+        steps[1]["detail"] = detail
+        _push_online_unstage(root, added, timeout)
+        return _push_online_result(
+            False, "git_add_failed",
+            (f"Push Online ไม่สำเร็จ: {detail} — ยกเลิกการ stage เฉพาะไฟล์ข้อมูล "
+             "ที่เพิ่มไว้แล้ว (ไฟล์โค้ด/ไฟล์อื่นที่แก้ค้างไม่ถูกแตะ)"),
+            added, steps,
+        )
     if add_res.returncode != 0:
-        return _fail("git_add_failed", "git add", result=add_res)
+        detail = _detail_from_result("git add", result=add_res)
+        steps[1]["status"] = "✗"
+        steps[1]["detail"] = detail
+        _push_online_unstage(root, added, timeout)
+        return _push_online_result(
+            False, "git_add_failed",
+            (f"Push Online ไม่สำเร็จ: {detail} — ยกเลิกการ stage เฉพาะไฟล์ข้อมูล "
+             "ที่เพิ่มไว้แล้ว (ไฟล์โค้ด/ไฟล์อื่นที่แก้ค้างไม่ถูกแตะ)"),
+            added, steps,
+        )
+    steps[1]["status"] = "✓"
+    steps[1]["detail"] = "stage แล้ว " + ", ".join(changed)
 
     # 2) git commit only the allowlisted paths (pathspec prevents including staged code)
     try:
@@ -15000,82 +15530,133 @@ def push_online_perform(repo_root=None, db_path=None, timeout=None) -> dict:
             ["commit", "-m", commit_message, "--", *changed], root, timeout=timeout
         )
     except subprocess.TimeoutExpired:
-        return _fail("git_commit_timeout", "git commit", timed_out=True)
+        detail = _detail_from_result("git commit", timed_out=True)
+        steps[2]["status"] = "✗"
+        steps[2]["detail"] = detail
+        _push_online_unstage(root, added, timeout)
+        return _push_online_result(
+            False, "git_commit_timeout",
+            (f"Push Online ไม่สำเร็จ: {detail} — ยกเลิกการ stage เฉพาะไฟล์ข้อมูล "
+             "ที่เพิ่มไว้แล้ว (ไฟล์โค้ด/ไฟล์อื่นที่แก้ค้างไม่ถูกแตะ)"),
+            added, steps,
+        )
     except Exception as exc:
-        return _fail("git_commit_failed", f"git commit ({type(exc).__name__}: {exc})")
+        detail = f"git commit ({type(exc).__name__}: {exc})"
+        steps[2]["status"] = "✗"
+        steps[2]["detail"] = detail
+        _push_online_unstage(root, added, timeout)
+        return _push_online_result(
+            False, "git_commit_failed",
+            (f"Push Online ไม่สำเร็จ: {detail} — ยกเลิกการ stage เฉพาะไฟล์ข้อมูล "
+             "ที่เพิ่มไว้แล้ว (ไฟล์โค้ด/ไฟล์อื่นที่แก้ค้างไม่ถูกแตะ)"),
+            added, steps,
+        )
     if commit_res.returncode != 0:
-        return _fail("git_commit_failed", "git commit", result=commit_res)
+        detail = _detail_from_result("git commit", result=commit_res)
+        steps[2]["status"] = "✗"
+        steps[2]["detail"] = detail
+        _push_online_unstage(root, added, timeout)
+        return _push_online_result(
+            False, "git_commit_failed",
+            (f"Push Online ไม่สำเร็จ: {detail} — ยกเลิกการ stage เฉพาะไฟล์ข้อมูล "
+             "ที่เพิ่มไว้แล้ว (ไฟล์โค้ด/ไฟล์อื่นที่แก้ค้างไม่ถูกแตะ)"),
+            added, steps,
+        )
+    steps[2]["status"] = "✓"
+    steps[2]["detail"] = commit_message
 
-    # 3) git push (plain push, never --force)
+    # 3) git push (plain push, never --force). If push fails, KEEP the local commit.
     try:
         push_res = _push_online_git(["push"], root, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return _fail("git_push_timeout", "git push", timed_out=True)
+        detail = _detail_from_result("git push", timed_out=True)
+        steps[3]["status"] = "✗"
+        steps[3]["detail"] = (detail + " — commit อยู่ในเครื่องแล้ว (ไม่ย้อน commit) "
+                              "· รันเอง: git push origin master")
+        return _push_online_result(
+            False, "git_push_timeout",
+            (f"Push Online ไม่สำเร็จ: {detail} — commit ถูกสร้างในเครื่องแล้ว "
+             "(ไม่ย้อน commit ทิ้ง); กรุณารัน `git push origin master` ใน terminal "
+             "หรือตรวจ credential แล้วลองใหม่"),
+            added, steps,
+        )
     except Exception as exc:
-        return _fail("git_push_failed", f"git push ({type(exc).__name__}: {exc})")
+        detail = f"git push ({type(exc).__name__}: {exc})"
+        steps[3]["status"] = "✗"
+        steps[3]["detail"] = (detail + " — commit อยู่ในเครื่องแล้ว (ไม่ย้อน commit) "
+                              "· รันเอง: git push origin master")
+        return _push_online_result(
+            False, "git_push_failed",
+            (f"Push Online ไม่สำเร็จ: {detail} — commit ถูกสร้างในเครื่องแล้ว "
+             "(ไม่ย้อน commit ทิ้ง); กรุณารัน `git push origin master` ใน terminal "
+             "หรือตรวจ credential แล้วลองใหม่"),
+            added, steps,
+        )
     if push_res.returncode != 0:
-        return _fail("git_push_failed", "git push", result=push_res)
+        detail = _detail_from_result("git push", result=push_res)
+        steps[3]["status"] = "✗"
+        steps[3]["detail"] = (detail + " — commit อยู่ในเครื่องแล้ว (ไม่ย้อน commit) "
+                              "· รันเอง: git push origin master")
+        return _push_online_result(
+            False, "git_push_failed",
+            (f"Push Online ไม่สำเร็จ: {detail} — commit ถูกสร้างในเครื่องแล้ว "
+             "(ไม่ย้อน commit ทิ้ง); กรุณารัน `git push origin master` ใน terminal "
+             "หรือตรวจ credential แล้วลองใหม่"),
+            added, steps,
+        )
+    steps[3]["status"] = "✓"
+    steps[3]["detail"] = "git push สำเร็จ"
 
-    return {
-        "ok": True,
-        "status": "pushed",
-        "message": f"Push Online สำเร็จ — อัปโหลด {len(changed)} ไฟล์ข้อมูลขึ้น GitHub แล้ว",
-        "files": added,
-    }
+    return _push_online_result(
+        True, "pushed",
+        f"Push Online สำเร็จ — อัปโหลด {len(changed)} ไฟล์ข้อมูลขึ้น GitHub แล้ว",
+        added, steps,
+    )
 
 
 def render_push_online_sidebar() -> None:
-    """Sidebar Push Online button with 2-step confirmation (desktop only)."""
+    """Sidebar Push Online — single-click (desktop only) with ✓/✗/– checklist."""
     if is_read_only():
         return
     sidebar = st.sidebar
-    if sidebar.button("Push Online", key="push_online_button"):
-        st.session_state[_PUSH_ONLINE_STATE_KEY] = 1
-        st.session_state.pop(_PUSH_ONLINE_RESULT_KEY, None)
-    step = int(st.session_state.get(_PUSH_ONLINE_STATE_KEY) or 0)
-    if step <= 0:
-        result = st.session_state.get(_PUSH_ONLINE_RESULT_KEY)
-        if isinstance(result, dict) and result.get("message"):
-            if result.get("ok"):
-                sidebar.success(result["message"])
-            else:
-                sidebar.warning(result["message"])
-        return
     root = _push_online_repo_root()
-    sidebar.markdown("**Push Online — ยืนยัน 2 ขั้นตอน**")
+    running = bool(st.session_state.get(_PUSH_ONLINE_RUNNING_KEY))
     sidebar.caption("Allowlist (เท่านั้น): data/stock_analysis.db และ data/logos/*.png")
-    changed, err = push_online_changed_files(root)
-    if err:
-        sidebar.warning(err)
-    elif changed:
-        sidebar.caption("ไฟล์ข้อมูลใน allowlist ที่จะอัปโหลด:")
-        for path in changed:
-            sidebar.caption(f"• {path}")
-    else:
-        sidebar.caption("ไม่มีไฟล์เปลี่ยนแปลงใน allowlist (ข้อมูลเป็นปัจจุบันแล้ว)")
-    if step == 1:
-        if sidebar.button("ยืนยันขั้นที่ 1/2 — ตรวจสอบรายการไฟล์", key="push_online_confirm_1"):
-            st.session_state[_PUSH_ONLINE_STATE_KEY] = 2
-            step = 2
-        elif sidebar.button("ยกเลิก", key="push_online_cancel_1"):
-            st.session_state[_PUSH_ONLINE_STATE_KEY] = 0
-            return
-    if step == 2:
-        sidebar.warning(
-            "ยืนยันอีกครั้ง: ระบบจะรัน PRAGMA wal_checkpoint(TRUNCATE) + "
-            "PRAGMA integrity_check แล้ว commit/push เฉพาะ data/stock_analysis.db "
-            "และ data/logos/*.png (ไม่รวม src/ หรือ tests/)"
-        )
-        if sidebar.button("ยืนยันขั้นที่ 2/2 — Push Online จริง", key="push_online_confirm_2"):
-            result = push_online_perform(root)
-            st.session_state[_PUSH_ONLINE_RESULT_KEY] = result
-            st.session_state[_PUSH_ONLINE_STATE_KEY] = 0
-            if result.get("ok"):
-                sidebar.success(result.get("message") or "Push Online สำเร็จ")
-            else:
-                sidebar.warning(result.get("message") or "Push Online ไม่สำเร็จ")
-        elif sidebar.button("ยกเลิก", key="push_online_cancel_2"):
-            st.session_state[_PUSH_ONLINE_STATE_KEY] = 0
+    if not running:
+        changed, err = push_online_changed_files(root)
+        if err:
+            sidebar.caption(err)
+        elif changed:
+            sidebar.caption("ไฟล์ข้อมูลใน allowlist ที่จะอัปโหลด:")
+            for path in changed:
+                sidebar.caption(f"• {path}")
+        else:
+            sidebar.caption("ไม่มีไฟล์เปลี่ยนแปลงใน allowlist (ข้อมูลเป็นปัจจุบันแล้ว)")
+    if sidebar.button("Push Online", key="push_online_button", disabled=running):
+        if not running:
+            st.session_state[_PUSH_ONLINE_RUNNING_KEY] = True
+            try:
+                result = push_online_perform(root)
+                st.session_state[_PUSH_ONLINE_RESULT_KEY] = result
+            finally:
+                st.session_state[_PUSH_ONLINE_RUNNING_KEY] = False
+    if running:
+        sidebar.caption("กำลังส่งข้อมูล... ปุ่ม Push Online ถูกล็อกชั่วคราว")
+    result = st.session_state.get(_PUSH_ONLINE_RESULT_KEY)
+    if isinstance(result, dict) and result.get("message"):
+        steps = result.get("steps") or []
+        if steps:
+            sidebar.markdown("**Push Online — Checklist ผลลัพธ์**")
+            for step in steps:
+                detail = str(step.get("detail") or "").strip()
+                line = f"{step.get('status', '–')} {step.get('label', '')}"
+                if detail:
+                    line += f": {detail}"
+                sidebar.markdown(line)
+        if result.get("ok"):
+            sidebar.success(result["message"])
+        else:
+            sidebar.warning(result["message"])
 
 
 # ---------------------------------------------------------------------------

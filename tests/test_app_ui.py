@@ -3090,6 +3090,39 @@ def main() -> int:
         check(f"ranking criterion '{criterion}': ครบ {company_count} แถว",
               len(rows) == company_count, str(len(rows)))
 
+    scorecard_rows = app.cached_ranking_scorecard()
+    scorecard_cols = [label for _, label in app.RANKING_SCORECARD_COLUMNS]
+    check("Stock Ranking scorecard: 33 rows, Rank→Ticker→ประเภทธุรกิจ, no Model column",
+          len(scorecard_rows) == company_count
+          and scorecard_cols[:3] == ["Rank", "Ticker", "ประเภทธุรกิจ"]
+          and "Model" not in scorecard_cols
+          and "Composite Score" in scorecard_cols and "Coverage" in scorecard_cols
+          and all(key in scorecard_cols for key in (
+              "Profitability (30%)", "Business (25%)", "Balance Sheet (25%)",
+              "Latest Quarter (20%)", "Valuation / MOS (25%)")),
+          str(scorecard_cols[:8]))
+    _incomplete = [r["ticker"] for r in scorecard_rows if not r["coverage_complete"]]
+    check("Stock Ranking scorecard: coverage <50% pushed to bottom; bank D/E exempt",
+          {r["ticker"] for r in scorecard_rows[-3:]} == set(_incomplete)
+          and set(_incomplete) == {"SPCX", "ARCC", "MUFG"}
+          and all(next(r for r in scorecard_rows if r["ticker"] == t)["metrics"]["de_ratio"]["status"]
+                  == "ยกเว้น" for t in ("ARCC", "JPM", "MUFG"))
+          and all(r["business_type"] for r in scorecard_rows),
+          str((_incomplete, scorecard_rows[-1]["business_type"])))
+    _summary = app.ranking_summary_html(scorecard_rows, "composite")
+    check("Stock Ranking summary bar: sort + 75/25 weights + complete/incomplete counts",
+          "เรียงตาม:" in _summary and "75%" in _summary and "25%" in _summary
+          and "30/33" in _summary and "3 ตัว" in _summary,
+          _summary[:220])
+    check("Valuation Engine status badges: green/amber/red/gray + gray reference labels",
+          app.classify_valuation_status(120.0, 100.0)["color"] == "green"
+          and app.classify_valuation_status(100.0, 100.0)["color"] == "amber"
+          and app.classify_valuation_status(80.0, 100.0)["color"] == "red"
+          and app.classify_valuation_status(None, 100.0)["color"] == "gray"
+          and "ข้อมูลอ้างอิง" in app.valuation_inline_badge_html(None, None, reference=True)
+          and "val-status-card green" in app.valuation_status_card_html("DCF", 120.0, 100.0),
+          "badge classification failed")
+
     # ------------------------------------------------ Yahoo snapshot (mock)
     class FakeYahooTicker:
         info = {
@@ -4363,9 +4396,9 @@ def main() -> int:
               and "คืน RAM" in ai_render_source
               and "if unload_local_clicked:" in ai_render_source,
               "local AI auto-unload lifecycle wiring missing")
-        check("AI preview context cache keyed by ticker + db_mtime",
-              "@st.cache_data(show_spinner=False)" in app_source
-              and "def cached_ai_preview_context(ticker: str, db_mtime: int)" in app_source
+        check("AI preview context cache keyed by ticker + DB fingerprint",
+              "@cache_data_with_db_fingerprint(show_spinner=False)\ndef cached_ai_preview_context(ticker: str, db_mtime: int)" in app_source
+              and "def _db_cache_fingerprint() -> tuple[int, int]:" in app_source
               and "cached_ai_preview_context(ticker, _db_mtime_ns())" in ai_render_source
               and "include_narrative=False" in app_source
               and "cached_ai_preview_context.clear()" in app_source,
@@ -6244,12 +6277,22 @@ def main() -> int:
           "single-stock refresh wiring")
 
     ranking_rows_many = [
-        {"rank": idx, "ticker": f"TK{idx:02d}", "criterion": "margin_of_safety",
-         "value": -0.01 * idx, "price": 100.0, "capital_model": "asset_heavy",
-         "na_reason": None}
+        {
+            "rank": idx, "ticker": f"TK{idx:02d}",
+            "business_type": "Technology · Semiconductors",
+            "composite_score": 80.0 - idx,
+            "coverage_pct": 90.0, "coverage_complete": True,
+            "category_scores": {
+                "profitability": 70.0, "business": 70.0,
+                "balance_sheet": 70.0, "latest_quarter": 70.0,
+            },
+            "valuation_factor_score": 50.0,
+            "price": 100.0, "latest_quarter_period": "2026-09-30",
+            "metrics": {}, "capital_model": "asset_heavy", "na_reason": None,
+        }
         for idx in range(1, 16)
     ]
-    ranking_html = app.build_stock_ranking_html(ranking_rows_many, "margin_of_safety")
+    ranking_html = app.build_stock_ranking_html(ranking_rows_many, "composite")
     check("Stock Ranking HTML: clickable ?ticker= links target=_self, no checkboxes, all 15 rows",
           'href="?ticker=TK01"' in ranking_html
           and 'href="?ticker=TK15"' in ranking_html
@@ -6261,8 +6304,9 @@ def main() -> int:
           and 'type="checkbox"' not in ranking_html
           and "<input" not in ranking_html
           and ranking_html.count('href="?ticker=') == 15
-          and "Rank" in ranking_html and "Ticker" in ranking_html
-          and "N/A reason" in ranking_html,
+          and "<th>Rank</th><th>Ticker</th><th>ประเภทธุรกิจ</th>" in ranking_html
+          and "Composite Score" in ranking_html and "Coverage" in ranking_html
+          and ">Model<" not in ranking_html and "Capital Model" not in ranking_html,
           ranking_html[:800])
     rank_events = []
     rank_md_bodies = []
@@ -6272,10 +6316,10 @@ def main() -> int:
         rank_md_bodies.append(body)
         rank_events.append(("markdown", body))
     with (
-        mock.patch.object(app, "cached_rank", return_value=ranking_rows_many),
+        mock.patch.object(app, "cached_ranking_scorecard", return_value=ranking_rows_many),
         mock.patch.object(app.st, "title",
                           side_effect=lambda text, **k: rank_events.append(("title", text))),
-        mock.patch.object(app.st, "selectbox", return_value="margin_of_safety"),
+        mock.patch.object(app.st, "selectbox", return_value="composite"),
         mock.patch.object(app.st, "markdown", side_effect=_rank_md),
         mock.patch.object(app.st, "button",
                           side_effect=lambda label, **k: rank_buttons.append(label)),
