@@ -291,6 +291,78 @@ def test_ingestor_apply_mc_share_flag_merges_existing_notes():
         conn.close()
 
 
+def test_ingestor_apply_mc_share_flag_uses_existing_values_for_hourly_row():
+    """Hourly portfolio batches carry only close_price_usd (info={} → mc/shares
+    are None in the prepared row) while ON CONFLICT COALESCE keeps the existing
+    DB values; the flag must be evaluated against those post-COALESCE values."""
+    from src import ingestor
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute(
+            "CREATE TABLE market_daily ("
+            "ticker TEXT NOT NULL, price_date TEXT NOT NULL, quality_notes TEXT,"
+            "close_price_usd REAL, market_cap_usd REAL, shares_outstanding REAL,"
+            "PRIMARY KEY (ticker, price_date))"
+        )
+        conn.execute(
+            "INSERT INTO market_daily(ticker, price_date, close_price_usd,"
+            "market_cap_usd, shares_outstanding, quality_notes)"
+            " VALUES ('IONQ', '2026-12-16', 29.97, 15298245632.0, 462881896.0, NULL)"
+        )
+        # hourly prepared row: only price present, mc/shares are None
+        row = {
+            "ticker": "IONQ", "price_date": "2026-12-16",
+            "close_price_usd": 29.97, "market_cap_usd": None,
+            "shares_outstanding": None, "quality_notes": None,
+        }
+        ingestor._apply_mc_share_flag_to_row(conn, row)
+        notes = row["quality_notes"]
+        assert notes is not None
+        assert notes.startswith(MC_SHARES_INCONSISTENT_PREFIX)
+        assert "510.45M" in notes and "462.88M" in notes
+        assert "+10.3%" in notes
+        # simulate the ON CONFLICT upsert: COALESCE keeps old mc/shares and the
+        # merged quality_notes string is persisted
+        conn.execute(
+            "INSERT INTO market_daily(ticker, price_date, close_price_usd,"
+            "market_cap_usd, shares_outstanding, quality_notes)"
+            " VALUES (?,?,?,?,?,?)"
+            " ON CONFLICT(ticker, price_date) DO UPDATE SET"
+            " close_price_usd=excluded.close_price_usd,"
+            " market_cap_usd=COALESCE(excluded.market_cap_usd, market_daily.market_cap_usd),"
+            " shares_outstanding=COALESCE(excluded.shares_outstanding, market_daily.shares_outstanding),"
+            " quality_notes=COALESCE(excluded.quality_notes, market_daily.quality_notes)",
+            ("IONQ", "2026-12-16", 29.97, None, None, notes),
+        )
+        stored = conn.execute(
+            "SELECT quality_notes, market_cap_usd, shares_outstanding FROM market_daily"
+            " WHERE ticker='IONQ' AND price_date='2026-12-16'"
+        ).fetchone()
+        assert stored[0] == notes
+        assert stored[1] == 15298245632.0 and stored[2] == 462881896.0
+
+        # no existing row for the new price_date + missing info -> no crash
+        row_new = {
+            "ticker": "IONQ", "price_date": "2026-12-17",
+            "close_price_usd": 30.5, "market_cap_usd": None,
+            "shares_outstanding": None, "quality_notes": None,
+        }
+        ingestor._apply_mc_share_flag_to_row(conn, row_new)
+        assert row_new["quality_notes"] is None
+
+        # brand-new ticker, full divergent values, no existing row -> flag set
+        row_fresh = {
+            "ticker": "NEWCO", "price_date": "2026-12-17",
+            "close_price_usd": 10.0, "market_cap_usd": 5100.0,
+            "shares_outstanding": 100.0, "quality_notes": None,
+        }
+        ingestor._apply_mc_share_flag_to_row(conn, row_fresh)
+        assert row_fresh["quality_notes"].startswith(MC_SHARES_INCONSISTENT_PREFIX)
+    finally:
+        conn.close()
+
+
 def test_parse_yahoo_snapshot_note_tolerates_trailing_flag():
     os.environ.setdefault("STOCK_APP_SKIP_YAHOO_SNAPSHOT", "1")
     from src import app

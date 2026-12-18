@@ -5993,27 +5993,59 @@ def stamp_portfolio_yahoo_refresh_timestamp(db_path=None, now_utc=None) -> bool:
 def _apply_mc_share_flag_to_row(conn, row: dict) -> None:
     """Tier 1: merge MC_SHARES_INCONSISTENT into a prepared market_daily row.
 
-    Computed from the row's own Yahoo fields (close_price_usd / market_cap_usd
-    / shares_outstanding) plus multiclass_evidence(); preserves any existing
-    snapshot JSON / plain notes in quality_notes. Never raises — a missing
-    canonical table (new ticker / temp test DB) just yields evidence=None.
+    Evaluated on the effective post-COALESCE values: hourly portfolio refreshes
+    only carry close_price_usd (market_cap_usd / shares_outstanding are None in
+    the prepared row) while the ON CONFLICT clause keeps the existing DB values,
+    so missing row fields fall back to the existing market_daily row before
+    calling mc_share_divergence() / build_mc_share_flag(). Preserves any
+    existing snapshot JSON / plain notes in quality_notes. Never raises — a
+    missing row (new price_date) or canonical table (new ticker / temp test DB)
+    just yields no flag / evidence=None.
     """
     ticker = row.get("ticker")
     price_date = row.get("price_date")
     existing_notes = None
+    existing_price = None
+    existing_mc = None
+    existing_shares = None
     try:
         existing = conn.execute(
-            "SELECT quality_notes FROM market_daily WHERE ticker=? AND price_date=?",
+            "SELECT quality_notes, close_price_usd, market_cap_usd, shares_outstanding"
+            " FROM market_daily WHERE ticker=? AND price_date=?",
             (ticker, price_date),
         ).fetchone()
-        existing_notes = existing[0] if existing is not None else None
+        if existing is not None:
+            existing_notes = existing[0]
+            existing_price = existing[1]
+            existing_mc = existing[2]
+            existing_shares = existing[3]
     except sqlite3.Error:
         existing_notes = None
-    divergence = mc_share_divergence(
-        row.get("close_price_usd"), row.get("market_cap_usd"), row.get("shares_outstanding")
-    )
+        existing_price = None
+        existing_mc = None
+        existing_shares = None
+        # Backward-compatible fallback for minimal test schemas that only
+        # define the quality_notes column.
+        try:
+            existing = conn.execute(
+                "SELECT quality_notes FROM market_daily WHERE ticker=? AND price_date=?",
+                (ticker, price_date),
+            ).fetchone()
+            existing_notes = existing[0] if existing is not None else None
+        except sqlite3.Error:
+            existing_notes = None
+    eff_price = row.get("close_price_usd")
+    if eff_price is None:
+        eff_price = existing_price
+    eff_mc = row.get("market_cap_usd")
+    if eff_mc is None:
+        eff_mc = existing_mc
+    eff_shares = row.get("shares_outstanding")
+    if eff_shares is None:
+        eff_shares = existing_shares
+    divergence = mc_share_divergence(eff_price, eff_mc, eff_shares)
     flag = build_mc_share_flag(
-        row.get("close_price_usd"), row.get("market_cap_usd"), row.get("shares_outstanding"),
+        eff_price, eff_mc, eff_shares,
         multiclass_evidence=multiclass_evidence(conn, str(ticker or "")),
     )
     seed = existing_notes
