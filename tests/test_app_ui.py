@@ -3743,9 +3743,10 @@ def main() -> int:
               and not any("Check Updates" in item.label or "เช็กงบใหม่จาก SEC" in item.label
                           for item in at.button),
               str([item.label for item in at.button]))
-        check("sidebar: เมนู 3 หน้าตามลำดับ",
+        check("sidebar: เมนู 4 หน้าตามลำดับ (R5.7: สถานะข้อมูลย้ายมาที่นี่)",
               list(at.sidebar.radio[0].options) ==
-              ["Market Overview", "Stock Analysis", "Stock Ranking"],
+              ["Market Overview", "Stock Analysis", "Stock Ranking",
+               "สถานะข้อมูล"],
               str(list(at.sidebar.radio[0].options)))
 
         at.sidebar.radio[0].set_value("Stock Analysis").run()
@@ -3979,13 +3980,13 @@ def main() -> int:
         top_level_tabs = [
             label for label in all_tab_labels if label not in financial_submenus
         ]
-        check("render Stock Analysis: 7 tabs + 4 financial sub-menus + AI sub-tabs + Export PDF",
+        check("render Stock Analysis: 7 tabs + 4 financial sub-menus + AI sub-tabs + Export PDF (R5.7: ไม่มีสถานะข้อมูล)",
               top_level_tabs[:6] ==
               ["Overview", "งบการเงิน", "เจาะลึกรายได้และมาร์จิ้น",
                "Valuation Engine", "ข่าว", "AI Analysis"]
               and "🖥️ Local AI" in all_tab_labels
               and "☁️ DeepSeek API" in all_tab_labels
-              and "สถานะข้อมูล" in all_tab_labels
+              and "สถานะข้อมูล" not in all_tab_labels
               and "📄 Export PDF" in all_tab_labels,
               str(all_tab_labels))
         check("งบการเงิน: 4 sub-menus exact order (IS, BS, CF, Dividends+Buybacks vs FCF)",
@@ -4939,23 +4940,27 @@ def main() -> int:
               and not any("บันทึกค่าหุ้นนี้" in item.label or "รีเซ็ตเป็นค่าเริ่มต้น" in item.label
                           for item in at.button),
               str([getattr(item, "label", "") for item in at.expander]))
-        check("Valuation: Graham table 4 คอลัมน์ + summary + hide index",
-              any({"ระดับการเติบโตของกำไร", "ราคายุติธรรม ($)",
-                   "ส่วนต่างเทียบราคาตลาด", "ความคุ้มค่า"} <= set(frame.value.columns)
-                  for frame in at.dataframe)
+        _v_joined = "\n".join(str(item.value) for item in at.markdown)
+        check("Valuation: Graham table 4 คอลัมน์ + summary (R5.7 HTML)",
+              all(header in _v_joined for header in (
+                  "ระดับการเติบโตของกำไร", "ราคายุติธรรม ($)",
+                  "ส่วนต่างเทียบราคาตลาด", "ความคุ้มค่า"))
               and {"ราคาตลาดอ้างอิง (Close Price)",
                    "กำไรต่อหุ้น 12 เดือน (TTM EPS)",
                    "ดอกเบี้ยพันธบัตร AAA (Y)"} <= set(metric_labels)
               and "hide_index=True" in app_source
               and not any("ไม่มีตัวเลขติดลบ" in str(item.value) for item in at.caption),
               str([list(frame.value.columns) for frame in at.dataframe][:6]))
-        graham_frame = next(
-            (frame.value for frame in at.dataframe
-             if "ระดับการเติบโตของกำไร" in frame.value.columns), None
+        _g_md = _v_joined
+        _g_rows = re.findall(
+            r'<td class="fin-label">([^<]+)</td><td>\$([\d,\.]+)</td>',
+            _g_md,
         )
-        graham_labels = list(graham_frame["ระดับการเติบโตของกำไร"]) if graham_frame is not None else []
-        graham_values = ([float(value) for value in graham_frame["ราคายุติธรรม ($)"]]
-                         if graham_frame is not None else [])
+        graham_frame = None
+        graham_labels = [label for label, _v in _g_rows]
+        graham_values = [
+            float(value.replace(",", "")) for _label, value in _g_rows
+        ]
         expected_graham_values = [57.54733416491352, 125.25008024128239,
                                   165.8717278871037, 192.95282631765124,
                                   220.03392474819879, 260.65557239402006]
@@ -4985,9 +4990,9 @@ def main() -> int:
         check("Valuation: Graham 6 growth scenarios unchanged",
               graham_labels == ["0%", "5%", "8%", "10%", "12%", "15%"],
               str(graham_labels))
-        check("Valuation: Graham Fair Values numerically unchanged",
+        check("Valuation: Graham Fair Values numerically unchanged (R5.7 แสดง 2 ตำแหน่ง)",
               len(graham_values) == len(expected_graham_values)
-              and all(abs(actual - expected) < 1e-4
+              and all(abs(actual - expected) < 0.0051
                       for actual, expected in zip(graham_values, expected_graham_values)),
               str(graham_values))
         check("Valuation: EPS CAGR + Market Growth Reference 3-column block",
@@ -5004,14 +5009,15 @@ def main() -> int:
         graham_table_source = app_source.split(
             "graham_frame = pd.DataFrame(display_rows)", 1
         )[1][:1600]
-        check("Valuation: Graham table compact proportional + aligned fair value",
-              'width="content"' in graham_table_source
-              and "use_container_width=True" not in graham_table_source
-              and 'column_config={' in graham_table_source
-              and 'width=150, alignment="right"' in graham_table_source
-              and 'width=380, alignment="left"' in graham_table_source
-              and 'width=200, alignment="center"' in graham_table_source
-              and 'width=125, alignment="center"' in graham_table_source,
+        check("Valuation: Graham table R5.7 HTML (sticky label + Upside/Downside สี)",
+              "fin-table-card" in graham_table_source
+              and "fin-label-head" in graham_table_source
+              and "fin-val-pos" in graham_table_source
+              and "fin-val-neg" in graham_table_source
+              and "ระดับการเติบโตของกำไร" in graham_table_source
+              and "ความคุ้มค่า" in graham_table_source
+              and 'width="content"' not in graham_table_source
+              and "column_config=" not in graham_table_source,
               graham_table_source[:400])
         check("Graham comparison: upside / market expensive wording",
               "มูลค่าสูงกว่าตลาด" in app.format_graham_comparison(120.0, 100.0)

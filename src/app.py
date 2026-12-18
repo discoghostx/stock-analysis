@@ -2110,7 +2110,7 @@ def ingest_ticker(ticker: str, force_refresh: bool = False) -> tuple[dict, dict]
 STOCK_ANALYSIS_TAB_LABELS = [
     "Overview", "งบการเงิน", "เจาะลึกรายได้และมาร์จิ้น",
     "Valuation Engine", "ข่าว", "AI Analysis",
-    "สถานะข้อมูล", "📄 Export PDF",
+    "📄 Export PDF",
 ]
 STOCK_ACTIVE_TAB_KEY = "stock_analysis_active_tab"
 
@@ -2138,8 +2138,79 @@ def cached_data_health_rows() -> list:
     return data_health.data_health_rows()
 
 
+# R5.7: flag หลังบ้าน → คำอ่านสั้น (ไม่ตัดท้ายคำ) — ชื่อดิบครบอยู่ในรายละเอียด
+_FLAG_SHORT_NAMES = {
+    "DEBT_PARTIAL_COMPONENT": "หนี้แยกส่วน (บางส่วน)",
+    "DEBT_ADDITIVE": "หนี้รวมหลายบรรทัด",
+    "DEBT_TAG_COMPETITION": "หนี้หลาย tag แข่งกัน",
+    "CASH_FROM_CF_ENDING_CASH_INCL_RESTRICTED": "เงินสดจาก CF (รวม restricted)",
+    "NO_DEBT_CONCEPT_IN_BS": "ไม่มีคอนเซ็ปต์หนี้ใน BS (ศูนย์จริง)",
+    "DEBT_FREE_VERIFIED": "ยืนยันปลอดหนี้",
+    "CROSS_CHECK_WARNING": "ยอดหนี้แย้งกับ BS",
+    "DEBT_PERIOD_MISMATCH": "งวดหนี้ไม่ตรงกัน",
+    "STALE_CASH_COMPONENT": "เงินสดค้าง >365 วัน",
+    "STALE_DEBT_COMPONENT": "หนี้ค้าง >365 วัน",
+    "REPO_EXCLUDED_FROM_SHORT_TERM_DEBT": "ตัด repo ออกจากหนี้สั้น",
+    "FY_PROXY_FALLBACK": "TTM ใช้ตัวแทนงบปี",
+    "FY_PROXY_TTM": "TTM ใช้ตัวแทนงบปี",
+    "6K_HTML_UNAUDITED": "6-K ไม่ได้สอบบัญชี",
+    "FCF_MISSING": "FCF ขาด",
+    "FCF_OR_MARKET_CAP_MISSING": "FCF/MarketCap ขาด",
+    "SBC_MISSING": "SBC ขาด",
+    "DA_MISSING": "D&A ขาด",
+    "FX_MISSING": "FX ขาด",
+    "FX_PARENT_WINDOW": "FX ใช้หน้าต่างแม่",
+    "LOW_WACC_G_SPREAD": "WACC ใกล้ g",
+    "MODEL_NOT_MEANINGFUL": "โมเดลไม่เหมาะ",
+    "tax_wacc_normalized_etr_proxy": "Tax ใช้ ETR เฉลี่ย",
+    "tax_interest_normalized_etr_proxy": "Tax ดอกเบี้ยใช้ ETR เฉลี่ย",
+    "capex_scope=ppe_only_proxy": "CapEx เฉพาะ PP&E",
+    "interest_source=accounting_proxy": "ดอกเบี้ยใช้ proxy งบ",
+    "sbc_tax_shield_unverified": "SBC ไม่มี tax shield",
+    "Q4_DERIVED": "Q4 คำนวณย้อน",
+    "SUPERSEDED": "ถูกแทนที่",
+    "EXPLICIT_ZERO": "ศูนย์จริง (explicit)",
+}
+
+
+def _flag_short(code: str) -> str:
+    return _FLAG_SHORT_NAMES.get(str(code).strip(), str(code).strip())
+
+
+def _flag_text_short(raw: str) -> str:
+    """'a:x,y' หรือ 'A,B' → คำอ่านสั้นคั่น '; '."""
+    if not raw or raw == "-":
+        return "-"
+    parts: list[str] = []
+    for chunk in str(raw).split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if ":" in chunk and chunk.split(":")[0].isupper():
+            key, vals = chunk.split(":", 1)
+            parts.append(_flag_short(key))
+        else:
+            parts.append(_flag_short(chunk))
+    # dedupe รักษาลำดับ
+    seen: set[str] = set()
+    out = []
+    for part in parts:
+        if part not in seen:
+            seen.add(part)
+            out.append(part)
+    return "; ".join(out) or "-"
+
+
+def _dh_pill(category: str) -> str:
+    cls = {
+        "OK": "green", "ตาม design": "slate",
+        "เช็ก tag": "red", "อาจหลุด sync": "red", "เช็ก EDGAR": "red",
+    }.get(category, "slate")
+    return f'<span class="fin-pill {cls}">{category}</span>'
+
+
 def render_data_health_page() -> None:
-    """แท็บ 'สถานะข้อมูล' — audit read-only (ไม่เขียน DB / ไม่แตะสูตร)."""
+    """R5.7: หน้า 'สถานะข้อมูล' เป็นเมนู Sidebar (read-only — ไม่เขียน DB)."""
     from src import data_health
 
     st.markdown("### 🩺 สถานะข้อมูล (Data Health)")
@@ -2150,11 +2221,34 @@ def render_data_health_page() -> None:
     rows = cached_data_health_rows()
     kpi = data_health.data_health_kpi(rows)
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("ทั้งหมด", kpi["total"])
-    c2.metric("OK", kpi["ok"])
-    c3.metric("ตาม design", kpi["design"])
-    c4.metric("ต้องตรวจสอบ", kpi["check"])
+    # การ์ดสรุป 4 ใบ (สีตามสถานะ)
+    _total_card = (
+        f'<div class="fin-dh-card fin-dh-total"><div class="fin-dh-title">'
+        f'ทั้งหมด</div><div class="fin-dh-val tabular">{kpi["total"]}</div>'
+        f'<div class="fin-dh-sub">tickers ในระบบ</div></div>'
+    )
+    _ok_card = (
+        f'<div class="fin-dh-card fin-dh-good"><div class="fin-dh-title">OK</div>'
+        f'<div class="fin-dh-val tabular">{kpi["ok"]}</div>'
+        f'<div class="fin-dh-sub">ข้อมูลสด ครบ ไม่มี flag</div></div>'
+    )
+    _design_card = (
+        f'<div class="fin-dh-card fin-dh-mid"><div class="fin-dh-title">'
+        f'ตาม design</div><div class="fin-dh-val tabular">{kpi["design"]}</div>'
+        f'<div class="fin-dh-sub">ข้อจำกัดต้นทาง / โมเดล (โดยการออกแบบ)</div></div>'
+    )
+    _check_cls = "fin-dh-good" if kpi["check"] == 0 else "fin-dh-bad"
+    _check_card = (
+        f'<div class="fin-dh-card {_check_cls}"><div class="fin-dh-title">'
+        f'ต้องตรวจสอบ</div><div class="fin-dh-val tabular">{kpi["check"]}</div>'
+        f'<div class="fin-dh-sub">'
+        f'{"ไม่มีรายการค้าง" if kpi["check"] == 0 else "มีรายการที่ต้องตรวจ"}</div></div>'
+    )
+    st.markdown(
+        f'<div class="fin-dh-grid">{_total_card}{_ok_card}'
+        f'{_design_card}{_check_card}</div>',
+        unsafe_allow_html=True,
+    )
 
     col_filter, col_search, col_refresh = st.columns([2, 2, 1])
     with col_filter:
@@ -2188,9 +2282,49 @@ def render_data_health_page() -> None:
             if token in r["Ticker"] or token in str(r["บริษัท"]).upper()
         ]
 
-    st.dataframe(frame, hide_index=True, use_container_width=True)
+    # HTML table: sticky Ticker + pill + flag อ่านสั้น (R5.7)
+    head = (
+        '<div class="fin-table-card"><div class="fin-table-scroll">'
+        '<table class="fin-table fin-dh-table"><thead><tr>'
+        '<th class="fin-label-head">Ticker</th>'
+        '<th>บริษัท</th><th>หมวด</th>'
+        '<th>BS ล่าสุด</th><th>IS ล่าสุด</th><th>CF ล่าสุด</th>'
+        '<th>วันยื่นล่าสุด</th><th>แหล่ง</th><th>TTM</th>'
+        '<th>Flags (อ่านสั้น)</th><th>DEGRADED</th>'
+        '</tr></thead><tbody>'
+    )
+    body_rows: list[str] = []
+    for r in frame:
+        flags_short = _flag_text_short(
+            f"{r['fallback_flags']};{r['debt flags (live)']}"
+            if r["fallback_flags"] != "-" or r["debt flags (live)"] != "-"
+            else "-"
+        )
+        degraded_short = (
+            _flag_text_short(r["DEGRADED"]) if r["DEGRADED"] != "-" else "-"
+        )
+        body_rows.append(
+            "<tr>"
+            f'<td class="fin-label"><strong>{r["Ticker"]}</strong>'
+            f'<span class="fin-pill-block">{_dh_pill(r["หมวด"])}</span></td>'
+            f'<td>{r["บริษัท"]}</td><td>{_dh_pill(r["หมวด"])}</td>'
+            f'<td>{r["BS ล่าสุด"]}</td><td>{r["IS ล่าสุด"]}</td>'
+            f'<td>{r["CF ล่าสุด"]}</td><td>{r["วันยื่นล่าสุด"]}</td>'
+            f'<td>{r["แหล่ง"]}</td><td>{r["ttm"]}</td>'
+            f'<td class="fin-dh-flags">{flags_short}</td>'
+            f'<td class="fin-dh-flags">{degraded_short}</td>'
+            "</tr>"
+        )
+    st.markdown(
+        head + "".join(body_rows) + "</tbody></table></div></div>",
+        unsafe_allow_html=True,
+    )
+    st.caption(
+        "ชื่อ flag แบบสั้นเพื่อให้อ่านง่าย — ชื่อ flag ดิบครบถ้วนแสดงใน "
+        "รายละเอียดแต่ละ ticker ด้านล่าง (st.json)"
+    )
 
-    # รายละเอียด + คำสั่งแนะนำ (ไม่มีปุ่ม write/re-ingest ในรอบนี้)
+    # รายละเอียด + คำสั่งแนะนำ (ไม่มีปุ่ม write/re-ingest)
     detail_options = [
         r["ticker"] for r in rows
         if r["category"] in data_health.CHECK_CATEGORIES
@@ -5801,6 +5935,27 @@ def build_statement_chart_figure(
     return figure
 
 
+def _style_fin_fig(fig, hover_unified: bool = True):
+    """R5.7: dark plotly template (#0d121a / grid #1c2433) — ใช้กับทุกกราฟ
+    ที่ไม่ใช่ financials (ราคา/segment/revenue/bank/macro)."""
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0d121a",
+        plot_bgcolor="#0d121a",
+        font={"family": '"IBM Plex Sans Thai", "Inter", sans-serif',
+              "color": "#e6edf3"},
+        hoverlabel={"bgcolor": "#141923", "bordercolor": "#3a4659",
+                    "font": {"color": "#e6edf3"}},
+    )
+    if hover_unified:
+        fig.update_layout(hovermode="x unified")
+    fig.update_xaxes(gridcolor="#1c2433", linecolor="#232c3d",
+                     zerolinecolor="#1c2433")
+    fig.update_yaxes(gridcolor="#1c2433", linecolor="#232c3d",
+                     zerolinecolor="#1c2433")
+    return fig
+
+
 def _draw_chart(frame: pd.DataFrame, chart_type: str,
                 colors: dict[str, str] | None = None,
                 height: int = 260) -> None:
@@ -6872,9 +7027,21 @@ button[kind="secondary"], .stButton button, .stDownloadButton button {
   background-color: #141923; border: 1px solid #2a3342; border-radius: 8px;
   color: #8b949e; padding: 6px 12px;
 }
-.stTabs [aria-selected="true"] {
-  background-color: #172a45 !important; color: #e0f2fe !important;
-  border-color: rgba(56, 189, 248, 0.45) !important;
+/* R5.7: highlight เฉพาะแท็บที่ active จริง (baseweb tab-highlight — ไม่พึ่ง
+   aria-selected ซึ่งติดหลายแท็บพร้อมกันใน DOM และไม่พึ่ง .st-emotion-cache-*) */
+.stTabs [data-baseweb="tab-highlight"] {
+  background-color: #172a45 !important;
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.4);
+  border-radius: 7px;
+}
+.stTabs [data-baseweb="tab-highlight"]:before { content: none; }
+/* Sidebar padding — กันข้อความชิด/ตัดขอบซ้าย */
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
+  padding-left: 10px; padding-right: 10px;
+}
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"],
+[data-testid="stSidebar"] [data-testid="stCaptionContainer"] {
+  padding-left: 2px;
 }
 /* Health badge chips (Overview) */
 .fin-badge { display: inline-block; font-size: 10.5px; font-weight: 600;
@@ -7043,6 +7210,36 @@ table.fin-fy-table td { padding: 10px; font-weight: 700; color: #f8fafc;
     grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .fin-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .fin-banners { grid-template-columns: 1fr; }
+}
+/* ---- R5.7 Data Health page ---- */
+.fin-dh-grid { display: grid; grid-template-columns: repeat(4, minmax(0,1fr));
+  gap: 10px; margin: 8px 0 12px; }
+.fin-dh-card { background: #141923; border: 1px solid #2a3342;
+  border-left: 3px solid #38bdf8; border-radius: 10px; padding: 12px 14px; }
+.fin-dh-card.fin-dh-good { border-left-color: #22c55e; }
+.fin-dh-card.fin-dh-mid { border-left-color: #f59e0b; }
+.fin-dh-card.fin-dh-bad { border-left-color: #ef4444;
+  background: linear-gradient(90deg, rgba(239,68,68,0.08), #141923 45%); }
+.fin-dh-title { font-size: 12px; font-weight: 600; color: #8b949e;
+  margin-bottom: 2px; }
+.fin-dh-val { font-size: 26px; font-weight: 700; color: #f8fafc;
+  line-height: 1.15; }
+.fin-dh-sub { font-size: 10.5px; color: #8b949e; margin-top: 3px; }
+.fin-pill { display: inline-block; font-size: 10px; font-weight: 600;
+  padding: 1px 7px; border-radius: 999px; white-space: nowrap;
+  border: 1px solid #2a3342; background: #1b2230; color: #b8c2d1; }
+.fin-pill.green { background: rgba(34,197,94,0.14);
+  border-color: rgba(34,197,94,0.36); color: #4ade80; }
+.fin-pill.red { background: rgba(239,68,68,0.14);
+  border-color: rgba(239,68,68,0.38); color: #f87171; }
+.fin-pill.slate { background: rgba(100,116,139,0.16);
+  border-color: rgba(100,116,139,0.36); color: #cbd5e1; }
+.fin-pill-block { display: block; margin-top: 3px; }
+table.fin-dh-table td { font-size: 11.5px; }
+table.fin-dh-table td.fin-dh-flags { text-align: left; max-width: 320px;
+  white-space: normal; line-height: 1.4; color: #b8c2d1; }
+@media (max-width: 1080px) {
+  .fin-dh-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 </style>
 """
@@ -7601,6 +7798,18 @@ def render_statement_pair(ticker: str, statement_type: str, title: str,
             annual["table"] = df
         _fin_render_table(annual, statement_type, "ไม่พบงบรายปีในช่วงเวลาที่เลือก")
         if annual["has_data"]:
+            # R5.7: แจ้งเมื่อปีจริงใน XBRL น้อยกว่าช่วงที่เลือก (เช่น ARCC 6 ปี)
+            _date_cols = [
+                str(column) for column in annual["table"].columns
+                if re.match(r"^\d{4}-\d{2}-\d{2}", str(column))
+            ]
+            _years_covered = sorted({column[:4] for column in _date_cols})
+            if _years_covered and annual_years and len(_years_covered) < annual_years:
+                st.caption(
+                    f"มีข้อมูล XBRL จริง {len(_years_covered)} ปี "
+                    f"({_years_covered[0]}–{_years_covered[-1]}) — "
+                    f"น้อยกว่าช่วงที่เลือก ({annual_years} ปี)"
+                )
             frames = _fin_series(ticker, statement_type, "annual", years=annual_years)
             _fin_stacked_charts(frames, statement_type, chart_type, row_count, "annual")
         # 3-tier layout: main table -> primary chart(s) -> supplemental/bridge tables.
@@ -7746,8 +7955,28 @@ def render_dcf_sensitivity(valuation: dict, growth_pct: float,
             return "background-color: #dcfce7; color: #0f172a; font-weight: 600;"
         return ""
 
-    styled = frame.style.format("{:,.2f}", na_rep="N/A").map(highlight)
-    st.dataframe(styled, use_container_width=True)
+    # R5.7: Sensitivity → HTML table (สีเขียว = สูงกว่า Close Price)
+    _sens_parts = [
+        '<div class="fin-table-card"><div class="fin-table-scroll">',
+        '<table class="fin-table fin-dh-table"><thead><tr>',
+        '<th class="fin-label-head">Discount Rate \\ DCF Growth</th>',
+    ]
+    for _column in frame.columns:
+        _sens_parts.append(f"<th>{_column}</th>")
+    _sens_parts.append("</tr></thead><tbody>")
+    for _row_label, _row_vals in frame.iterrows():
+        _sens_parts.append(f'<tr><td class="fin-label">{_row_label}</td>')
+        for _value in _row_vals:
+            if _value is None or (isinstance(_value, float) and math.isnan(_value)):
+                _sens_parts.append("<td>N/A</td>")
+            else:
+                _cls = "fin-val-pos" if price is not None and _value > price else ""
+                _sens_parts.append(
+                    f'<td class="{_cls}">{_value:,.2f}</td>'
+                )
+        _sens_parts.append("</tr>")
+    _sens_parts.append("</tbody></table></div></div>")
+    st.markdown("".join(_sens_parts), unsafe_allow_html=True)
     st.caption(
         "แกนนอน = DCF Growth 5%–15% · แกนตั้ง = Discount Rate 8%–12% · "
         "สีเขียว = มูลค่าสูงกว่า Close Price"
@@ -8209,6 +8438,7 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
     _fy_label = _fy_ref.get("fiscal_year_label") or _fy_ref.get("label")
     if _fy_ref.get("available") and _fy_label:
         _fy_eps = _fy_ref.get("eps_diluted")
+        _fy_form = _latest_annual_form(ticker)
         _fy_values = [
             ("Revenue", format_enterprise_value(_fy_ref.get("revenue"))),
             ("Net Income", format_enterprise_value(_fy_ref.get("net_income"))),
@@ -8228,7 +8458,7 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
             f'<div class="fin-fy-head"><span class="fin-fy-title">'
             f'Last Audited FY Reference — {_fy_label}'
             f'<span class="fin-chip blue" style="margin-left:8px;">'
-            f'10-K Audited</span></span>'
+            f'{_fy_form} Audited</span></span>'
             f'<span style="font-size:11.5px;color:#8b949e;" class="tabular">'
             f'Period End {_fy_ref.get("period_end") or "N/A"} · '
             f'แยกจาก TTM 12 เดือน</span></div>'
@@ -8339,6 +8569,24 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
 
 def _fair_value_compare(value, price) -> str:
     return format_graham_comparison(value, price)
+
+
+@st.cache_data(show_spinner=False)
+def _latest_annual_form(ticker: str) -> str:
+    """R5.7: form งบปีล่าสุด (10-K/20-F/40-F ตัด /A) — สำหรับป้าย '... Audited'."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT form_type FROM sec_filings WHERE ticker=?"
+            " AND form_type IN ('10-K','10-K/A','20-F','20-F/A','40-F','40-F/A')"
+            " ORDER BY filed_date DESC LIMIT 1",
+            (ticker.upper(),),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return "10-K"
+    return str(row[0]).split("/")[0]
 
 
 def render_valuation(ticker: str) -> None:
@@ -8735,25 +8983,33 @@ def render_valuation(ticker: str) -> None:
             "ความคุ้มค่า": value_label,
         })
     graham_frame = pd.DataFrame(display_rows)
-    st.dataframe(
-        graham_frame.style.format({"ราคายุติธรรม ($)": "${:,.2f}"}, na_rep="N/A"),
-        width="content",
-        hide_index=True,
-        column_config={
-            "ระดับการเติบโตของกำไร": st.column_config.TextColumn(
-                "ระดับการเติบโตของกำไร", width=200, alignment="center"
-            ),
-            "ราคายุติธรรม ($)": st.column_config.TextColumn(
-                "ราคายุติธรรม ($)", width=150, alignment="right"
-            ),
-            "ส่วนต่างเทียบราคาตลาด": st.column_config.TextColumn(
-                "ส่วนต่างเทียบราคาตลาด", width=380, alignment="left"
-            ),
-            "ความคุ้มค่า": st.column_config.TextColumn(
-                "ความคุ้มค่า", width=125, alignment="center"
-            ),
-        },
-    )
+    # R5.7: Graham scenario → HTML table พร้อมสีบ่งชี้ Upside/Downside
+    _graham_parts = [
+        '<div class="fin-table-card"><div class="fin-table-scroll">',
+        '<table class="fin-table fin-dh-table"><thead><tr>',
+        '<th class="fin-label-head">ระดับการเติบโตของกำไร</th>',
+        '<th>ราคายุติธรรม ($)</th><th>ส่วนต่างเทียบราคาตลาด</th>',
+        '<th>ความคุ้มค่า</th>',
+        '</tr></thead><tbody>',
+    ]
+    for _grow in display_rows:
+        _g_fair = _grow["ราคายุติธรรม ($)"]
+        _g_fair_txt = (f"${_g_fair:,.2f}"
+                       if isinstance(_g_fair, (int, float)) else "N/A")
+        _g_label = str(_grow["ความคุ้มค่า"])
+        _g_cls = ""
+        if "🟢" in _g_label:
+            _g_cls = "fin-val-pos"
+        elif "🔴" in _g_label:
+            _g_cls = "fin-val-neg"
+        _graham_parts.append(
+            f'<tr><td class="fin-label">{_grow["ระดับการเติบโตของกำไร"]}</td>'
+            f'<td>{_g_fair_txt}</td>'
+            f'<td class="fin-dh-flags">{_grow["ส่วนต่างเทียบราคาตลาด"]}</td>'
+            f'<td class="{_g_cls}">{_g_label}</td></tr>'
+        )
+    _graham_parts.append("</tbody></table></div></div>")
+    st.markdown("".join(_graham_parts), unsafe_allow_html=True)
 
 # ---------------------------------------------------------------------------
 # Page 3 — Revenue & Margin deep dive
@@ -9291,7 +9547,8 @@ def render_product_showcase(ticker: str) -> None:
         left, right = st.columns([1.1, 1])
         with left:
             pie = build_revenue_mix_donut(rows, dimension)
-            st.plotly_chart(pie, use_container_width=True)
+            st.plotly_chart(_style_fin_fig(pie, hover_unified=False),
+                            use_container_width=True)
         with right:
             table_rows = []
             for row in rows:
@@ -9427,7 +9684,7 @@ def render_dimension_structure(ticker: str, dimension: str, heading: str,
             traceorder="normal", bgcolor="rgba(0,0,0,0)",
         ),
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(_style_fin_fig(fig), use_container_width=True)
     share_fig = go.Figure()
     for segment in shares.columns:
         segment_name = str(segment)
@@ -9469,7 +9726,7 @@ def render_dimension_structure(ticker: str, dimension: str, heading: str,
             traceorder="normal", bgcolor="rgba(0,0,0,0)",
         ),
     )
-    st.plotly_chart(share_fig, use_container_width=True)
+    st.plotly_chart(_style_fin_fig(share_fig), use_container_width=True)
     st.caption(
         "หน่วยรายได้: USD Millions (แปลง FX เป็น USD) · "
         "hover แสดงมูลค่า USD Millions และ % share ของยอดรวมในปีนั้น"
@@ -9891,7 +10148,8 @@ def render_geographical_revenue(ticker: str) -> None:
     if map_data:
         choropleth = build_geographical_revenue_choropleth(map_data)
         if choropleth is not None:
-            st.plotly_chart(choropleth, use_container_width=True)
+            st.plotly_chart(_style_fin_fig(choropleth, hover_unified=False),
+                            use_container_width=True)
     else:
         st.caption(
             "ไม่พบประเทศที่แมปบนแผนที่ได้ (ข้อมูลภูมิภาคเป็น broad regions หรือ Other) "
@@ -9939,7 +10197,7 @@ def render_geographical_revenue(ticker: str) -> None:
             traceorder="normal", bgcolor="rgba(0,0,0,0)",
         ),
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(_style_fin_fig(fig), use_container_width=True)
 
     has_residual_row = any(
         str(row.get("segment_name") or "") == OTHER_COUNTRIES_RESIDUAL_LABEL
@@ -10344,7 +10602,7 @@ def render_segment_kpis(ticker: str, segments: list[str],
         legend=dict(orientation="h", y=-0.25),
         hovermode="x unified",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(_style_fin_fig(fig), use_container_width=True)
     st.caption(
         "หน่วย USD ($) — แปลง FX จาก canonical_financials / existing FX pipeline; "
         "ไม่หารด้วย adr_ratio และไม่เติม 0 เมื่อไม่เปิดเผย"
@@ -10419,7 +10677,8 @@ def render_bank_income_mix(breakdown: dict, currency: str) -> None:
             donut = build_revenue_mix_donut(
                 positive_rows, "BANK_INCOME", title="Income Composition Mix"
             )
-            st.plotly_chart(donut, use_container_width=True)
+            st.plotly_chart(_style_fin_fig(donut, hover_unified=False),
+                            use_container_width=True)
         else:
             st.info("ไม่มีแหล่งรายได้ที่เป็นบวกให้แสดงใน Donut Chart")
     with right:
@@ -10465,7 +10724,7 @@ def render_bank_income_trend(breakdown: dict) -> None:
     fig.update_layout(barmode="stack", height=360,
                       title="Income Composition — annual",
                       legend=dict(orientation="h", y=-0.2))
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(_style_fin_fig(fig), use_container_width=True)
     positive = values.clip(lower=0)
     totals = positive.sum(axis=1)
     shares = positive.div(totals.replace(0, np.nan), axis=0) * 100.0
@@ -10480,7 +10739,7 @@ def render_bank_income_trend(breakdown: dict) -> None:
             ))
     share_fig.update_layout(barmode="stack", height=320, title="% Share",
                             legend=dict(orientation="h", y=-0.2))
-    st.plotly_chart(share_fig, use_container_width=True)
+    st.plotly_chart(_style_fin_fig(share_fig), use_container_width=True)
 
 
 def render_bank_spread(breakdown: dict, currency: str) -> None:
@@ -10503,7 +10762,7 @@ def render_bank_spread(breakdown: dict, currency: str) -> None:
     ], textposition="outside"))
     fig.update_layout(height=350, title="Interest Spread / Provisions",
                       margin=dict(t=40, b=80, l=20, r=20))
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(_style_fin_fig(fig), use_container_width=True)
     table = pd.DataFrame([
         {"รายการ": label, "มูลค่าล่าสุด": format_enterprise_value(value, currency)}
         for label, value in rows
@@ -11078,7 +11337,7 @@ def render_segment_operating_margin(ticker: str) -> None:
             traceorder="normal", bgcolor="rgba(0,0,0,0)",
         ),
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(_style_fin_fig(fig), use_container_width=True)
 
     table_rows = []
     for row in data.get("rows", []):
@@ -12318,12 +12577,12 @@ def cached_external_news(ticker: str) -> list[dict]:
 NEWS_CSS = """
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap');
 .news-card {
-  font-family: "Inter", "Noto Sans Thai", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  border: 1px solid var(--border-color, rgba(120,120,120,.22));
+  font-family: "IBM Plex Sans Thai", "Inter", "Noto Sans Thai", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  border: 1px solid var(--border-color, #2a3342);
   border-radius: 14px;
   overflow: hidden;
-  background: var(--secondary-background-color, #f8f9fa);
-  color: var(--text-color, #111827);
+  background: var(--secondary-background-color, #141923);
+  color: var(--text-color, #e6edf3);
   min-height: 430px;
   display: flex;
   flex-direction: column;
@@ -12333,7 +12592,7 @@ NEWS_CSS = """
   position: relative;
   width: 100%;
   aspect-ratio: 16 / 9;
-  background: linear-gradient(135deg, #eef2ff, #f8fafc);
+  background: linear-gradient(135deg, #1b2230, #141923);
   overflow: hidden;
 }
 .news-image-fallback {
@@ -12347,7 +12606,7 @@ NEWS_CSS = """
   font-size: .82rem;
   font-weight: 600;
   letter-spacing: .02em;
-  color: #475569;
+  color: #8b949e;
 }
 .news-image-wrap img {
   position: absolute;
@@ -12375,7 +12634,7 @@ NEWS_CSS = """
 .news-link {
   margin-top: auto;
   padding-top: .55rem;
-  color: #2563eb;
+  color: #38bdf8;
   font-size: .85rem;
   font-weight: 600;
   text-decoration: none;
@@ -13924,7 +14183,7 @@ def render_stock_analysis() -> None:
         st.rerun()
 
     (tab_overview, tab_financials, tab_revenue, tab_valuation,
-     tab_news, tab_ai, tab_data_health, tab_export_pdf) = st.tabs(
+     tab_news, tab_ai, tab_export_pdf) = st.tabs(
         STOCK_ANALYSIS_TAB_LABELS,
         default="Overview",
         key=STOCK_ACTIVE_TAB_KEY,
@@ -14123,9 +14382,6 @@ def render_stock_analysis() -> None:
         render_compact_company_identity(ticker, badges["company_name"], badges["capital_model"])
         render_ai_analysis_tab(ticker)
 
-    with tab_data_health:
-        render_data_health_page()
-
     with tab_export_pdf:
         render_compact_company_identity(ticker, badges["company_name"], badges["capital_model"])
         render_export_pdf_tab(ticker)
@@ -14144,7 +14400,8 @@ def main() -> None:
     auto_refresh_macro_indicators_once()
     auto_refresh_yahoo_portfolio_once()
     st.sidebar.title("Stock Analysis")
-    nav_options = ["Market Overview", "Stock Analysis", "Stock Ranking"]
+    nav_options = ["Market Overview", "Stock Analysis", "Stock Ranking",
+                   "สถานะข้อมูล"]
     if query_ticker and query_ticker in {
         str(item.get("ticker") or "").upper() for item in load_companies()
     }:
@@ -14157,6 +14414,8 @@ def main() -> None:
         render_market_overview()
     elif page == "Stock Analysis":
         render_stock_analysis()
+    elif page == "สถานะข้อมูล":
+        render_data_health_page()
     else:
         render_stock_ranking()
 
