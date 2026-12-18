@@ -3402,6 +3402,22 @@ def _latest_fy(conn, ticker: str, statement_type: str, line_item: str) -> float 
     return _f(row[0]) if row else None
 
 
+def _latest_basic_wa_any_period(conn, ticker: str) -> float | None:
+    """Newest weighted-average basic shares, whether reported for FY or Q.
+
+    Used only by the multi-class share-denominator evidence gate. Kept
+    separate on purpose: ``_latest_fy`` stays FY-only and untouched.
+    """
+    row = conn.execute(
+        "SELECT value_usd FROM canonical_financials"
+        " WHERE ticker=? AND statement_type='IS' AND line_item='shares_basic_wa'"
+        " AND period_type IN ('Y','Q') AND value_usd IS NOT NULL"
+        " ORDER BY period_end_date DESC, value_usd DESC LIMIT 1",
+        (ticker.upper(),),
+    ).fetchone()
+    return _f(row[0]) if row else None
+
+
 def _latest_macro(conn, series_code: str) -> float | None:
     row = conn.execute(
         "SELECT value FROM macro_rates WHERE series_code=? ORDER BY observation_date DESC LIMIT 1",
@@ -3458,6 +3474,12 @@ def _non_adr_share_denominator_override(
     market_daily.shares_outstanding reflects one share class and diverges by
     more than 3% from both total diluted shares and market_cap / price, use
     total diluted shares (fallback market_cap / price) for per-share valuation.
+
+    Option A+ guards: (a) multi-class evidence — the latest weighted-average
+    basic shares must exceed the latest balance-sheet ordinary shares by more
+    than 3% (otherwise fail closed); (b) upward-only — a diluted-derived
+    target is returned only when market_shares < 0.97 * diluted_total, and a
+    rejected diluted target never falls through to market_cap / price.
     """
     try:
         security_type = str(company["security_type"] or "").strip().upper()
@@ -3493,6 +3515,23 @@ def _non_adr_share_denominator_override(
             if not any(form.startswith(("10-K", "10-Q")) for form in forms):
                 return None
         ratio = _f(company["adr_ratio"]) or 1.0
+        # Option A+ multi-class evidence gate (fail closed): a genuine
+        # single-class-market-count miscount shows weighted-average BASIC
+        # shares above the balance-sheet ordinary share count (the BS count
+        # covers one share class only). Single-class dilution / buyback /
+        # convert names (IONQ, TMDX, INTC, QUBT, ...) never pass this, even
+        # if Yahoo's market_cap is inconsistent. Ratio kept in the same unit
+        # as diluted_total below.
+        basic_latest = _latest_basic_wa_any_period(conn, ticker)
+        bs_latest = _latest_bs(conn, ticker, "shares_outstanding")
+        basic_total = basic_latest / ratio if basic_latest is not None else None
+        bs_shares = bs_latest / ratio if bs_latest is not None else None
+        if (
+            basic_total is None or bs_shares is None
+            or basic_total <= 0 or bs_shares <= 0
+            or not (basic_total > bs_shares * 1.03)
+        ):
+            return None
         diluted = _latest_fy(conn, ticker, "IS", "shares_diluted_wa")
         diluted_total = (
             diluted / ratio if diluted is not None and diluted > 0 else None
@@ -3519,6 +3558,15 @@ def _non_adr_share_denominator_override(
                 return None
         target = diluted_total or market_cap_per_share
         if target is None or target <= 0:
+            return None
+        # Option A+ Rule 1 (upward-only correction): the override exists to
+        # ADD missing share classes, never to shrink a larger current market
+        # share count. If the diluted-derived target is not strictly above
+        # market_shares (market_shares >= 0.97 * diluted_total) -> fail
+        # closed; do NOT fall through to market_cap_per_share (it can be
+        # poisoned by the same inconsistent Yahoo market cap that triggered
+        # this path).
+        if diluted_total is not None and not (market_shares < diluted_total * 0.97):
             return None
         if abs(market_shares - target) / max(market_shares, target) <= 0.03:
             return None
