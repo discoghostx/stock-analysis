@@ -21,7 +21,7 @@ import requests
 import yfinance as yf
 from edgar import Company, configure_http, set_identity
 
-DEFAULT_SEC_IDENTITY = "StockAnalysisPlatform rig.ghostx@gmail.com"
+DEFAULT_SEC_IDENTITY = "StockAnalysisPlatform research@stockanalysis.local"
 _IDENTITY_SET = False
 EXTERNAL_NEWS_MAX_AGE_DAYS = 15
 GOOGLE_NEWS_TIMEOUT = 8

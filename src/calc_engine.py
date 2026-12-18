@@ -30,6 +30,7 @@ import calendar
 import pandas as pd
 
 from src.database import DEFAULT_DB_PATH, get_connection
+from src.env_flags import skip_enabled
 from src.canonical import (
     convert_amount_usd,
     filter_segment_aggregate_rows,
@@ -1821,7 +1822,7 @@ def _historical_price_series(conn, ticker: str, allow_network: bool = True) -> d
             ):
                 if row[1] is not None:
                     series[str(row[0])[:10]] = float(row[1])
-    if not series and allow_network and os.environ.get("STOCK_APP_SKIP_PRICE_HISTORY") != "1":
+    if not series and allow_network and not skip_enabled("STOCK_APP_SKIP_PRICE_HISTORY"):
         try:
             import yfinance as yf
             history = yf.Ticker(ticker).history(period="5y", auto_adjust=False)

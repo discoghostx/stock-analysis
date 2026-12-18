@@ -176,6 +176,7 @@ from src.market_quality import (  # noqa: E402
     multiclass_evidence,
     parse_snapshot_note,
 )
+from src.env_flags import is_read_only, skip_enabled  # noqa: E402
 
 
 def _theme_name() -> str:
@@ -2054,10 +2055,19 @@ def _emit_phase1_progress(
 def ingest_ticker(ticker: str, force_refresh: bool = False) -> tuple[dict, dict]:
     """Single-ticker unified refresh: SEC filings then market + dividends."""
     normalized = str(ticker or "").strip().upper()
+    if is_read_only():
+        return (
+            {"ticker": normalized, "gate": "READ_ONLY", "filings": 0,
+             "canonical_rows": 0, "metrics": 0,
+             "errors": ["read-only mode — ปิดการเขียน DB/ingest"]},
+            {"pipeline": "market_daily", "rows": 0, "dividend_rows": 0,
+             "errors": ["read-only mode"], "skipped": True,
+             "reason": "read_only"},
+        )
     stats = pipeline_registry_sec(normalized, force_refresh=force_refresh)
     if isinstance(stats, dict) and not (
-        os.environ.get("STOCK_APP_SKIP_ADR_SYNC") == "1"
-        or os.environ.get("STOCK_APP_SKIP_YAHOO_SNAPSHOT") == "1"
+        skip_enabled("STOCK_APP_SKIP_ADR_SYNC")
+        or skip_enabled("STOCK_APP_SKIP_YAHOO_SNAPSHOT")
     ):
         try:
             adr_result = ingestor.auto_sync_adr(
@@ -2770,9 +2780,9 @@ def auto_sync_adr_for_display(ticker: str, session_state=None, force: bool = Fal
 
     Skipped in offline UI tests (STOCK_APP_SKIP_YAHOO_SNAPSHOT/ADR_SYNC).
     """
-    if os.environ.get("STOCK_APP_SKIP_ADR_SYNC") == "1" or os.environ.get(
+    if skip_enabled("STOCK_APP_SKIP_ADR_SYNC") or skip_enabled(
         "STOCK_APP_SKIP_YAHOO_SNAPSHOT"
-    ) == "1":
+    ):
         return None
     ticker = str(ticker or "").strip().upper()
     if not ticker:
@@ -2961,8 +2971,8 @@ def refresh_all_tickers(
                     sec_ticker_error = True
             stage2_message = f"Stage 2/3 — SEC: {sec_message}"
             if not (
-                os.environ.get("STOCK_APP_SKIP_ADR_SYNC") == "1"
-                or os.environ.get("STOCK_APP_SKIP_YAHOO_SNAPSHOT") == "1"
+                skip_enabled("STOCK_APP_SKIP_ADR_SYNC")
+                or skip_enabled("STOCK_APP_SKIP_YAHOO_SNAPSHOT")
             ):
                 try:
                     adr_result = ingestor.auto_sync_adr(
@@ -4329,7 +4339,7 @@ _load_market_ticker_strip_cached = _load_market_ticker_groups_cached
 def load_market_ticker_groups(allow_network: bool | None = None) -> list[dict]:
     """Load all 4 stacked market groups with 1-hour TTL cache + fallbacks."""
     if allow_network is None:
-        allow_network = os.environ.get("STOCK_APP_SKIP_MARKET_TICKER_STRIP") != "1"
+        allow_network = not skip_enabled("STOCK_APP_SKIP_MARKET_TICKER_STRIP")
     cached = _load_market_ticker_groups_cached(bool(allow_network))
     return [
         {
@@ -4900,7 +4910,7 @@ def load_market_heatmap_data(
             str(ticker).strip().upper() for ticker in tickers if str(ticker).strip()
         )
     if allow_network is None:
-        allow_network = os.environ.get("STOCK_APP_SKIP_MARKET_HEATMAP") != "1"
+        allow_network = not skip_enabled("STOCK_APP_SKIP_MARKET_HEATMAP")
     cached = _load_market_heatmap_data_cached(
         normalized_tickers, bool(allow_network)
     )
@@ -5195,7 +5205,7 @@ def auto_refresh_macro_indicators_once(
         target_state[MACRO_AUTO_REFRESH_FLAG] = True
     except Exception:
         return None
-    if os.environ.get("STOCK_APP_SKIP_MACRO_REFRESH") == "1":
+    if skip_enabled("STOCK_APP_SKIP_MACRO_REFRESH"):
         return None
     now_utc = now or datetime.now(timezone.utc)
     if now_utc.tzinfo is None:
@@ -5357,7 +5367,7 @@ def auto_refresh_yahoo_portfolio_once(
             return None
     except Exception:
         return None
-    if os.environ.get("STOCK_APP_SKIP_YAHOO_PORTFOLIO_REFRESH") == "1":
+    if skip_enabled("STOCK_APP_SKIP_YAHOO_PORTFOLIO_REFRESH"):
         try:
             target_state[YAHOO_PORTFOLIO_AUTO_CHECK_KEY] = stamp_key
         except Exception:
@@ -5579,6 +5589,8 @@ def build_stock_ranking_html(rows: list[dict], criterion: str) -> str:
 
 def render_refresh_sec_button() -> None:
     """Two-phase bulk Refresh SEC: SEC/Yahoo updates first, then batched Local AI."""
+    if is_read_only():
+        return
     refresh_clicked = st.button(
         "Refresh SEC", key="refresh_sec_all_tickers",
         help="Stage 1 Yahoo Batch → Stage 2 SEC ตรวจ accession → "
@@ -9224,6 +9236,8 @@ def _linked_share_pct(analysis: dict, linked_segment: str | None) -> float | Non
 
 
 def _save_product_image(ticker: str, uploaded) -> str | None:
+    if is_read_only():
+        return None
     if uploaded is None:
         return None
     suffix = Path(uploaded.name).suffix.lower()
@@ -9555,7 +9569,7 @@ def render_product_descriptions(
     if cached_record is None and not accession:
         cached_record = product_summary.get_latest_cached_summary(ticker)
     if cached_record is not None:
-        update_clicked = st.button(
+        update_clicked = (not is_read_only()) and st.button(
             "สรุป/อัปเดตคำอธิบาย (Local AI)",
             key=f"product_desc_update_{ticker}",
             help="สร้างคำอธิบายสินค้า/บริการจากรายงาน 10-K / 20-F ใหม่ด้วย Local AI",
@@ -9585,7 +9599,7 @@ def render_product_descriptions(
                         extra_groups, empty_caption=False
                     )
         return
-    generate_clicked = st.button(
+    generate_clicked = (not is_read_only()) and st.button(
         "สรุป/อัปเดตคำอธิบาย (Local AI)",
         key=f"product_desc_generate_{ticker}",
         help="อ่าน Item 1 Business / Item 4 ของรายงานประจำปีและสรุปด้วย Local AI",
@@ -11564,7 +11578,7 @@ def compute_rsi(close: pd.Series, period: int = 14) -> pd.Series:
 @st.cache_data(ttl=900, show_spinner=False)
 def load_ohlcv(ticker: str, timeframe: str) -> pd.DataFrame | None:
     """OHLCV สำหรับกราฟราคาเท่านั้น — ไม่เขียน DB/ไม่แตะ financial engine"""
-    if os.environ.get("STOCK_APP_SKIP_YAHOO_SNAPSHOT") == "1":
+    if skip_enabled("STOCK_APP_SKIP_YAHOO_SNAPSHOT"):
         return None
     config = PRICE_TIMEFRAMES.get(timeframe)
     if config is None:
@@ -11673,7 +11687,7 @@ def get_price_history_for_chart(ticker: str, timeframe: str, state=None) -> pd.D
             state[chart_key] = hydrated
     if not state.get(auto_key):
         state[auto_key] = True
-        skip_network = os.environ.get("STOCK_APP_SKIP_YAHOO_SNAPSHOT") == "1"
+        skip_network = skip_enabled("STOCK_APP_SKIP_YAHOO_SNAPSHOT")
         if not skip_network:
             fetched = load_ohlcv(ticker, timeframe)
             if fetched is not None and not fetched.empty:
@@ -12166,6 +12180,8 @@ def _persist_yahoo_snapshot_to_market_daily(
     update_core: bool = True,
 ) -> bool:
     """Persist the automatic Yahoo snapshot into SQLite market_daily."""
+    if is_read_only():
+        return False
     ticker = str(ticker or "").upper()
     snap = _clean_snapshot_payload(snapshot)
     if not ticker or not snap:
@@ -12313,7 +12329,7 @@ def auto_sync_yahoo_market_data(ticker: str, state=None) -> dict | None:
     if state.get(flag_key):
         return None
     state[flag_key] = True
-    if os.environ.get("STOCK_APP_SKIP_YAHOO_SNAPSHOT") == "1":
+    if skip_enabled("STOCK_APP_SKIP_YAHOO_SNAPSHOT"):
         return load_market_snapshot_from_sqlite(ticker)
     try:
         pipeline_market_daily([ticker])
@@ -12667,6 +12683,8 @@ def _env_value(key: str) -> str:
 
 
 def _save_env_value(key: str, value: str) -> None:
+    if is_read_only():
+        return
     env_path = PROJECT_ROOT / ".env"
     lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
     replaced = False
@@ -12877,15 +12895,23 @@ def render_news_grid(rows: list[dict], kind: str, columns: int = 3) -> None:
 def render_news_tab(ticker: str) -> None:
     st.markdown(f"<style>{NEWS_CSS}</style>", unsafe_allow_html=True)
     st.subheader("ข่าว")
-    refresh_news_clicked = st.button("รีเฟรชข่าว", key=f"refresh_news_{ticker}")
-    if os.environ.get("STOCK_APP_SKIP_NEWS") == "1":
+    refresh_news_clicked = (
+        False
+        if is_read_only()
+        else st.button("รีเฟรชข่าว", key=f"refresh_news_{ticker}")
+    )
+    if skip_enabled("STOCK_APP_SKIP_NEWS"):
         news_left, news_right = st.columns([1.25, 1.0], gap="large")
         with news_left:
             st.markdown(
                 "#### ข่าวตลาดและบทวิเคราะห์ภายนอก "
                 "(Yahoo Finance & Google News RSS)"
             )
-            st.info("โหมดทดสอบ: ข้ามการดึงข่าวจากเครือข่าย")
+            st.info(
+                "Read-Only mode: ข้ามการดึงข่าวจากเครือข่าย"
+                if is_read_only()
+                else "โหมดทดสอบ: ข้ามการดึงข่าวจากเครือข่าย"
+            )
         with news_right:
             st.markdown("#### เหตุการณ์สำคัญจาก SEC (Form 8-K)")
         return
@@ -13324,6 +13350,8 @@ def _render_ai_result_card(result: dict) -> None:
 
 
 def _persist_ai_result(ticker: str, result: dict, context: str) -> None:
+    if is_read_only():
+        return
     try:
         conn = get_connection()
         try:
@@ -13776,146 +13804,161 @@ def render_ai_analysis_tab(ticker: str) -> None:
                 start_ts=start_ts, total_seconds=total_sec,
             )
 
-    ai_tabs = st.tabs(["🖥️ Local AI", "☁️ DeepSeek API"])
+    _ro = is_read_only()
+    if _ro:
+        ai_tabs = st.tabs(["☁️ DeepSeek API"])
+        _local_tab = None
+        _deepseek_tab = ai_tabs[0]
+    else:
+        ai_tabs = st.tabs(["🖥️ Local AI", "☁️ DeepSeek API"])
+        _local_tab = ai_tabs[0]
+        _deepseek_tab = ai_tabs[1]
 
-    with ai_tabs[0]:
-        with st.expander("⚙️ ตั้งค่า Local AI — LM Studio / Ollama / Bionic", expanded=False):
-            preset_labels = list(LOCAL_ENDPOINT_PRESETS)
-            st.selectbox(
-                "Local Endpoint Preset", preset_labels,
-                index=0, key=f"local_preset_{ticker}",
-                on_change=_apply_local_endpoint_preset, args=(ticker,),
-            )
-            base_url = st.text_input(
-                "Local Base URL", value=LOCAL_DEFAULT_BASE_URL,
-                key=f"local_base_url_{ticker}",
-            )
-            discovered = st.session_state.get(f"local_models_{ticker}", [])
-            local_options = list(dict.fromkeys(
-                ["qwen/qwen4-35b-a3b", "google/gemma-4-26b-a4b-qat"]
-                + list(LOCAL_MODEL_OPTIONS) + list(discovered)
-            ))
-            default_local_index = (
-                local_options.index(LOCAL_DEFAULT_MODEL)
-                if LOCAL_DEFAULT_MODEL in local_options else 0
-            )
-            local_model = st.selectbox(
-                "Local Model", local_options,
-                index=default_local_index, key=f"local_model_{ticker}",
-            )
-            if st.button("ค้นหาโมเดลในเครื่อง", key=f"discover_local_{ticker}",
-                         width="stretch"):
-                st.session_state[f"local_models_{ticker}"] = list_local_ai_models(base_url)
-                st.rerun()
-            st.caption(
-                f"ค้นหาโมเดลจาก `{base_url.rstrip('/')}/models` แล้วเพิ่มเข้าตัวเลือกอัตโนมัติ "
-                "(ใช้ได้กับ LM Studio / Ollama โดยไม่ต้องผ่าน Bionic)"
-            )
-
-        local_button_columns = st.columns(2, gap="small")
-        with local_button_columns[0]:
-            run_local = st.button(
-                "วิเคราะห์ด้วย Local AI",
-                key=f"run_local_{ticker}",
-                width="stretch",
-            )
-        with local_button_columns[1]:
-            unload_local_clicked = st.button(
-                "คืน RAM",
-                key=f"unload_local_{ticker}",
-                width="stretch",
-                help="Emergency fallback: รัน lms unload --all เพื่อคืน RAM ทันที",
-            )
-        local_progress = st.progress(0, text="0%")
-        if run_local:
-            start_ts = time.perf_counter()
-            local_context = ""
-            try:
-                try:
-                    _set_ai_progress(
-                        local_progress, 10, "เตรียม Context ข้อมูลหุ้น",
-                        start_ts=start_ts,
-                    )
-                    local_context = cached_ai_context(
-                        ticker, include_narrative=True,
-                        cached_news=_session_cached_news_key(ticker),
-                    )
-                except Exception as exc:
-                    st.error(f"สร้าง Context ไม่สำเร็จ: {type(exc).__name__}: {exc}")
-                if local_context:
-                    _set_ai_progress(
-                        local_progress, 25,
-                        "ตรวจสอบ/เปิดเซิร์ฟเวอร์ Local AI",
-                        start_ts=start_ts,
-                    )
-                    if _prepare_local_lm(base_url, local_model, local_progress,
-                                         start_ts=start_ts):
-                        _set_ai_progress(
-                            local_progress, 45,
-                            "โหลดโมเดลเข้าหน่วยความจำ",
-                            start_ts=start_ts,
-                        )
-                        _run_multiphase_result(
-                            "local_ai", "Local AI", local_model,
-                            lambda phase_prompt, meta: stream_local_ai_analysis_phase(
-                                local_context, base_url=base_url,
-                                model_name=local_model, prompt=phase_prompt,
-                                expected_sections=tuple(meta.get("sections") or ()),
-                            ),
-                            local_progress, 45, 95, local_context,
-                            start_ts=start_ts,
-                        )
-            finally:
-                total_sec = time.perf_counter() - start_ts
-                unload_local_models(base_url)
-                _store_ai_duration(ticker, "local_ai", "main", total_sec)
-                _set_ai_progress(
-                    local_progress, 100,
-                    start_ts=start_ts, total_seconds=total_sec,
-                    ram_note="คืนหน่วยความจำ RAM เรียบร้อยแล้ว",
+    if _local_tab is not None:
+        with _local_tab:
+            with st.expander("⚙️ ตั้งค่า Local AI — LM Studio / Ollama / Bionic", expanded=False):
+                preset_labels = list(LOCAL_ENDPOINT_PRESETS)
+                st.selectbox(
+                    "Local Endpoint Preset", preset_labels,
+                    index=0, key=f"local_preset_{ticker}",
+                    on_change=_apply_local_endpoint_preset, args=(ticker,),
                 )
-        elif workspace.get("local_ai"):
-            _render_ai_result_card(workspace["local_ai"])
-        else:
-            st.info("พร้อมสำหรับ Local AI — กดปุ่มวิเคราะห์ด้วย Local AI")
-        if unload_local_clicked:
-            unload_result = unload_local_models(base_url)
-            if unload_result.get("unloaded_all"):
-                st.success(
-                    "คืน RAM แล้ว — lms unload --all ถูกเรียกและ unload โมเดลทั้งหมดแล้ว"
+                base_url = st.text_input(
+                    "Local Base URL", value=LOCAL_DEFAULT_BASE_URL,
+                    key=f"local_base_url_{ticker}",
+                )
+                discovered = st.session_state.get(f"local_models_{ticker}", [])
+                local_options = list(dict.fromkeys(
+                    ["qwen/qwen4-35b-a3b", "google/gemma-4-26b-a4b-qat"]
+                    + list(LOCAL_MODEL_OPTIONS) + list(discovered)
+                ))
+                default_local_index = (
+                    local_options.index(LOCAL_DEFAULT_MODEL)
+                    if LOCAL_DEFAULT_MODEL in local_options else 0
+                )
+                local_model = st.selectbox(
+                    "Local Model", local_options,
+                    index=default_local_index, key=f"local_model_{ticker}",
+                )
+                if st.button("ค้นหาโมเดลในเครื่อง", key=f"discover_local_{ticker}",
+                             width="stretch"):
+                    st.session_state[f"local_models_{ticker}"] = list_local_ai_models(base_url)
+                    st.rerun()
+                st.caption(
+                    f"ค้นหาโมเดลจาก `{base_url.rstrip('/')}/models` แล้วเพิ่มเข้าตัวเลือกอัตโนมัติ "
+                    "(ใช้ได้กับ LM Studio / Ollama โดยไม่ต้องผ่าน Bionic)"
+                )
+
+            local_button_columns = st.columns(2, gap="small")
+            with local_button_columns[0]:
+                run_local = st.button(
+                    "วิเคราะห์ด้วย Local AI",
+                    key=f"run_local_{ticker}",
+                    width="stretch",
+                )
+            with local_button_columns[1]:
+                unload_local_clicked = st.button(
+                    "คืน RAM",
+                    key=f"unload_local_{ticker}",
+                    width="stretch",
+                    help="Emergency fallback: รัน lms unload --all เพื่อคืน RAM ทันที",
+                )
+            local_progress = st.progress(0, text="0%")
+            if run_local:
+                start_ts = time.perf_counter()
+                local_context = ""
+                try:
+                    try:
+                        _set_ai_progress(
+                            local_progress, 10, "เตรียม Context ข้อมูลหุ้น",
+                            start_ts=start_ts,
+                        )
+                        local_context = cached_ai_context(
+                            ticker, include_narrative=True,
+                            cached_news=_session_cached_news_key(ticker),
+                        )
+                    except Exception as exc:
+                        st.error(f"สร้าง Context ไม่สำเร็จ: {type(exc).__name__}: {exc}")
+                    if local_context:
+                        _set_ai_progress(
+                            local_progress, 25,
+                            "ตรวจสอบ/เปิดเซิร์ฟเวอร์ Local AI",
+                            start_ts=start_ts,
+                        )
+                        if _prepare_local_lm(base_url, local_model, local_progress,
+                                             start_ts=start_ts):
+                            _set_ai_progress(
+                                local_progress, 45,
+                                "โหลดโมเดลเข้าหน่วยความจำ",
+                                start_ts=start_ts,
+                            )
+                            _run_multiphase_result(
+                                "local_ai", "Local AI", local_model,
+                                lambda phase_prompt, meta: stream_local_ai_analysis_phase(
+                                    local_context, base_url=base_url,
+                                    model_name=local_model, prompt=phase_prompt,
+                                    expected_sections=tuple(meta.get("sections") or ()),
+                                ),
+                                local_progress, 45, 95, local_context,
+                                start_ts=start_ts,
+                            )
+                finally:
+                    total_sec = time.perf_counter() - start_ts
+                    unload_local_models(base_url)
+                    _store_ai_duration(ticker, "local_ai", "main", total_sec)
+                    _set_ai_progress(
+                        local_progress, 100,
+                        start_ts=start_ts, total_seconds=total_sec,
+                        ram_note="คืนหน่วยความจำ RAM เรียบร้อยแล้ว",
+                    )
+            elif workspace.get("local_ai"):
+                _render_ai_result_card(workspace["local_ai"])
+            else:
+                st.info("พร้อมสำหรับ Local AI — กดปุ่มวิเคราะห์ด้วย Local AI")
+            if unload_local_clicked:
+                unload_result = unload_local_models(base_url)
+                if unload_result.get("unloaded_all"):
+                    st.success(
+                        "คืน RAM แล้ว — lms unload --all ถูกเรียกและ unload โมเดลทั้งหมดแล้ว"
+                    )
+                else:
+                    st.info("คืน RAM แล้ว (ไม่มีโมเดลที่โหลดอยู่ หรือ lms ไม่พร้อมใช้งาน)")
+
+            st.markdown("#### Follow-up Q&A — Local AI")
+            local_followup_question = st.text_input(
+                "ถามคำถามเจาะลึกเพิ่มเติมกับ Local AI...",
+                placeholder="ถามคำถามเจาะลึกเพิ่มเติมกับ Local AI...",
+                key=f"ai_followup_local_{ticker}",
+            )
+            local_followup_clicked = st.button(
+                "ส่งคำถาม Follow-up (Local AI)",
+                key=f"followup_submit_local_{ticker}",
+            )
+            if local_followup_clicked:
+                _process_followup(
+                    "local_ai", "Local AI", local_followup_question,
+                    local_progress, is_local=True,
+                    local_base_url=base_url, local_model_name=local_model,
+                )
+    with _deepseek_tab:
+        with st.expander("⚙️ ตั้งค่า DeepSeek API", expanded=False):
+            if is_read_only():
+                deepseek_key = ""
+                st.caption(
+                    "Read-Only mode: ใช้ DEEPSEEK_API_KEY จาก environment/Secrets "
+                    "(ไม่บันทึก key ลง .env)"
                 )
             else:
-                st.info("คืน RAM แล้ว (ไม่มีโมเดลที่โหลดอยู่ หรือ lms ไม่พร้อมใช้งาน)")
-
-        st.markdown("#### Follow-up Q&A — Local AI")
-        local_followup_question = st.text_input(
-            "ถามคำถามเจาะลึกเพิ่มเติมกับ Local AI...",
-            placeholder="ถามคำถามเจาะลึกเพิ่มเติมกับ Local AI...",
-            key=f"ai_followup_local_{ticker}",
-        )
-        local_followup_clicked = st.button(
-            "ส่งคำถาม Follow-up (Local AI)",
-            key=f"followup_submit_local_{ticker}",
-        )
-        if local_followup_clicked:
-            _process_followup(
-                "local_ai", "Local AI", local_followup_question,
-                local_progress, is_local=True,
-                local_base_url=base_url, local_model_name=local_model,
-            )
-
-    with ai_tabs[1]:
-        with st.expander("⚙️ ตั้งค่า DeepSeek API", expanded=False):
-            key_value = _env_value("DEEPSEEK_API_KEY")
-            deepseek_key = st.text_input(
-                "DeepSeek API Key", value=key_value, type="password",
-                key=f"deepseek_key_{ticker}",
-            )
-            if st.button("บันทึก API Key ลง .env", key=f"save_deepseek_key_{ticker}",
-                         width="stretch"):
-                if deepseek_key.strip():
-                    _save_env_value("DEEPSEEK_API_KEY", deepseek_key.strip())
-                    st.success("บันทึก DEEPSEEK_API_KEY ลง .env แล้ว")
+                key_value = _env_value("DEEPSEEK_API_KEY")
+                deepseek_key = st.text_input(
+                    "DeepSeek API Key", value=key_value, type="password",
+                    key=f"deepseek_key_{ticker}",
+                )
+                if st.button("บันทึก API Key ลง .env", key=f"save_deepseek_key_{ticker}",
+                             width="stretch"):
+                    if deepseek_key.strip():
+                        _save_env_value("DEEPSEEK_API_KEY", deepseek_key.strip())
+                        st.success("บันทึก DEEPSEEK_API_KEY ลง .env แล้ว")
             deepseek_model = st.selectbox(
                 "DeepSeek Model", list(DEEPSEEK_MODELS),
                 index=0, key=f"deepseek_model_{ticker}",
@@ -14027,6 +14070,8 @@ def move_pdf_section_order(order, page_id: str, direction: int,
 
 
 def render_export_pdf_tab(ticker: str) -> None:
+    if is_read_only():
+        return
     st.subheader("📄 Export PDF")
     orientation_label = st.radio(
         "รูปแบบหน้ากระดาษ",
@@ -14238,15 +14283,19 @@ def render_stock_analysis() -> None:
     else:
         st.session_state.pop("ui_ticker", None)
 
-    new_ticker = top_columns[1].text_input("หรือพิมพ์ Ticker ใหม่ (เช่น AAPL)", value="").strip().upper()
-    add_clicked = top_columns[2].button("เพิ่ม / โหลด", type="primary", use_container_width=True)
+    if is_read_only():
+        new_ticker = ""
+        add_clicked = False
+    else:
+        new_ticker = top_columns[1].text_input("หรือพิมพ์ Ticker ใหม่ (เช่น AAPL)", value="").strip().upper()
+        add_clicked = top_columns[2].button("เพิ่ม / โหลด", type="primary", use_container_width=True)
 
     if st.session_state.get("ui_message"):
         st.success(st.session_state.pop("ui_message"))
     if st.session_state.get("ui_notice"):
         st.info(st.session_state.pop("ui_notice"))
 
-    if add_clicked:
+    if add_clicked and not is_read_only():
         target = new_ticker or selected
         if not target:
             st.error("กรุณาเลือกหรือพิมพ์ ticker")
@@ -14274,10 +14323,14 @@ def render_stock_analysis() -> None:
 
     if not selected:
         st.info(
-            "กรุณาเลือกหุ้นจากรายการด้านบน หรือพิมพ์ Ticker ใหม่แล้วกด "
+            "โหมด Read-Only: เลือกหุ้นจากรายการด้านบนเพื่อดูข้อมูล "
+            "(ปิดการเพิ่ม/โหลดและเขียน DB)"
+            if is_read_only()
+            else "กรุณาเลือกหุ้นจากรายการด้านบน หรือพิมพ์ Ticker ใหม่แล้วกด "
             "เพิ่ม / โหลด เพื่อเริ่มการวิเคราะห์"
         )
-        render_refresh_sec_button()
+        if not is_read_only():
+            render_refresh_sec_button()
         return
 
     ticker = selected
@@ -14287,13 +14340,15 @@ def render_stock_analysis() -> None:
         st.error("ไม่พบข้อมูลบริษัทใน DB")
         return
 
-    single_refresh_clicked = st.button(
-        "อัปเดตข้อมูลหุ้นนี้ (Refresh SEC)",
-        key=f"single_refresh_sec_{ticker}",
-        help="บังคับดึงและ parse ข้อมูล SEC ใหม่เฉพาะหุ้นที่กำลังดูอยู่",
-        use_container_width=False,
-    )
-    if single_refresh_clicked:
+    single_refresh_clicked = False
+    if not is_read_only():
+        single_refresh_clicked = st.button(
+            "อัปเดตข้อมูลหุ้นนี้ (Refresh SEC)",
+            key=f"single_refresh_sec_{ticker}",
+            help="บังคับดึงและ parse ข้อมูล SEC ใหม่เฉพาะหุ้นที่กำลังดูอยู่",
+            use_container_width=False,
+        )
+    if single_refresh_clicked and not is_read_only():
         with st.status(
             f"กำลัง Refresh SEC เฉพาะ {ticker}...", expanded=True
         ) as status:
@@ -14315,13 +14370,24 @@ def render_stock_analysis() -> None:
         st.session_state["pending_ticker"] = ticker
         st.rerun()
 
-    (tab_overview, tab_financials, tab_revenue, tab_valuation,
-     tab_news, tab_ai, tab_export_pdf) = st.tabs(
-        STOCK_ANALYSIS_TAB_LABELS,
+    _ro_tabs = is_read_only()
+    _tab_labels = (
+        STOCK_ANALYSIS_TAB_LABELS[:-1] if _ro_tabs
+        else STOCK_ANALYSIS_TAB_LABELS
+    )
+    _tabs = st.tabs(
+        _tab_labels,
         default="Overview",
         key=STOCK_ACTIVE_TAB_KEY,
         on_change="rerun",
     )
+    if _ro_tabs:
+        (tab_overview, tab_financials, tab_revenue, tab_valuation,
+         tab_news, tab_ai) = _tabs
+        tab_export_pdf = None
+    else:
+        (tab_overview, tab_financials, tab_revenue, tab_valuation,
+         tab_news, tab_ai, tab_export_pdf) = _tabs
 
     with tab_overview:
         st.markdown(
@@ -14515,9 +14581,10 @@ def render_stock_analysis() -> None:
         render_compact_company_identity(ticker, badges["company_name"], badges["capital_model"])
         render_ai_analysis_tab(ticker)
 
-    with tab_export_pdf:
-        render_compact_company_identity(ticker, badges["company_name"], badges["capital_model"])
-        render_export_pdf_tab(ticker)
+    if tab_export_pdf is not None:
+        with tab_export_pdf:
+            render_compact_company_identity(ticker, badges["company_name"], badges["capital_model"])
+            render_export_pdf_tab(ticker)
 
 
 # ---------------------------------------------------------------------------
@@ -14549,6 +14616,8 @@ def main() -> None:
         "Navigation", nav_options, key="navigation_page"
     )
     st.sidebar.caption("ข้อมูลจาก SEC EDGAR + yfinance + FRED · local SQLite")
+    if is_read_only():
+        st.sidebar.caption("🔒 Read-Only mode — ปิดการเขียน DB/ไฟล์ และ auto refresh")
     if page == "Market Overview":
         render_market_overview()
     elif page == "Stock Analysis":

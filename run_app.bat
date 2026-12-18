@@ -5,9 +5,8 @@ setlocal
 cd /d "%~dp0"
 set "PORT=8501"
 
-REM ใช้ interpreter ที่มี streamlit ติดตั้งอยู่ (Hermes python)
-set "PY=C:\Users\freed\AppData\Local\hermes\tools\python-3.14.9+20261021-win32-x64\python.exe"
-if not exist "%PY%" set "PY=python"
+REM ใช้ interpreter ที่มี streamlit ติดตั้งอยู่ (generic — ไม่ผูก path เครื่องใดเครื่องหนึ่ง)
+where python >nul 2>nul && (set "PY=python") || (set "PY=py")
 
 echo Starting Stock Analysis Platform on http://localhost:%PORT% ...
 start "" "http://localhost:%PORT%"

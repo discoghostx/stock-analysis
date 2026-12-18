@@ -8,7 +8,7 @@ import re
 from bs4 import BeautifulSoup
 from edgar import Company, configure_http, set_identity
 
-DEFAULT_SEC_IDENTITY = "StockAnalysisPlatform rig.ghostx@gmail.com"
+DEFAULT_SEC_IDENTITY = "StockAnalysisPlatform research@stockanalysis.local"
 MAX_NARRATIVE_CHARS = 10_000
 _SENTENCE_BOUNDARY_RE = re.compile(r"(?:[.!?]+[\"')\]]?|\n)\s+")
 _IDENTITY_SET = False

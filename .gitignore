@@ -1,11 +1,16 @@
 data/*.db*
+# track เฉพาะ DB หลักขึ้น GitHub (Private repo) — backup/wal/shm ยัง ignore
+!data/stock_analysis.db
 .env
+.streamlit/secrets.toml
 __pycache__/
 .pytest_cache/
 .venv/
 tmp/
 data/backups/
-data/logos/
+*.log
+data/*.jsonl
+assets/
 
 # runtime cache — เขียนใหม่ทุก ingest (กันปนใน repo)
 data/product_descriptions_cache.json

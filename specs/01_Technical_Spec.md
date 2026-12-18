@@ -821,7 +821,7 @@ dcf_value_adr = (equity_value / shares_outstanding) × adr_ratio   # US: ratio =
 
 ### 9.1 SEC / edgartools
 - Entry point: `edgartools` เท่านั้น (`Company(...).get_financials()` / `get_filings(form=...)`)
-- `SEC_USER_AGENT` ต้องตั้งใน `.env` (รูปแบบ `ชื่อ แอป อีเมล`) — SEC บังคับ; default ใน `src/ingestor.py` คือ `"StockAnalysisPlatform rig.ghostx@gmail.com"` (override ได้ด้วย env)
+- `SEC_USER_AGENT` ต้องตั้งใน `.env` (รูปแบบ `ชื่อ แอป อีเมล`) — SEC บังคับ; default ใน `src/ingestor.py` คือ `"StockAnalysisPlatform research@stockanalysis.local"` (override ได้ด้วย env)
 - Rate limit & resiliency: timeout 90 วินาที (SEC/FX/Market/Macro), sleep 0.15s ระหว่างเอกสาร SEC (≤ 10 req/s), retry ด้วย exponential backoff สูงสุด 3 ครั้งเมื่อเจอ timeout หรือ HTTP 429
 - ฟอร์มที่รับ: US → `10-K`,`10-Q`; ADR → `20-F`,`6-K` (รองรับ `40-F` แบบ optional)
 - โควต้าประวัติ 10 ปี: annual (`10-K`/`20-F`) **10 ฉบับล่าสุด** + quarterly `10-Q` **12 ฉบับล่าสุด**; `6-K` สแกนสูงสุด **48 ฉบับ** เพราะมี monthly report ปน (คัดเฉพาะเอกสารงบการเงิน)
@@ -931,7 +931,7 @@ Fixture ขั้นต่ำ: 1) บริษัท US calendar FY (เช่�
 | 0.2.1 | 2026-12-13 | I-9 ปิด (Owner อนุมัติ): `companies.ticker` → `TEXT NOT NULL PRIMARY KEY`; recreate `data/stock_analysis.db`; `tests/test_db.py` เพิ่ม negative case `companies.ticker NOT NULL` — PASS 6/6 |
 | 0.3.0 | 2026-12-13 | Owner อนุมัติ I-1…I-8 (A ทุกข้อ; I-6 แยก trailing/forward PEG) + Step 3 canonical layer (`src/canonical.py`, `tests/test_canonical.py`) — G1–G6 + I-1/I-3/I-4/I-5/I-7/I-8, 55/55 checks PASS |
 | 0.4.0 | 2026-12-13 | Step 4: ingestion layer (`src/ingestor.py`, `tests/test_ingestor_parity.py`) — 3 pipelines แยก transaction, AVGO/TSM/GFS/JPM persisted, gatekeeper + macro TTL PASS 38/38; เพิ่ม §9.5 และ open item I-10 (`macro_rates.value` NOT NULL vs FEAR_GREED NULL) |
-| 0.5.0 | 2026-12-13 | Step 5: valuation & ranking engine (`src/calc_engine.py`, `tests/test_calc_engine.py`) — P/E, PEG (trailing/forward), DCF per-ADR, Graham revised, MOS, ranking; 39/39 PASS. I-10 APPROVED (คง NOT NULL). SEC UA default `StockAnalysisPlatform rig.ghostx@gmail.com` |
+| 0.5.0 | 2026-12-13 | Step 5: valuation & ranking engine (`src/calc_engine.py`, `tests/test_calc_engine.py`) — P/E, PEG (trailing/forward), DCF per-ADR, Graham revised, MOS, ranking; 39/39 PASS. I-10 APPROVED (คง NOT NULL). SEC UA default `StockAnalysisPlatform research@stockanalysis.local` |
 | 0.6.0 | 2026-12-13 | Step 6: Streamlit UI (`src/app.py`, `tests/test_app_ui.py`) — Market Overview + Stock Analysis, `@st.cache_data` reads, ingestion controls, 3 statement tabs, interactive valuation sliders; 45/45 checks incl. AppTest render |
 | 0.7.0 | 2026-12-13 | 10-year backfill: SEC quota 10 annual + 12 quarterly, FX history ≥ 12 ปี, timeout 90s + retry 3 (timeout/429) + sleep 0.15s ระหว่างเอกสาร; UI เพิ่มมุมมอง Annual/Quarterly + `st.status` ระหว่าง ingest |
 | 0.8.0 | 2026-12-13 | v0.8.0: งบแนวตั้ง Annual + Quarterly พร้อมตัวกรอง 1/5/10 ปี/ทั้งหมด; หัวคอลัมน์ระบุวันที่ + เอกสาร (6-K*); แก้หน่วย Diluted EPS + format 2 ตำแหน่ง; ข้อความอ้างอิงใต้ Valuation; 6-K HTML reader (SEC tables + equation validation) สำหรับ TSM/GFS |

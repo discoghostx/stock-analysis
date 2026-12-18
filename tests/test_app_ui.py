@@ -3935,7 +3935,7 @@ def main() -> int:
               and "Refresh Yahoo" not in app_source_refresh
               and "Refresh Market" not in app_source_refresh
               and "def refresh_all_tickers" in app_source_refresh
-              and "if add_clicked:" in app_source_refresh
+              and "if add_clicked" in app_source_refresh
               and "อัปเดตข้อมูลหุ้นนี้ (Refresh SEC)" in app_source_refresh,
               "refresh button wiring")
         render_refresh_source = app_source_refresh[
@@ -4297,8 +4297,9 @@ def main() -> int:
               < ai_render_source.index("with st.expander(\"ดู Context ที่ส่งให้ AI")
               < ai_render_source.index(
                   'ai_tabs = st.tabs(["🖥️ Local AI", "☁️ DeepSeek API"])')
-              and ai_render_source.index("with ai_tabs[0]:")
-              < ai_render_source.index("with ai_tabs[1]:")
+              and ai_render_source.index("if _local_tab is not None:")
+              < ai_render_source.index("with _local_tab:")
+              < ai_render_source.index("with _deepseek_tab:")
               and "run_both" not in ai_render_source
               and "Quick Prompts" not in ai_render_source
               and "Follow-up Q&A — Local AI" in ai_render_source
@@ -7545,6 +7546,84 @@ def main() -> int:
               str(_clean_exc[:2]))
     except ImportError:
         check("R5.8: AppTest สลับธีม Clean Daylight", False, "AppTest import ไม่ได้")
+
+    # ------------------------------------------------- R6.0 Read-Only mode (STOCK_APP_READ_ONLY=1)
+    _ro_skip_vars = (
+        "STOCK_APP_SKIP_MACRO_REFRESH", "STOCK_APP_SKIP_YAHOO_PORTFOLIO_REFRESH",
+        "STOCK_APP_SKIP_YAHOO_SNAPSHOT", "STOCK_APP_SKIP_ADR_SYNC",
+        "STOCK_APP_SKIP_MARKET_TICKER_STRIP", "STOCK_APP_SKIP_MARKET_HEATMAP",
+        "STOCK_APP_SKIP_NEWS", "STOCK_APP_SKIP_PRICE_HISTORY",
+    )
+    _ro_saved_env = {
+        k: os.environ.get(k) for k in _ro_skip_vars + ("STOCK_APP_READ_ONLY",)
+    }
+    try:
+        for _k in _ro_skip_vars:
+            os.environ.pop(_k, None)
+        os.environ["STOCK_APP_READ_ONLY"] = "1"
+        check("R6.0: STOCK_APP_READ_ONLY=1 → skip ทั้ง 8 ตัวเป็น True อัตโนมัติ (ไม่ mutate env)",
+              app.is_read_only() is True
+              and all(app.skip_enabled(k) is True for k in _ro_skip_vars)
+              and all(os.environ.get(k) is None for k in _ro_skip_vars),
+              str({k: os.environ.get(k) for k in _ro_skip_vars}))
+        os.environ.pop("STOCK_APP_READ_ONLY", None)
+        os.environ["STOCK_APP_SKIP_NEWS"] = "1"
+        check("R6.0: ไม่ตั้ง READ_ONLY → skip รายตัวทำงานเหมือนเดิม",
+              app.is_read_only() is False
+              and app.skip_enabled("STOCK_APP_SKIP_NEWS") is True
+              and app.skip_enabled("STOCK_APP_SKIP_MACRO_REFRESH") is False)
+        os.environ.pop("STOCK_APP_SKIP_NEWS", None)
+        os.environ["STOCK_APP_READ_ONLY"] = "1"
+
+        # Handler guards: direct calls must not write DB / .env in read-only mode
+        app._save_env_value("STOCK_APP_RO_TEST_KEY", "x")
+        _ro_stats, _ro_market = app.ingest_ticker("AAPL", force_refresh=True)
+        check("R6.0: RO กัน handler เขียน — ingest_ticker คืน READ_ONLY, snapshot persist False, ไม่เขียน .env",
+              str(_ro_stats.get("gate")) == "READ_ONLY"
+              and bool(_ro_stats.get("errors"))
+              and app._persist_yahoo_snapshot_to_market_daily("AAPL", {"price": 1.0}) is False
+              and not (ROOT / ".env").exists(),
+              str(_ro_stats)[:140])
+
+        try:
+            from streamlit.testing.v1 import AppTest as _RoAppTest
+            _ro_at = _RoAppTest.from_file(str(ROOT / "src" / "app.py"),
+                                          default_timeout=150)
+            _ro_at.run()
+            _ro_exc_overview = [str(e.value)[:160] for e in _ro_at.exception]
+            _ro_caption_texts = [
+                str(c.value) for c in list(_ro_at.caption) + list(_ro_at.sidebar.caption)
+            ]
+            check("R6.0: Read-Only → Market Overview รันผ่าน 0 exceptions + sidebar caption",
+                  not _ro_exc_overview
+                  and any("Read-Only mode" in t for t in _ro_caption_texts),
+                  str(_ro_exc_overview[:2]))
+            _ro_at.sidebar.radio[0].set_value("Stock Analysis").run()
+            _ro_at.selectbox[0].set_value("AAPL").run()
+            _ro_exc_stock = [str(e.value)[:160] for e in _ro_at.exception]
+            _ro_tab_labels = [str(t.label) for t in _ro_at.tabs]
+            _ro_button_text = "\n".join(str(b.label) for b in _ro_at.button)
+            check("R6.0: RO Stock Analysis (AAPL) 0 exceptions — ซ่อน Export PDF + Local AI tabs",
+                  not _ro_exc_stock
+                  and "Overview" in _ro_tab_labels
+                  and "📄 Export PDF" not in _ro_tab_labels
+                  and "🖥️ Local AI" not in _ro_tab_labels
+                  and any("DeepSeek" in lbl for lbl in _ro_tab_labels),
+                  str(_ro_exc_stock[:2]) + " | " + str(_ro_tab_labels))
+            check("R6.0: RO ซ่อนปุ่มเขียน DB/ไฟล์ (เพิ่ม/โหลด, Refresh SEC, รีเฟรชข่าว, Local AI, บันทึก key, PDF)",
+                  all(word not in _ro_button_text for word in (
+                      "เพิ่ม / โหลด", "Refresh SEC", "รีเฟรชข่าว",
+                      "Local AI", "บันทึก API Key ลง .env", "PDF",
+                  )),
+                  _ro_button_text[:200])
+        except ImportError:
+            check("R6.0: AppTest Read-Only", False, "AppTest import ไม่ได้")
+    finally:
+        for _k, _v in _ro_saved_env.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
 
     print("\n=== RESULT ===")
     if failures:
