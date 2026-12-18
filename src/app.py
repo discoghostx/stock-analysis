@@ -8,6 +8,16 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+# Streamlit Cloud runs src/app.py with only .../src on sys.path; put the repo
+# root first so `from src.* import ...` (calc_engine, database, ...) resolves
+# before any project import executes.
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 import base64
 import html
 import io
@@ -17,11 +27,9 @@ import os
 from decimal import Decimal, ROUND_HALF_UP
 import re
 import sqlite3
-import sys
 import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -32,11 +40,9 @@ import yfinance as yf
 from PIL import Image
 from plotly.subplots import make_subplots
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(_REPO_ROOT)
 LOGO_DIR = PROJECT_ROOT / "data" / "logos"
 PRODUCT_ASSET_DIR = PROJECT_ROOT / "assets" / "products"
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.calc_engine import (
     BDC_CAPITAL_MODEL_LABEL,
