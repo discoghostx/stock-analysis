@@ -866,13 +866,17 @@ def main() -> int:
           < ui_source.index("render_supplemental_non_gaap(ticker, view=\"quarterly\""),
           str(supplemental_avgo["table"].shape))
     period_header_html = app._period_section_header_html("งบรายไตรมาส (Quarterly)")
-    check("Prominent period section header helper: 1.4rem bold white + left accent card",
+    check("Prominent period section header helper: 1.4rem bold + left accent card (R5.8 theme vars)",
           "งบรายไตรมาส (Quarterly)" in period_header_html
           and "font-size:1.4rem" in period_header_html
           and "font-weight:800" in period_header_html
-          and "color:#FFFFFF" in period_header_html
-          and "border-left:5px solid #38BDF8" in period_header_html
-          and "rgba(15,23,42,0.96)" in period_header_html,
+          and any(form in period_header_html for form in (
+              "var(--fin-period-text)", "#FFFFFF"))
+          and any(form in period_header_html for form in (
+              "border-left:5px solid var(--fin-accent)",
+              "border-left:5px solid #38BDF8"))
+          and any(form in period_header_html for form in (
+              "var(--fin-period-from)", "rgba(15,23,42,0.96)")),
           period_header_html)
     check("_range_control: prominent header, right-aligned dropdown, quarterly divider",
           "def _period_section_header_html(" in ui_source
@@ -3713,13 +3717,18 @@ def main() -> int:
                   "Brent Crude Oil", "Gold", "Silver", "Copper",
                   "Natural Gas", "Platinum"))
               and "aaa-yield-card" not in _market_overview_md
-              and all(color in _market_overview_md for color in (
-                  "#4da6ff", "#00c805", "#ff3b30", "#161a1e", "#0e1117")),
+              and (all(tok in _market_overview_md for tok in (
+                  "--fin-ticker-name", "--fin-ticker-up", "--fin-ticker-down",
+                  "--fin-ticker-card", "--fin-bg"))
+                  or all(color in _market_overview_md for color in (
+                      "#4da6ff", "#00c805", "#ff3b30", "#161a1e", "#0e1117"))),
               str((len(at.metric), _market_overview_md[:160],
                    _market_overview_md.count("<svg"),
                    _market_overview_md.count('class="market-ticker-card"'))))
         check("Market Overview: unified strip + Sentiment Gauges + Heatmap order",
-              len(at.selectbox) == 0 and len(at.multiselect) == 0
+              [s.label for s in at.selectbox] == ["Theme"]
+              and at.selectbox[0].value == app.DEFAULT_THEME
+              and len(at.multiselect) == 0
               and "AAA Corporate Yield" in _market_overview_md
               and "aaa-yield-card" not in _market_overview_md
               and any("Market Sentiment Gauges" == str(getattr(item, "value", ""))
@@ -3818,7 +3827,7 @@ def main() -> int:
                   str(getattr(item, "value", "")) for item in at.subheader)
               and "stock-ranking-table" not in _empty_markdown_text
               and "?ticker=" not in _empty_markdown_text
-              and len(at.selectbox) == 1
+              and [s.label for s in at.selectbox] == ["Ticker ใน DB", "Theme"]
               and any("กรุณาเลือกหุ้นจากรายการด้านบน" in str(item.value)
                       for item in at.info),
               str(([getattr(item, "value", "") for item in at.subheader],
@@ -5025,9 +5034,10 @@ def main() -> int:
               and "มูลค่าต่ำกว่าตลาด" in app.format_graham_comparison(80.0, 100.0)
               and "ตลาดแพงกว่า" in app.format_graham_comparison(80.0, 100.0),
               app.format_graham_comparison(120.0, 100.0))
-        check("Valuation: matrix dark green CSS",
-              "color: #0f172a" in app_source
-              and "font-weight: 600" in app_source)
+        check("Valuation: matrix highlight = fin-val-pos class + theme token (R5.8)",
+              '"fin-val-pos"' in app_source
+              and "td.fin-val-pos { color: var(--fin-pos-text); }" in app_source
+              and "#dcfce7" not in app_source)
         zone_markers = {
             "overview": next((index for index, value in enumerate(markdown_after_valuation)
                               if "Valuation Multiples & Quality Ratios" in value), None),
@@ -6395,8 +6405,10 @@ def main() -> int:
           and market_strip_html.count("linearGradient id=") >= 58
           and 'stroke-dasharray="2 3"' in market_strip_html
           and market_strip_html.count("<circle") == 29
-          and 'stroke="#00c805"' in market_strip_html
-          and 'stroke="#ff3b30"' in market_strip_html
+          and any(form in market_strip_html for form in (
+              'stroke="#00c805"', 'stroke="var(--fin-ticker-up)"'))
+          and any(form in market_strip_html for form in (
+              'stroke="#ff3b30"', 'stroke="var(--fin-ticker-down)"'))
           and "repeat(auto-fit, minmax(185px, 1fr))" in market_strip_html
           and market_strip_html.count("class=\"market-group-section\"") == 4
           and market_strip_html.index("US Markets")
@@ -6406,8 +6418,9 @@ def main() -> int:
           and "AAA Corporate Yield" in market_strip_html
           and "6.00%" in market_strip_html
           and "selectbox" not in market_strip_html
-          and all(color in market_strip_html for color in (
-              "#4da6ff", "#00c805", "#ff3b30", "#161a1e", "#0e1117", "#ffffff")),
+          and all(tok in market_strip_html for tok in (
+              "--fin-ticker-name", "--fin-ticker-up", "--fin-ticker-down",
+              "--fin-ticker-card", "--fin-bg", "--fin-ticker-text")),
           str((len(app.MARKET_TICKER_SPECS),
                market_strip_html.count('class="market-ticker-card"'),
                market_strip_html.count("<svg"),
@@ -6443,7 +6456,8 @@ def main() -> int:
           "4.3300" in ten_year_html
           and "+0.1300 +3.10%" in ten_year_html
           and 'market-ticker-delta down">-3.00 -3.00%' in down_html
-          and 'fill="#ff3b30"' in down_html,
+          and any(form in down_html for form in (
+              'fill="#ff3b30"', 'fill="var(--fin-ticker-down)"')),
           str((ten_year_html[:400], down_html[:400])))
     fx_item = {
         "name": "EUR/USD", "symbol": "EURUSD=X",
@@ -7475,6 +7489,62 @@ def main() -> int:
               "render_product_descriptions(ticker)" in upg_bank_src
               and "render_dimension_description_block(" not in upg_bank_src,
               upg_bank_src[:500])
+
+    # ------------------------------------------------- R5.8 Theme Switcher (src/themes.py)
+    import src.themes as themes_mod  # noqa: E402
+
+    _theme_key_sets = {name: set(tokens) for name, tokens in themes_mod.THEMES.items()}
+    _base_keys = _theme_key_sets[themes_mod.DEFAULT_THEME]
+    check("R5.8: THEMES ทุกธีมมี key ตรงกันครบ 100% + ค่าทุก key เป็นสตริงไม่ว่าง",
+          len(_theme_key_sets) == 3
+          and themes_mod.DEFAULT_THEME == "Global Dark"
+          and all(keys == _base_keys for keys in _theme_key_sets.values())
+          and all(isinstance(v, str) and v.strip()
+                  for tokens in themes_mod.THEMES.values()
+                  for v in tokens.values()),
+          str({n: len(k) for n, k in _theme_key_sets.items()}))
+    check("R5.8: Global Dark = baseline R5.7 (css_vars + plot_theme)",
+          "--fin-bg: #0e1117" in app.css_vars("Global Dark")
+          and "--fin-panel: #141923" in app.css_vars("Global Dark")
+          and "--fin-accent: #38bdf8" in app.css_vars("Global Dark")
+          and app.plot_theme("Global Dark")["macro-up"] == "#26A69A"
+          and app.plot_theme("Global Dark")["pos"] == "#22c55e"
+          and app.plot_theme("Global Dark")["panel"] == "#141923",
+          app.css_vars("Global Dark")[:120])
+    check("R5.8: Clean Daylight / Warm Terminal มี token ต่างจาก Global Dark",
+          "--fin-bg: #f4f6fa" in app.css_vars("Clean Daylight")
+          and "--fin-bg: #14100c" in app.css_vars("Warm Terminal")
+          and set(app.plot_theme("Clean Daylight")) == _base_keys
+          and set(app.plot_theme("Warm Terminal")) == _base_keys
+          and app.plot_theme("Clean Daylight")["bg"] != app.plot_theme("Global Dark")["bg"])
+    _r58_app_src = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
+    check("R5.8: re-export palettes ชื่อเดิมครบ + SEGMENT_BAR_PALETTE anchor คงอยู่",
+          len(app.STATEMENT_CHART_COLORS) == 18
+          and len(app.FEAR_GREED_ZONES) == 5
+          and len(app.VIX_ZONES) == 5
+          and len(app.SEGMENT_BAR_PALETTE) == 12
+          and "SEGMENT_BAR_PALETTE = (" in _r58_app_src
+          and "from src.themes import" in _r58_app_src,
+          str((len(app.STATEMENT_CHART_COLORS), len(app.SEGMENT_BAR_PALETTE))))
+    check("R5.8: st.plotly_chart ครบ 18/18 จุดส่ง theme=None",
+          _r58_app_src.count("st.plotly_chart(") == 18
+          and _r58_app_src.count("theme=None") >= 18,
+          str((_r58_app_src.count("st.plotly_chart("), _r58_app_src.count("theme=None"))))
+    try:
+        from streamlit.testing.v1 import AppTest as _ThemeAppTest
+        _theme_at = _ThemeAppTest.from_file(str(ROOT / "src" / "app.py"),
+                                            default_timeout=120)
+        _theme_at.run()
+        _theme_at.sidebar.selectbox[0].set_value("Clean Daylight").run()
+        _clean_exc = [str(e.value)[:160] for e in _theme_at.exception]
+        _clean_md = " ".join(str(m.value) for m in _theme_at.markdown)
+        check("R5.8: สลับธีมเป็น Clean Daylight ใน Sidebar → AppTest รันผ่านไม่ error",
+              not _clean_exc
+              and _theme_at.sidebar.selectbox[0].value == "Clean Daylight"
+              and "--fin-bg: #f4f6fa" in _clean_md,
+              str(_clean_exc[:2]))
+    except ImportError:
+        check("R5.8: AppTest สลับธีม Clean Daylight", False, "AppTest import ไม่ได้")
 
     print("\n=== RESULT ===")
     if failures:

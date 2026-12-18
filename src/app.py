@@ -158,6 +158,31 @@ from src.news_fetcher import (  # noqa: E402
     merge_external_news,
     clean_external_snippet,
 )
+from src.themes import (  # noqa: E402
+    DEFAULT_THEME,
+    FEAR_GREED_ZONES,
+    PLOT_TEMPLATES,
+    STATEMENT_CHART_COLORS,
+    THEMES,
+    VIX_ZONES,
+    css_vars,
+    plot_theme,
+)
+
+
+def _theme_name() -> str:
+    """R5.8: active sidebar theme (falls back to DEFAULT_THEME outside a run)."""
+    try:
+        name = st.session_state.get("theme", DEFAULT_THEME)
+    except Exception:
+        name = DEFAULT_THEME
+    return name if name in THEMES else DEFAULT_THEME
+
+
+def _pt(theme: str | None = None) -> dict[str, str]:
+    """R5.8: Plotly/SVG color tokens for the active (or given) theme."""
+    return plot_theme(theme or _theme_name())
+
 
 FINANCIAL_MODELS = {"bank", "insurance", "reit"}
 
@@ -184,20 +209,8 @@ MACRO_HISTORY_CARDS = tuple(
     card for card in MACRO_CARDS if card[0] in MACRO_HISTORY_CODES
 )
 
-FEAR_GREED_ZONES = (
-    (0, 25, "Extreme Fear", "#EF5350"),
-    (25, 45, "Fear", "#FFA726"),
-    (45, 56, "Neutral", "#FDD835"),
-    (56, 75, "Greed", "#66BB6A"),
-    (75, 100, "Extreme Greed", "#26A69A"),
-)
-VIX_ZONES = (
-    (0, 15, "Low Vol", "#26A69A"),
-    (15, 20, "Normal", "#66BB6A"),
-    (20, 30, "Elevated", "#FDD835"),
-    (30, 40, "High Fear", "#FFA726"),
-    (40, 50, "Panic", "#EF5350"),
-)
+# R5.8: FEAR_GREED_ZONES / VIX_ZONES (palettes) now live in src/themes.py and
+# are re-exported above to keep the historical names on `src.app`.
 
 
 def fear_greed_rating(value: float | None) -> str:
@@ -3725,6 +3738,7 @@ def build_macro_candlestick_figure(history: pd.DataFrame, code: str,
                                    ema_periods: list[int], days: int):
     if history is None or history.empty:
         return None
+    _t = _pt()
     full = history.copy()
     full["date"] = pd.to_datetime(full["date"])
     full = full.sort_values("date")
@@ -3745,10 +3759,10 @@ def build_macro_candlestick_figure(history: pd.DataFrame, code: str,
             high=frame["high"],
             low=frame["low"],
             close=frame["close"],
-            increasing_line_color="#26A69A",
-            increasing_fillcolor="#26A69A",
-            decreasing_line_color="#EF5350",
-            decreasing_fillcolor="#EF5350",
+            increasing_line_color=_t["macro-up"],
+            increasing_fillcolor=_t["macro-up"],
+            decreasing_line_color=_t["macro-down"],
+            decreasing_fillcolor=_t["macro-down"],
             name=code,
             hovertemplate=(
                 "<b>%{x|%d %b %Y}</b><br>"
@@ -3758,7 +3772,7 @@ def build_macro_candlestick_figure(history: pd.DataFrame, code: str,
         )
     )
 
-    ema_colors = {20: "#38BDF8", 50: "#FBBF24", 200: "#A78BFA"}
+    ema_colors = {20: _t["macro-ema20"], 50: _t["macro-ema50"], 200: _t["macro-ema200"]}
     for period in ema_periods:
         ema = ema_series[int(period)].reindex(frame.index)
         fig.add_trace(
@@ -3767,7 +3781,7 @@ def build_macro_candlestick_figure(history: pd.DataFrame, code: str,
                 y=ema,
                 mode="lines",
                 name=f"EMA {period}",
-                line={"color": ema_colors.get(int(period), "#94A3B8"), "width": 1.4},
+                line={"color": ema_colors.get(int(period), _t["macro-ema-fallback"]), "width": 1.4},
                 hovertemplate="%{x|%d %b %Y}<br><b>%{y:,.2f}</b><extra></extra>",
             )
         )
@@ -3781,10 +3795,12 @@ def build_macro_candlestick_figure(history: pd.DataFrame, code: str,
         showlegend=True,
         legend={"orientation": "h", "y": 1.02, "x": 0, "font": {"size": 10}},
         hovermode="x",
+        font={"family": '"IBM Plex Sans Thai", "Inter", sans-serif',
+              "color": _t["text"]},
         hoverlabel={
-            "bgcolor": "#161B22",
-            "bordercolor": "#30363D",
-            "font": {"color": "#E6EDF3"},
+            "bgcolor": _t["hover-deep"],
+            "bordercolor": _t["hover-deep-border"],
+            "font": {"color": _t["text"]},
         },
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
@@ -3793,7 +3809,7 @@ def build_macro_candlestick_figure(history: pd.DataFrame, code: str,
     fig.update_xaxes(showgrid=False, tickformat="%b %d")
     fig.update_yaxes(
         showgrid=True,
-        gridcolor="rgba(255,255,255,0.08)",
+        gridcolor=_t["macro-grid"],
         zeroline=False,
         range=[low - padding, high + padding],
     )
@@ -3805,6 +3821,7 @@ def build_macro_candlestick_figure(history: pd.DataFrame, code: str,
 def build_sentiment_gauge(value: float, title: str, zones, max_value: float):
     value = float(value)
     clamped = min(max(value, 0.0), max_value)
+    _t = _pt()
     steps = [
         {"range": [start, end], "color": color}
         for start, end, _label, color in zones
@@ -3813,12 +3830,12 @@ def build_sentiment_gauge(value: float, title: str, zones, max_value: float):
         go.Indicator(
             mode="gauge+number",
             value=value,
-            number={"valueformat": ",.2f", "font": {"size": 24, "color": "#E6EDF3"}},
-            title={"text": title, "font": {"size": 12, "color": "#E6EDF3"}},
+            number={"valueformat": ",.2f", "font": {"size": 24, "color": _t["text"]}},
+            title={"text": title, "font": {"size": 12, "color": _t["text"]}},
             gauge={
-                "axis": {"range": [0, max_value], "tickcolor": "#8B949E",
+                "axis": {"range": [0, max_value], "tickcolor": _t["muted"],
                          "tickwidth": 1,
-                         "tickfont": {"color": "#8B949E", "size": 10}},
+                         "tickfont": {"color": _t["muted"], "size": 10}},
                 "bar": {"color": "rgba(0,0,0,0)", "thickness": 0.01},
                 "bgcolor": "rgba(0,0,0,0)",
                 "borderwidth": 0,
@@ -3836,13 +3853,13 @@ def build_sentiment_gauge(value: float, title: str, zones, max_value: float):
     fig.add_shape(
         type="line", xref="paper", yref="paper",
         x0=center_x, y0=center_y, x1=needle_x, y1=needle_y,
-        line={"color": "#E6EDF3", "width": 4}, layer="above",
+        line={"color": _t["text"], "width": 4}, layer="above",
     )
     fig.add_shape(
         type="circle", xref="paper", yref="paper",
         x0=center_x - 0.018, y0=center_y - 0.018,
         x1=center_x + 0.018, y1=center_y + 0.018,
-        fillcolor="#E6EDF3", line={"color": "#E6EDF3"}, layer="above",
+        fillcolor=_t["text"], line={"color": _t["text"]}, layer="above",
     )
 
     for start, end, label, _color in zones:
@@ -3853,7 +3870,7 @@ def build_sentiment_gauge(value: float, title: str, zones, max_value: float):
             y=center_y + 0.42 * math.sin(label_theta),
             xref="paper", yref="paper",
             text=label, showarrow=False,
-            font={"size": 10, "color": "#E6EDF3"},
+            font={"size": 10, "color": _t["text"]},
             align="center",
         )
 
@@ -3883,7 +3900,8 @@ def render_sentiment_gauges(latest: dict[str, dict]) -> None:
                 continue
             figure = build_sentiment_gauge(value, title, zones, max_value)
             st.plotly_chart(
-                figure, use_container_width=True, config={"displayModeBar": False}
+                figure, use_container_width=True, theme=None,
+                config={"displayModeBar": False}
             )
             st.markdown(f"**ระดับปัจจุบัน: {rating_fn(value)}**")
 
@@ -3949,7 +3967,8 @@ def render_macro_history() -> None:
                 st.caption("N/A — ไม่มีข้อมูลในช่วงเวลาที่เลือก")
                 continue
             st.plotly_chart(
-                figure, use_container_width=True, config={"displayModeBar": False}
+                figure, use_container_width=True, theme=None,
+                config={"displayModeBar": False}
             )
 
 
@@ -4335,6 +4354,7 @@ def _market_ticker_decimals(symbol: str, name: str = "") -> int:
 
 def _build_market_sparkline_svg(item: dict, index: int,
                                 width: int = 132, height: int = 48) -> str:
+    _t = _pt()
     item_name = str(item.get("name") or "")
     symbol = str(item.get("symbol") or "")
     series = [
@@ -4349,8 +4369,8 @@ def _build_market_sparkline_svg(item: dict, index: int,
     clip_below = f"{uid}-clip-below"
     grad_above = f"{uid}-grad-above"
     grad_below = f"{uid}-grad-below"
-    up_color = MARKET_TICKER_COLORS["up"]
-    down_color = MARKET_TICKER_COLORS["down"]
+    up_color = _t["ticker-up"]
+    down_color = _t["ticker-down"]
     baseline_value = previous_close if previous_close is not None else latest
     baseline_y = height / 2.0
     line_paths = ""
@@ -4409,15 +4429,15 @@ def _build_market_sparkline_svg(item: dict, index: int,
         if latest is not None and baseline_value is not None:
             dot_color = up_color if latest >= baseline_value else down_color
         else:
-            dot_color = "#8b949e"
+            dot_color = _t["muted"]
         dot = (
             f'<circle cx="{end_x:.2f}" cy="{end_y:.2f}" r="2.7" '
-            f'fill="{dot_color}" stroke="{MARKET_TICKER_COLORS["card"]}" '
+            f'fill="{dot_color}" stroke="{_t["ticker-card"]}" '
             'stroke-width="0.8"/>'
         )
     baseline = (
         f'<line x1="4" y1="{baseline_y:.2f}" x2="{width - 4}" y2="{baseline_y:.2f}" '
-        'stroke="#8b949e" stroke-width="1" stroke-dasharray="2 3" '
+        f'stroke="{_t["muted"]}" stroke-width="1" stroke-dasharray="2 3" '
         'stroke-opacity="0.75"/>'
     )
     safe_label = html.escape(f"{item_name} sparkline")
@@ -4558,86 +4578,86 @@ def build_market_ticker_strip_html(data=None) -> str:
             + "".join(cards)
             + '</div></section>'
         )
-    styles = f"""
+    styles = """
     <style>
-    .market-ticker-strip-wrap {{
+    .market-ticker-strip-wrap {
         width: 100%;
         overflow-x: auto;
         padding: 8px;
         border-radius: 12px;
-        background: {MARKET_TICKER_COLORS["bg"]};
-        border: 1px solid rgba(148, 163, 184, 0.16);
-    }}
-    .market-group-section + .market-group-section {{ margin-top: 14px; }}
-    .market-group-header {{
-        color: #e6edf3;
+        background: var(--fin-bg);
+        border: 1px solid var(--fin-border-strip);
+    }
+    .market-group-section + .market-group-section { margin-top: 14px; }
+    .market-group-header {
+        color: var(--fin-text);
         font-size: 0.95rem;
         font-weight: 800;
         letter-spacing: 0.02em;
         padding: 8px 12px;
         margin-bottom: 8px;
         border-radius: 8px;
-        background: {MARKET_TICKER_COLORS["card"]};
-        border: 1px solid rgba(148, 163, 184, 0.18);
-        border-left: 4px solid {MARKET_TICKER_COLORS["name"]};
-    }}
-    .market-ticker-strip {{
+        background: var(--fin-ticker-card);
+        border: 1px solid var(--fin-border-group-head);
+        border-left: 4px solid var(--fin-ticker-name);
+    }
+    .market-ticker-strip {
         display: grid;
         grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
         gap: 10px;
         align-items: stretch;
-    }}
-    .market-ticker-card {{
+    }
+    .market-ticker-card {
         display: flex;
         justify-content: space-between;
         align-items: center;
         gap: 10px;
         min-height: 86px;
         padding: 10px 12px;
-        background: {MARKET_TICKER_COLORS["card"]};
-        border: 1px solid rgba(148, 163, 184, 0.22);
+        background: var(--fin-ticker-card);
+        border: 1px solid var(--fin-border-ticker-card);
         border-radius: 10px;
-        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
-    }}
-    .market-ticker-left {{
+        box-shadow: 0 2px 8px var(--fin-shadow-card);
+    }
+    .market-ticker-left {
         min-width: 0;
         display: flex;
         flex-direction: column;
         gap: 2px;
-    }}
-    .market-ticker-name {{
-        color: {MARKET_TICKER_COLORS["name"]};
+    }
+    .market-ticker-name {
+        color: var(--fin-ticker-name);
         font-size: 0.86rem;
         font-weight: 700;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-    }}
-    .market-ticker-price {{
-        color: #ffffff;
+    }
+    .market-ticker-price {
+        color: var(--fin-ticker-text);
         font-weight: 800;
         font-size: 1.18rem;
         line-height: 1.25;
         white-space: nowrap;
-    }}
-    .market-ticker-delta {{
+    }
+    .market-ticker-delta {
         font-size: 0.82rem;
         font-weight: 700;
         white-space: nowrap;
-    }}
-    .market-ticker-delta.up {{ color: {MARKET_TICKER_COLORS["up"]}; }}
-    .market-ticker-delta.down {{ color: {MARKET_TICKER_COLORS["down"]}; }}
-    .market-ticker-delta.flat {{ color: #8b949e; }}
-    .market-ticker-sparkline {{
+    }
+    .market-ticker-delta.up { color: var(--fin-ticker-up); }
+    .market-ticker-delta.down { color: var(--fin-ticker-down); }
+    .market-ticker-delta.flat { color: var(--fin-muted); }
+    .market-ticker-sparkline {
         flex: 0 0 auto;
         display: flex;
         align-items: center;
         justify-content: flex-end;
-    }}
-    svg.market-sparkline-svg {{
+    }
+    svg.market-sparkline-svg {
         display: block;
         overflow: visible;
-    }}
+    }
     </style>
     """
     return (
@@ -4924,6 +4944,7 @@ def _format_heatmap_market_cap(value: float) -> str:
 
 def build_market_heatmap_figure(rows: list[dict], timeframe: str = "1D"):
     """Build Finviz-style dark Plotly Treemap: Sector -> Industry -> Ticker."""
+    _t = _pt()
     if timeframe not in MARKET_HEATMAP_TIMEFRAMES:
         timeframe = "1D"
     if not rows:
@@ -5009,18 +5030,22 @@ def build_market_heatmap_figure(rows: list[dict], timeframe: str = "1D"):
         textinfo="text",
         texttemplate="%{text}",
         textposition="middle center",
-        textfont=dict(color="#ffffff", size=13),
+        textfont=dict(color=_t["heatmap-text"], size=13),
         marker=dict(
             colors=colors,
-            colorscale=FINVIZ_HEATMAP_SCALE,
+            colorscale=[
+                [0.0, _t["heatmap-down"]],
+                [0.5, _t["heatmap-mid"]],
+                [1.0, _t["heatmap-up"]],
+            ],
             cmin=-5.0,
             cmax=5.0,
-            line=dict(color="#0e1117", width=1),
+            line=dict(color=_t["heatmap-line"], width=1),
             showscale=True,
             colorbar=dict(
                 title="% Change",
-                tickfont=dict(color="#cbd5e1"),
-                title_font=dict(color="#cbd5e1"),
+                tickfont=dict(color=_t["heatmap-label"]),
+                title_font=dict(color=_t["heatmap-label"]),
                 outlinewidth=0,
             ),
         ),
@@ -5035,16 +5060,16 @@ def build_market_heatmap_figure(rows: list[dict], timeframe: str = "1D"):
         ),
         tiling=dict(pad=2),
         branchvalues="total",
-        root_color="#0e1117",
+        root_color=_t["heatmap-root"],
         pathbar=dict(
             visible=True, side="top", thickness=18,
-            textfont=dict(color="#cbd5e1", size=12),
+            textfont=dict(color=_t["heatmap-label"], size=12),
         ),
     ))
     figure.update_layout(
-        paper_bgcolor="#0e1117",
-        plot_bgcolor="#0e1117",
-        font=dict(color="#e6edf3"),
+        paper_bgcolor=_t["bg"],
+        plot_bgcolor=_t["bg"],
+        font=dict(color=_t["text"]),
         margin=dict(t=6, l=4, r=4, b=4),
         height=560,
     )
@@ -5066,7 +5091,8 @@ def render_market_heatmap() -> None:
         st.info("ยังไม่มีข้อมูลหุ้นสำหรับ Heatmap")
         return
     st.plotly_chart(
-        figure, use_container_width=True, config={"displayModeBar": False}
+        figure, use_container_width=True, theme=None,
+        config={"displayModeBar": False}
     )
 
 
@@ -5486,49 +5512,49 @@ def build_stock_ranking_html(rows: list[dict], criterion: str) -> str:
     .stock-ranking-wrap {
         max-height: 560px;
         overflow-y: auto;
-        border: 1px solid rgba(148, 163, 184, 0.25);
+        border: 1px solid var(--fin-border-slate);
         border-radius: 10px;
-        background: rgba(14, 17, 23, 0.92);
+        background: var(--fin-ranking-bg);
     }
     table.stock-ranking-table {
         width: 100%;
         border-collapse: separate;
         border-spacing: 0;
         font-size: 0.88rem;
-        color: #e2e8f0;
+        color: var(--fin-ranking-text);
         background: transparent;
     }
     table.stock-ranking-table thead th {
         position: sticky;
         top: 0;
         z-index: 2;
-        background: #161b22;
-        color: #cbd5e1;
+        background: var(--fin-ranking-head-bg);
+        color: var(--fin-ranking-head-text);
         font-weight: 700;
         text-align: left;
         padding: 9px 10px;
-        border-bottom: 1px solid rgba(148, 163, 184, 0.3);
+        border-bottom: 1px solid var(--fin-border-slate-head);
         white-space: nowrap;
     }
     table.stock-ranking-table tbody td {
         padding: 8px 10px;
-        border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+        border-bottom: 1px solid var(--fin-border-slate-row);
         white-space: nowrap;
         background: transparent;
     }
     table.stock-ranking-table tbody tr:hover td {
-        background: rgba(56, 189, 248, 0.08);
+        background: var(--fin-accent-tint);
     }
     a.ranking-ticker-link {
-        color: #60a5fa;
+        color: var(--fin-accent-link);
         font-weight: 700;
         text-decoration: none;
-        border-bottom: 1px dotted rgba(96, 165, 250, 0.55);
+        border-bottom: 1px dotted var(--fin-accent-link-line);
     }
     a.ranking-ticker-link:hover {
-        color: #bfdbfe;
+        color: var(--fin-accent-soft);
         text-decoration: underline;
-        border-bottom-color: #bfdbfe;
+        border-bottom-color: var(--fin-accent-soft);
     }
     </style>
     """
@@ -5806,17 +5832,17 @@ def _sync_range(source_key: str, prefix: str, state_key: str) -> None:
 
 
 def _period_section_header_html(label: str) -> str:
-    """Prominent primary section header (1.4rem bold white on dark card)."""
+    """Prominent primary section header (1.4rem bold on accent card)."""
     margin_top = "1rem" if "Quarterly" in label else "0.35rem"
     return (
         f'<div style="margin-top:{margin_top};margin-bottom:0.55rem;">'
         '<div style="display:flex;align-items:center;justify-content:space-between;' 
         'gap:0.75rem;padding:0.55rem 0.9rem;'
-        'border-left:5px solid #38BDF8;border-radius:0 10px 10px 0;'
-        'background:linear-gradient(90deg, rgba(15,23,42,0.96) 0%, '
-        'rgba(30,41,59,0.72) 100%);box-shadow:0 2px 10px rgba(0,0,0,0.18);">'
+        'border-left:5px solid var(--fin-accent);border-radius:0 10px 10px 0;'
+        'background:linear-gradient(90deg, var(--fin-period-from) 0%, '
+        'var(--fin-period-to) 100%);box-shadow:0 2px 10px var(--fin-shadow-card);">'
         '<span style="font-size:1.4rem;font-weight:800;line-height:1.25;'
-        'color:#FFFFFF;letter-spacing:-0.01em;white-space:nowrap;">'
+        'color:var(--fin-period-text);letter-spacing:-0.01em;white-space:nowrap;">'
         f'{html.escape(label)}</span>'
         '</div></div>'
     )
@@ -5841,28 +5867,6 @@ def _range_control(label: str, options, default: str, key: str,
         on_change=_sync_range,
         args=(key, prefix, state_key),
     )
-
-
-STATEMENT_CHART_COLORS = {
-    "Revenue": "#38BDF8",
-    "Gross Profit": "#22C55E",
-    "Operating Income": "#F59E0B",
-    "Pretax Income": "#A855F7",
-    "Net Income": "#EF4444",
-    "Gross Margin (%)": "#22C55E",
-    "Operating Margin (%)": "#F59E0B",
-    "Net Margin (%)": "#EF4444",
-    "Total Assets": "#38BDF8",
-    "Total Liabilities": "#F59E0B",
-    "Total Equity": "#22C55E",
-    "Cash & Equivalents": "#A855F7",
-    "Total Debt": "#EF4444",
-    "Operating Cash Flow": "#38BDF8",
-    "Free Cash Flow": "#22C55E",
-    "CapEx": "#F59E0B",
-    "Investing Cash Flow": "#A855F7",
-    "Financing Cash Flow": "#EF4444",
-}
 
 
 def build_statement_chart_figure(
@@ -5936,23 +5940,24 @@ def build_statement_chart_figure(
 
 
 def _style_fin_fig(fig, hover_unified: bool = True):
-    """R5.7: dark plotly template (#0d121a / grid #1c2433) — ใช้กับทุกกราฟ
-    ที่ไม่ใช่ financials (ราคา/segment/revenue/bank/macro)."""
+    """R5.8: theme-token Plotly layout (plot-bg / grid / axis / hover) — ใช้กับ
+    ทุกกราฟที่ไม่ใช่ financials (ราคา/segment/revenue/bank/macro)."""
+    _t = _pt()
     fig.update_layout(
-        template="plotly_dark",
-        paper_bgcolor="#0d121a",
-        plot_bgcolor="#0d121a",
+        template=PLOT_TEMPLATES.get(_theme_name(), "plotly_dark"),
+        paper_bgcolor=_t["plot-bg"],
+        plot_bgcolor=_t["plot-bg"],
         font={"family": '"IBM Plex Sans Thai", "Inter", sans-serif',
-              "color": "#e6edf3"},
-        hoverlabel={"bgcolor": "#141923", "bordercolor": "#3a4659",
-                    "font": {"color": "#e6edf3"}},
+              "color": _t["text"]},
+        hoverlabel={"bgcolor": _t["panel"], "bordercolor": _t["border-strong"],
+                    "font": {"color": _t["text"]}},
     )
     if hover_unified:
         fig.update_layout(hovermode="x unified")
-    fig.update_xaxes(gridcolor="#1c2433", linecolor="#232c3d",
-                     zerolinecolor="#1c2433")
-    fig.update_yaxes(gridcolor="#1c2433", linecolor="#232c3d",
-                     zerolinecolor="#1c2433")
+    fig.update_xaxes(gridcolor=_t["plot-grid"], linecolor=_t["plot-axis"],
+                     zerolinecolor=_t["plot-grid"])
+    fig.update_yaxes(gridcolor=_t["plot-grid"], linecolor=_t["plot-axis"],
+                     zerolinecolor=_t["plot-grid"])
     return fig
 
 
@@ -5965,8 +5970,19 @@ def _draw_chart(frame: pd.DataFrame, chart_type: str,
     figure = build_statement_chart_figure(
         frame, chart_type, colors=colors, height=height
     )
+    _t = _pt()
+    figure.update_layout(
+        template=PLOT_TEMPLATES.get(_theme_name(), "plotly_dark"),
+        paper_bgcolor=_t["bg"],
+        plot_bgcolor=_t["bg"],
+        font={"family": '"IBM Plex Sans Thai", "Inter", sans-serif',
+              "color": _t["text"]},
+        hoverlabel={"bgcolor": _t["panel"], "bordercolor": _t["border-strong"],
+                    "font": {"color": _t["text"]}},
+    )
     st.plotly_chart(
-        figure, use_container_width=True, config={"displayModeBar": False}
+        figure, use_container_width=True, theme=None,
+        config={"displayModeBar": False}
     )
 
 
@@ -6020,12 +6036,13 @@ def render_share_trend(ticker: str) -> None:
     frame = load_share_trend(ticker)
     if frame.empty or "Diluted Shares (Split-Adjusted)" not in frame.columns:
         return
+    _t = _pt()
     st.markdown("**Diluted Shares Trend (Split-Adjusted) vs Share Buybacks**")
     fig = make_subplots(specs=[[{"secondary_y": True}]])
     fig.add_trace(
         go.Bar(
             x=frame.index, y=frame["Share Buybacks (USD Millions)"],
-            name="Share Buybacks (USD M)", marker_color="#FBBF24",
+            name="Share Buybacks (USD M)", marker_color=_t["share-bar"],
         ),
         secondary_y=True,
     )
@@ -6033,20 +6050,24 @@ def render_share_trend(ticker: str) -> None:
         go.Scatter(
             x=frame.index, y=frame["Diluted Shares (Split-Adjusted)"],
             name="Diluted Shares (M, split-adjusted)", mode="lines+markers",
-            line={"color": "#38BDF8", "width": 3},
+            line={"color": _t["share-line"], "width": 3},
         ),
         secondary_y=False,
     )
     fig.update_layout(
         height=300,
         margin={"l": 10, "r": 10, "t": 30, "b": 10},
-        hoverlabel={"bgcolor": "#161B22", "bordercolor": "#30363D",
-                    "font": {"color": "#E6EDF3"}},
+        template=PLOT_TEMPLATES.get(_theme_name(), "plotly_dark"),
+        font={"family": '"IBM Plex Sans Thai", "Inter", sans-serif',
+              "color": _t["text"]},
+        hoverlabel={"bgcolor": _t["hover-deep"], "bordercolor": _t["hover-deep-border"],
+                    "font": {"color": _t["text"]}},
         legend={"orientation": "h", "y": 1.1},
     )
     fig.update_yaxes(title_text="Diluted Shares (M)", secondary_y=False)
     fig.update_yaxes(title_text="Buybacks (USD M)", secondary_y=True)
-    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+    st.plotly_chart(fig, use_container_width=True, theme=None,
+                    config={"displayModeBar": False})
 
 
 def render_payout_section(ticker: str, years: int | None, chart_type: str) -> None:
@@ -6973,23 +6994,19 @@ _FIN_C = {
     "amber": "#f59e0b", "purple": "#a855f7", "red": "#ef4444",
     "pink": "#f472b6", "cyan": "#06b6d4", "slate": "#94a3b8",
 }
-_FIN_PANEL = "#141923"
-_FIN_BORDER = "#2a3342"
-_FIN_TEXT = "#e6edf3"
-_FIN_MUTED = "#8b949e"
-_FIN_POS = "#4ade80"
-_FIN_NEG = "#f87171"
+_FIN_DARK = plot_theme(DEFAULT_THEME)
+_FIN_PANEL = _FIN_DARK["panel"]
+_FIN_BORDER = _FIN_DARK["border"]
+_FIN_TEXT = _FIN_DARK["text"]
+_FIN_MUTED = _FIN_DARK["muted"]
+_FIN_POS = _FIN_DARK["pos-text"]
+_FIN_NEG = _FIN_DARK["neg-text"]
 _FIN_FONT = '"IBM Plex Sans Thai", "Inter", system-ui, -apple-system, sans-serif'
 _FIN_MONO = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
 
 # R5.6: Global Dark Theme — แชร์ทั้งแอป (แม่แบบจาก R5.5 หน้างบการเงิน)
 _GLOBAL_DARK_CSS = """
 <style>
-:root {
-  --fin-bg: #0e1117; --fin-panel: #141923; --fin-surface: #1b2230;
-  --fin-hover: #222b3c; --fin-border: #2a3342; --fin-text: #e6edf3;
-  --fin-muted: #8b949e;
-}
 html, body, .stApp, [class*="css"] {
   font-family: "IBM Plex Sans Thai", "Inter", system-ui, -apple-system,
                BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", sans-serif;
@@ -6998,40 +7015,40 @@ html, body, .stApp, [class*="css"] {
 [data-testid="stCaptionContainer"], code, pre, .stDataFrame {
   font-variant-numeric: tabular-nums;
 }
-[data-testid="stCaptionContainer"] { color: #8b949e; }
-.stApp a { color: #38bdf8; }
+[data-testid="stCaptionContainer"] { color: var(--fin-muted); }
+.stApp a { color: var(--fin-accent); }
 [data-testid="stAlert"] {
-  background-color: #141923; border: 1px solid #2a3342;
+  background-color: var(--fin-panel); border: 1px solid var(--fin-border);
   border-radius: 10px;
 }
 [data-testid="stExpander"] details {
-  background-color: #141923; border: 1px solid #2a3342;
+  background-color: var(--fin-panel); border: 1px solid var(--fin-border);
   border-radius: 10px;
 }
 [data-testid="stMetric"] {
-  background-color: #141923; border: 1px solid #2a3342;
+  background-color: var(--fin-panel); border: 1px solid var(--fin-border);
   border-radius: 10px; padding: 0.5rem 0.6rem;
 }
-[data-testid="stMetricLabel"] { color: #8b949e; }
+[data-testid="stMetricLabel"] { color: var(--fin-muted); }
 div[data-testid="stHorizontalBlock"] > div[data-testid="column"] {
   gap: 0.4rem;
 }
 div[data-baseweb="select"] > div, div[data-baseweb="base-input"] {
-  background-color: #1b2230; border-color: #3a4659; color: #e6edf3;
+  background-color: var(--fin-surface); border-color: var(--fin-border-strong); color: var(--fin-text);
 }
 button[kind="secondary"], .stButton button, .stDownloadButton button {
-  background-color: #1b2230; color: #e6edf3; border: 1px solid #3a4659;
+  background-color: var(--fin-surface); color: var(--fin-text); border: 1px solid var(--fin-border-strong);
 }
 .stTabs [data-baseweb="tab-list"] { gap: 6px; }
 .stTabs [data-baseweb="tab"] {
-  background-color: #141923; border: 1px solid #2a3342; border-radius: 8px;
-  color: #8b949e; padding: 6px 12px;
+  background-color: var(--fin-panel); border: 1px solid var(--fin-border); border-radius: 8px;
+  color: var(--fin-muted); padding: 6px 12px;
 }
 /* R5.7: highlight เฉพาะแท็บที่ active จริง (baseweb tab-highlight — ไม่พึ่ง
    aria-selected ซึ่งติดหลายแท็บพร้อมกันใน DOM และไม่พึ่ง .st-emotion-cache-*) */
 .stTabs [data-baseweb="tab-highlight"] {
-  background-color: #172a45 !important;
-  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.4);
+  background-color: var(--fin-tab-active) !important;
+  box-shadow: 0 0 0 1px var(--fin-tab-ring);
   border-radius: 7px;
 }
 .stTabs [data-baseweb="tab-highlight"]:before { content: none; }
@@ -7046,165 +7063,165 @@ button[kind="secondary"], .stButton button, .stDownloadButton button {
 /* Health badge chips (Overview) */
 .fin-badge { display: inline-block; font-size: 10.5px; font-weight: 600;
   padding: 1px 8px; border-radius: 999px; margin-top: 2px; }
-.fin-badge-good { background: rgba(34,197,94,0.14); color: #4ade80;
-  border: 1px solid rgba(34,197,94,0.35); }
-.fin-badge-mid { background: rgba(245,158,11,0.14); color: #fbbf24;
-  border: 1px solid rgba(245,158,11,0.35); }
-.fin-badge-bad { background: rgba(239,68,68,0.14); color: #f87171;
-  border: 1px solid rgba(239,68,68,0.35); }
-.fin-badge-info { background: rgba(56,189,248,0.12); color: #7dd3fc;
-  border: 1px solid rgba(56,189,248,0.32); }
-.fin-badge-na { background: rgba(148,163,184,0.12); color: #94a3b8;
-  border: 1px solid rgba(148,163,184,0.3); }
-.fin-group-head { font-size: 0.95rem; font-weight: 700; color: #e6edf3;
+.fin-badge-good { background: var(--fin-pos-bg); color: var(--fin-pos-text);
+  border: 1px solid var(--fin-pos-border-soft); }
+.fin-badge-mid { background: var(--fin-warn-bg); color: var(--fin-warn-text);
+  border: 1px solid var(--fin-warn-border-soft); }
+.fin-badge-bad { background: var(--fin-neg-bg); color: var(--fin-neg-text);
+  border: 1px solid var(--fin-neg-border-soft); }
+.fin-badge-info { background: var(--fin-info-bg); color: var(--fin-info-text);
+  border: 1px solid var(--fin-info-border); }
+.fin-badge-na { background: var(--fin-neutral-soft-bg); color: var(--fin-neutral-text);
+  border: 1px solid var(--fin-neutral-soft-border); }
+.fin-group-head { font-size: 0.95rem; font-weight: 700; color: var(--fin-text);
   margin: 0.55rem 0 0.3rem 4px; padding-left: 8px;
-  border-left: 3px solid #38bdf8; }
+  border-left: 3px solid var(--fin-accent); }
 /* ---- R5.6 Overview: banners / chips / legend ---- */
 .fin-banners { display: grid; grid-template-columns: 1fr 1fr;
   gap: 12px; margin: 8px 0 10px; }
-.fin-banner { background: #141923; border: 1px solid #2a3342;
-  border-left: 4px solid #94a3b8; border-radius: 10px;
+.fin-banner { background: var(--fin-panel); border: 1px solid var(--fin-border);
+  border-left: 4px solid var(--fin-neutral-text); border-radius: 10px;
   padding: 13px 16px; }
-.fin-banner-green { border-left-color: #22c55e;
-  background: linear-gradient(90deg, rgba(34,197,94,0.08), #141923 45%); }
-.fin-banner-amber { border-left-color: #f59e0b;
-  background: linear-gradient(90deg, rgba(245,158,11,0.08), #141923 45%); }
-.fin-banner-red { border-left-color: #ef4444;
-  background: linear-gradient(90deg, rgba(239,68,68,0.08), #141923 45%); }
+.fin-banner-green { border-left-color: var(--fin-pos);
+  background: linear-gradient(90deg, var(--fin-pos-grad), var(--fin-panel) 45%); }
+.fin-banner-amber { border-left-color: var(--fin-warn);
+  background: linear-gradient(90deg, var(--fin-warn-grad), var(--fin-panel) 45%); }
+.fin-banner-red { border-left-color: var(--fin-neg);
+  background: linear-gradient(90deg, var(--fin-neg-grad), var(--fin-panel) 45%); }
 .fin-banner-top { display: flex; align-items: center;
   justify-content: space-between; gap: 10px; margin-bottom: 8px; }
 .fin-banner-label { display: flex; align-items: center; gap: 8px;
   flex-wrap: wrap; }
-.fin-banner-name { font-size: 13px; font-weight: 700; color: #e6edf3; }
+.fin-banner-name { font-size: 13px; font-weight: 700; color: var(--fin-text); }
 .fin-banner-score { font-size: 22px; font-weight: 700; }
-.fin-banner-score.green { color: #4ade80; }
-.fin-banner-score.amber { color: #fbbf24; }
-.fin-banner-score.red { color: #f87171; }
-.fin-banner-score.slate { color: #94a3b8; }
+.fin-banner-score.green { color: var(--fin-pos-text); }
+.fin-banner-score.amber { color: var(--fin-warn-text); }
+.fin-banner-score.red { color: var(--fin-neg-text); }
+.fin-banner-score.slate { color: var(--fin-neutral-text); }
 .fin-banner-track { height: 7px; border-radius: 999px;
-  background: #1d2534; overflow: hidden; margin-bottom: 7px; }
+  background: var(--fin-track); overflow: hidden; margin-bottom: 7px; }
 .fin-banner-fill { height: 100%; border-radius: 999px; }
-.fin-banner-fill.green { background: #22c55e; }
-.fin-banner-fill.amber { background: #f59e0b; }
-.fin-banner-fill.red { background: #ef4444; }
-.fin-banner-desc { font-size: 11.5px; color: #8b949e; }
+.fin-banner-fill.green { background: var(--fin-pos); }
+.fin-banner-fill.amber { background: var(--fin-warn); }
+.fin-banner-fill.red { background: var(--fin-neg); }
+.fin-banner-desc { font-size: 11.5px; color: var(--fin-muted); }
 .fin-chip { display: inline-flex; align-items: center; gap: 5px;
   font-size: 11px; font-weight: 600; padding: 2px 8px;
-  border-radius: 999px; border: 1px solid #2a3342;
-  background: #1b2230; color: #b8c2d1; white-space: nowrap; }
-.fin-chip.green { background: rgba(34,197,94,0.14);
-  border-color: rgba(34,197,94,0.36); color: #4ade80; }
-.fin-chip.amber { background: rgba(245,158,11,0.14);
-  border-color: rgba(245,158,11,0.36); color: #fbbf24; }
-.fin-chip.red { background: rgba(239,68,68,0.14);
-  border-color: rgba(239,68,68,0.38); color: #f87171; }
-.fin-chip.slate { background: rgba(100,116,139,0.16);
-  border-color: rgba(100,116,139,0.36); color: #cbd5e1; }
-.fin-chip.blue { background: rgba(56,189,248,0.12);
-  border-color: rgba(56,189,248,0.32); color: #7dd3fc; }
+  border-radius: 999px; border: 1px solid var(--fin-border);
+  background: var(--fin-surface); color: var(--fin-text-soft); white-space: nowrap; }
+.fin-chip.green { background: var(--fin-pos-bg);
+  border-color: var(--fin-pos-border); color: var(--fin-pos-text); }
+.fin-chip.amber { background: var(--fin-warn-bg);
+  border-color: var(--fin-warn-border); color: var(--fin-warn-text); }
+.fin-chip.red { background: var(--fin-neg-bg);
+  border-color: var(--fin-neg-border); color: var(--fin-neg-text); }
+.fin-chip.slate { background: var(--fin-neutral-bg);
+  border-color: var(--fin-neutral-border); color: var(--fin-neutral-chip-text); }
+.fin-chip.blue { background: var(--fin-info-bg);
+  border-color: var(--fin-info-border); color: var(--fin-info-text); }
 .fin-legend { display: flex; flex-wrap: wrap; align-items: center;
   gap: 10px; padding: 8px 12px; border-radius: 7px;
-  background: #141923; border: 1px solid #2a3342;
-  margin: 6px 0 12px; font-size: 11.5px; color: #b8c2d1; }
+  background: var(--fin-panel); border: 1px solid var(--fin-border);
+  margin: 6px 0 12px; font-size: 11.5px; color: var(--fin-text-soft); }
 .fin-legend-item { display: inline-flex; align-items: center; gap: 6px; }
 .fin-dot { width: 7px; height: 7px; border-radius: 50%;
   display: inline-block; }
-.fin-dot-good { background: #22c55e; }
-.fin-dot-mid { background: #f59e0b; }
-.fin-dot-bad { background: #ef4444; }
-.fin-dot-na { background: #64748b; }
+.fin-dot-good { background: var(--fin-pos); }
+.fin-dot-mid { background: var(--fin-warn); }
+.fin-dot-bad { background: var(--fin-neg); }
+.fin-dot-na { background: var(--fin-faint); }
 /* ---- R5.6 Overview: metric card grids ---- */
 .fin-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0,1fr));
   gap: 10px; margin-bottom: 12px; }
 .fin-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0,1fr));
   gap: 10px; margin-bottom: 12px; }
-.fin-mc { position: relative; background: #141923;
-  border: 1px solid #2a3342; border-left: 3px solid #64748b;
+.fin-mc { position: relative; background: var(--fin-panel);
+  border: 1px solid var(--fin-border); border-left: 3px solid var(--fin-faint);
   border-radius: 10px; padding: 12px 14px; min-height: 112px;
   display: flex; flex-direction: column; justify-content: space-between;
   transition: background 0.15s ease, border-color 0.15s ease; }
-.fin-mc:hover { background: #222b3c; border-color: #3a4659; }
-.fin-mc-green { border-left-color: #22c55e; }
-.fin-mc-amber { border-left-color: #f59e0b; }
-.fin-mc-red { border-left-color: #ef4444; }
-.fin-mc-slate { border-left-color: #64748b; }
+.fin-mc:hover { background: var(--fin-hover); border-color: var(--fin-border-strong); }
+.fin-mc-green { border-left-color: var(--fin-pos); }
+.fin-mc-amber { border-left-color: var(--fin-warn); }
+.fin-mc-red { border-left-color: var(--fin-neg); }
+.fin-mc-slate { border-left-color: var(--fin-faint); }
 .fin-mc-top { display: flex; align-items: flex-start;
   justify-content: space-between; gap: 8px; margin-bottom: 6px; }
-.fin-mc-name { font-size: 12px; font-weight: 600; color: #b8c2d1;
+.fin-mc-name { font-size: 12px; font-weight: 600; color: var(--fin-text-soft);
   line-height: 1.3; }
 .fin-mc-badge { font-size: 10.5px; font-weight: 600; padding: 1.5px 7px;
   border-radius: 999px; white-space: nowrap; flex-shrink: 0; }
-.fin-mc-badge.green { background: rgba(34,197,94,0.14); color: #4ade80;
-  border: 1px solid rgba(34,197,94,0.36); }
-.fin-mc-badge.amber { background: rgba(245,158,11,0.14); color: #fbbf24;
-  border: 1px solid rgba(245,158,11,0.36); }
-.fin-mc-badge.red { background: rgba(239,68,68,0.14); color: #f87171;
-  border: 1px solid rgba(239,68,68,0.38); }
-.fin-mc-badge.slate { background: rgba(100,116,139,0.16); color: #cbd5e1;
-  border: 1px solid rgba(100,116,139,0.36); }
+.fin-mc-badge.green { background: var(--fin-pos-bg); color: var(--fin-pos-text);
+  border: 1px solid var(--fin-pos-border); }
+.fin-mc-badge.amber { background: var(--fin-warn-bg); color: var(--fin-warn-text);
+  border: 1px solid var(--fin-warn-border); }
+.fin-mc-badge.red { background: var(--fin-neg-bg); color: var(--fin-neg-text);
+  border: 1px solid var(--fin-neg-border); }
+.fin-mc-badge.slate { background: var(--fin-neutral-bg); color: var(--fin-neutral-chip-text);
+  border: 1px solid var(--fin-neutral-border); }
 .fin-mc-tag { display: inline-flex; align-items: center; gap: 4px;
   font-size: 9.5px; font-weight: 700; padding: 1px 5px; margin-left: 5px;
-  border-radius: 4px; background: rgba(245,158,11,0.2); color: #fbbf24;
-  border: 1px solid rgba(245,158,11,0.45); }
-.fin-mc-val { font-size: 24px; font-weight: 700; color: #f8fafc;
+  border-radius: 4px; background: var(--fin-warn-tag-bg); color: var(--fin-warn-text);
+  border: 1px solid var(--fin-warn-tag-border); }
+.fin-mc-val { font-size: 24px; font-weight: 700; color: var(--fin-text-strong);
   line-height: 1.15; margin-bottom: 8px; }
 .fin-gauge { position: relative; height: 5px; border-radius: 999px;
-  background: #1d2534; margin-bottom: 7px; overflow: visible; }
+  background: var(--fin-track); margin-bottom: 7px; overflow: visible; }
 .fin-gauge-zones { display: flex; width: 100%; height: 100%;
   border-radius: 999px; overflow: hidden; opacity: 0.78; }
 .fin-gauge-zones span { height: 100%; display: block; }
-.gz-g { background: rgba(34,197,94,0.75); }
-.gz-a { background: rgba(245,158,11,0.75); }
-.gz-r { background: rgba(239,68,68,0.75); }
+.gz-g { background: var(--fin-pos-zone); }
+.gz-a { background: var(--fin-warn-zone); }
+.gz-r { background: var(--fin-neg-zone); }
 .fin-gauge-marker { position: absolute; top: 50%;
   transform: translate(-50%, -50%); width: 10px; height: 10px;
-  border-radius: 50%; background: #ffffff; border: 2px solid #0b0e14;
-  box-shadow: 0 0 0 1px rgba(255,255,255,0.45); }
-.fin-mc-note { font-size: 11px; color: #8b949e; line-height: 1.35; }
+  border-radius: 50%; background: var(--fin-gauge-marker-bg); border: 2px solid var(--fin-gauge-marker-border);
+  box-shadow: 0 0 0 1px var(--fin-gauge-marker-ring); }
+.fin-mc-note { font-size: 11px; color: var(--fin-muted); line-height: 1.35; }
 /* ---- R5.6 Overview: FY table / Yahoo strip ---- */
 .fin-fy-head { display: flex; flex-wrap: wrap; align-items: center;
   justify-content: space-between; gap: 8px; margin: 10px 0 8px; }
-.fin-fy-title { font-size: 13px; font-weight: 700; color: #e6edf3;
+.fin-fy-title { font-size: 13px; font-weight: 700; color: var(--fin-text);
   display: flex; align-items: center; gap: 8px; }
 table.fin-fy-table { width: 100%; border-collapse: collapse; min-width: 760px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-variant-numeric: tabular-nums; font-size: 14.5px; }
 table.fin-fy-table th { text-align: left; font-size: 11px; font-weight: 600;
-  color: #8b949e; padding: 8px 10px; border-bottom: 1px solid #2a3342;
+  color: var(--fin-muted); padding: 8px 10px; border-bottom: 1px solid var(--fin-border);
   white-space: nowrap;
   font-family: "IBM Plex Sans Thai", "Inter", system-ui, sans-serif; }
-table.fin-fy-table td { padding: 10px; font-weight: 700; color: #f8fafc;
+table.fin-fy-table td { padding: 10px; font-weight: 700; color: var(--fin-text-strong);
   white-space: nowrap; }
 .fin-fy-sub { display: block; font-size: 10px; font-weight: 500;
-  color: #8b949e; margin-top: 2px; }
+  color: var(--fin-muted); margin-top: 2px; }
 /* ---- R5.6 Overview: Yahoo snapshot grid ---- */
 .fin-snap-grid { display: grid; grid-template-columns: repeat(4, minmax(0,1fr));
   gap: 12px; margin-bottom: 10px; }
-.fin-snap-card { background: #1b2230; border: 1px solid #2a3342;
+.fin-snap-card { background: var(--fin-surface); border: 1px solid var(--fin-border);
   border-radius: 7px; padding: 11px 13px; }
-.fin-snap-title { font-size: 11.5px; color: #8b949e; margin-bottom: 4px; }
-.fin-snap-val { font-size: 21px; font-weight: 700; color: #f8fafc;
+.fin-snap-title { font-size: 11.5px; color: var(--fin-muted); margin-bottom: 4px; }
+.fin-snap-val { font-size: 21px; font-weight: 700; color: var(--fin-text-strong);
   line-height: 1.2; margin-bottom: 6px; }
 .fin-snap-val-range { font-size: 16.5px; margin-bottom: 9px; }
 .fin-range-track { position: relative; height: 5px; border-radius: 999px;
-  background: #232c3d; margin-bottom: 5px; }
+  background: var(--fin-rail); margin-bottom: 5px; }
 .fin-range-fill { position: absolute; left: 0; top: 0; height: 100%;
-  border-radius: 999px; background: linear-gradient(90deg, #3b82f6, #22c55e); }
+  border-radius: 999px; background: linear-gradient(90deg, var(--fin-range-start), var(--fin-pos)); }
 .fin-range-dot { position: absolute; top: 50%;
   transform: translate(-50%, -50%); width: 11px; height: 11px;
-  border-radius: 50%; background: #f8fafc; border: 2px solid #22c55e;
-  box-shadow: 0 0 0 2px rgba(17, 22, 31, 0.9); }
+  border-radius: 50%; background: var(--fin-text-strong); border: 2px solid var(--fin-pos);
+  box-shadow: 0 0 0 2px var(--fin-range-dot-ring); }
 .fin-range-meta { display: flex; justify-content: space-between;
-  font-size: 10.5px; color: #8b949e; }
+  font-size: 10.5px; color: var(--fin-muted); }
 .fin-sec-strip { display: grid; grid-template-columns: repeat(4, minmax(0,1fr));
-  gap: 10px; padding-top: 10px; border-top: 1px dashed #2a3342; }
+  gap: 10px; padding-top: 10px; border-top: 1px dashed var(--fin-border); }
 .fin-sec-kpi { display: flex; align-items: baseline; justify-content: space-between;
   gap: 8px; padding: 4px 8px; border-radius: 6px;
-  background: rgba(255,255,255,0.015); }
-.fin-sec-kpi-label { font-size: 11.5px; color: #8b949e; white-space: nowrap; }
+  background: var(--fin-surface-tint); }
+.fin-sec-kpi-label { font-size: 11.5px; color: var(--fin-muted); white-space: nowrap; }
 .fin-sec-kpi-right { text-align: right; }
-.fin-sec-kpi-val { font-size: 13.5px; font-weight: 600; color: #e6edf3; }
-.fin-sec-kpi-sub { font-size: 10px; color: #8b949e; margin-left: 5px; }
+.fin-sec-kpi-val { font-size: 13.5px; font-weight: 600; color: var(--fin-text); }
+.fin-sec-kpi-sub { font-size: 10px; color: var(--fin-muted); margin-left: 5px; }
 @media (max-width: 1080px) {
   .fin-snap-grid, .fin-grid-4, .fin-sec-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -7214,32 +7231,117 @@ table.fin-fy-table td { padding: 10px; font-weight: 700; color: #f8fafc;
 /* ---- R5.7 Data Health page ---- */
 .fin-dh-grid { display: grid; grid-template-columns: repeat(4, minmax(0,1fr));
   gap: 10px; margin: 8px 0 12px; }
-.fin-dh-card { background: #141923; border: 1px solid #2a3342;
-  border-left: 3px solid #38bdf8; border-radius: 10px; padding: 12px 14px; }
-.fin-dh-card.fin-dh-good { border-left-color: #22c55e; }
-.fin-dh-card.fin-dh-mid { border-left-color: #f59e0b; }
-.fin-dh-card.fin-dh-bad { border-left-color: #ef4444;
-  background: linear-gradient(90deg, rgba(239,68,68,0.08), #141923 45%); }
-.fin-dh-title { font-size: 12px; font-weight: 600; color: #8b949e;
+.fin-dh-card { background: var(--fin-panel); border: 1px solid var(--fin-border);
+  border-left: 3px solid var(--fin-accent); border-radius: 10px; padding: 12px 14px; }
+.fin-dh-card.fin-dh-good { border-left-color: var(--fin-pos); }
+.fin-dh-card.fin-dh-mid { border-left-color: var(--fin-warn); }
+.fin-dh-card.fin-dh-bad { border-left-color: var(--fin-neg);
+  background: linear-gradient(90deg, var(--fin-neg-grad), var(--fin-panel) 45%); }
+.fin-dh-title { font-size: 12px; font-weight: 600; color: var(--fin-muted);
   margin-bottom: 2px; }
-.fin-dh-val { font-size: 26px; font-weight: 700; color: #f8fafc;
+.fin-dh-val { font-size: 26px; font-weight: 700; color: var(--fin-text-strong);
   line-height: 1.15; }
-.fin-dh-sub { font-size: 10.5px; color: #8b949e; margin-top: 3px; }
+.fin-dh-sub { font-size: 10.5px; color: var(--fin-muted); margin-top: 3px; }
 .fin-pill { display: inline-block; font-size: 10px; font-weight: 600;
   padding: 1px 7px; border-radius: 999px; white-space: nowrap;
-  border: 1px solid #2a3342; background: #1b2230; color: #b8c2d1; }
-.fin-pill.green { background: rgba(34,197,94,0.14);
-  border-color: rgba(34,197,94,0.36); color: #4ade80; }
-.fin-pill.red { background: rgba(239,68,68,0.14);
-  border-color: rgba(239,68,68,0.38); color: #f87171; }
-.fin-pill.slate { background: rgba(100,116,139,0.16);
-  border-color: rgba(100,116,139,0.36); color: #cbd5e1; }
+  border: 1px solid var(--fin-border); background: var(--fin-surface); color: var(--fin-text-soft); }
+.fin-pill.green { background: var(--fin-pos-bg);
+  border-color: var(--fin-pos-border); color: var(--fin-pos-text); }
+.fin-pill.red { background: var(--fin-neg-bg);
+  border-color: var(--fin-neg-border); color: var(--fin-neg-text); }
+.fin-pill.slate { background: var(--fin-neutral-bg);
+  border-color: var(--fin-neutral-border); color: var(--fin-neutral-chip-text); }
 .fin-pill-block { display: block; margin-top: 3px; }
 table.fin-dh-table td { font-size: 11.5px; }
 table.fin-dh-table td.fin-dh-flags { text-align: left; max-width: 320px;
-  white-space: normal; line-height: 1.4; color: #b8c2d1; }
+  white-space: normal; line-height: 1.4; color: var(--fin-text-soft); }
 @media (max-width: 1080px) {
   .fin-dh-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+/* ---- R5.8: theme-variable shell + Streamlit/Baseweb overrides ---- */
+html, body, .stApp { background-color: var(--fin-bg); color: var(--fin-text); }
+[data-testid="stAppViewContainer"] { background-color: var(--fin-bg); color: var(--fin-text); }
+[data-testid="stHeader"] { background-color: transparent; }
+[data-testid="stSidebar"] { background-color: var(--fin-panel); }
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"],
+[data-testid="stSidebar"] label { color: var(--fin-text); }
+[data-testid="stMarkdownContainer"] { color: var(--fin-text); }
+[data-testid="stMarkdownContainer"] h1, [data-testid="stMarkdownContainer"] h2,
+[data-testid="stMarkdownContainer"] h3, [data-testid="stMarkdownContainer"] h4,
+[data-testid="stMarkdownContainer"] h5 { color: var(--fin-text-strong); }
+label, [data-testid="stWidgetLabel"] { color: var(--fin-text); }
+/* selectbox dropdown popover / menu / option */
+[data-baseweb="popover"] > div, [data-baseweb="popover"] ul,
+[data-baseweb="menu"], [role="listbox"] {
+  background-color: var(--fin-panel) !important;
+  color: var(--fin-text) !important;
+  border-color: var(--fin-border) !important;
+}
+[role="option"] { background-color: var(--fin-panel) !important; color: var(--fin-text) !important; }
+[role="option"]:hover, [role="option"][aria-selected="true"] {
+  background-color: var(--fin-hover) !important; color: var(--fin-text-strong) !important;
+}
+/* text inputs: placeholder + caret */
+input::placeholder, textarea::placeholder { color: var(--fin-muted) !important; }
+input, textarea { caret-color: var(--fin-text); }
+[data-baseweb="base-input"] input { color: var(--fin-text); }
+/* R5.8 Streamlit 1.68 (react-aria DOM): selectbox field / text input / alert */
+[data-testid="stSelectbox"] [role="group"] {
+  background-color: var(--fin-field-bg) !important;
+  border-color: var(--fin-field-border) !important;
+  color: var(--fin-text) !important;
+}
+[data-testid="stSelectbox"] input[role="combobox"] { color: var(--fin-text) !important; }
+[data-testid="stMultiSelect"] [role="group"] {
+  background-color: var(--fin-input-bg) !important;
+  border-color: var(--fin-field-border) !important;
+  color: var(--fin-text) !important;
+}
+[data-testid="stMultiSelect"] input { color: var(--fin-text) !important; }
+[data-testid="stTextInputRootElement"] {
+  background-color: var(--fin-input-bg) !important;
+  border-color: var(--fin-field-border) !important;
+}
+[data-testid="stTextInputField"] { color: var(--fin-text) !important; }
+[data-testid="stAlertContainer"] {
+  background-color: var(--fin-panel) !important;
+  color: var(--fin-text) !important;
+}
+[data-testid="stAlertContainer"] * { color: var(--fin-text) !important; }
+[data-testid="stAlertContainer"] svg { fill: var(--fin-muted) !important; }
+/* primary button (ปุ่มเพิ่ม/โหลด, สร้าง PDF) */
+button[kind="primary"], .stButton button[kind="primary"],
+.stDownloadButton button[kind="primary"] {
+  background-color: var(--fin-accent); border-color: var(--fin-accent);
+  color: var(--fin-text-inverse);
+}
+/* radio / checkbox (Baseweb) */
+[data-testid="stRadio"] label, [data-testid="stCheckbox"] label,
+[data-baseweb="radio"] label, [data-baseweb="checkbox"] label { color: var(--fin-text); }
+/* expander summary + code blocks + tooltip popover */
+[data-testid="stExpander"] summary p { color: var(--fin-text); }
+code, pre { background-color: var(--fin-surface) !important; color: var(--fin-text) !important; }
+[data-testid="stTooltipContent"], [data-baseweb="tooltip"] {
+  background-color: var(--fin-panel) !important; color: var(--fin-text) !important;
+}
+[data-testid="stTooltipContent"] *, [data-baseweb="tooltip"] * { color: var(--fin-text) !important; }
+/* st.status widget (โหลด/Refresh) */
+[data-testid="stStatusWidget"] { background-color: var(--fin-panel); color: var(--fin-text); }
+/* st.dataframe (glide-data-grid) — best-effort --gdg-* override */
+[data-testid="stDataFrame"] {
+  --gdg-bg-cell: var(--fin-panel);
+  --gdg-bg-cell-medium: var(--fin-surface);
+  --gdg-bg-header: var(--fin-surface-deep);
+  --gdg-bg-header-hovered: var(--fin-hover);
+  --gdg-bg-header-has-focus: var(--fin-hover);
+  --gdg-text-dark: var(--fin-text);
+  --gdg-text-medium: var(--fin-text-soft);
+  --gdg-text-light: var(--fin-muted);
+  --gdg-text-header: var(--fin-muted);
+  --gdg-border-color: var(--fin-border-soft);
+  --gdg-horizontal-border-color: var(--fin-border-soft);
+  --gdg-accent-color: var(--fin-accent);
+  --gdg-accent-light: var(--fin-info-bg);
 }
 </style>
 """
@@ -7247,53 +7349,53 @@ table.fin-dh-table td.fin-dh-flags { text-align: left; max-width: 320px;
 _FIN_CSS = """
 <style>
 .fin-table-card {
-  background: #141923; border: 1px solid #2a3342; border-radius: 12px;
+  background: var(--fin-panel); border: 1px solid var(--fin-border); border-radius: 12px;
   overflow: hidden; margin-bottom: 6px;
 }
 .fin-table-scroll { overflow-x: auto; }
 table.fin-table {
   width: 100%; border-collapse: collapse; font-size: 12px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-variant-numeric: tabular-nums; color: #e6edf3;
+  font-variant-numeric: tabular-nums; color: var(--fin-text);
 }
 table.fin-table thead th {
-  background: #10151e; color: #8b949e; font-weight: 600;
-  padding: 8px 10px; border-bottom: 1px solid #2a3342;
+  background: var(--fin-surface-deep); color: var(--fin-muted); font-weight: 600;
+  padding: 8px 10px; border-bottom: 1px solid var(--fin-border);
   text-align: right; white-space: nowrap;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 table.fin-table thead th.fin-label-head {
   position: sticky; left: 0; z-index: 3; text-align: left;
-  background: #10151e; border-right: 1px solid #2a3342; min-width: 245px;
+  background: var(--fin-surface-deep); border-right: 1px solid var(--fin-border); min-width: 245px;
   font-family: "IBM Plex Sans Thai", "Inter", system-ui, sans-serif;
 }
-table.fin-table thead th.fin-cagr-head { color: #94a3b8; }
+table.fin-table thead th.fin-cagr-head { color: var(--fin-neutral-text); }
 table.fin-table tbody td {
-  padding: 7px 10px; border-bottom: 1px solid rgba(42, 51, 66, 0.72);
+  padding: 7px 10px; border-bottom: 1px solid var(--fin-border-soft);
   text-align: right; white-space: nowrap;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-variant-numeric: tabular-nums;
 }
 table.fin-table tbody td.fin-label {
   position: sticky; left: 0; z-index: 2; text-align: left;
-  background: #141923; border-right: 1px solid #2a3342;
+  background: var(--fin-panel); border-right: 1px solid var(--fin-border);
   font-family: "IBM Plex Sans Thai", "Inter", system-ui, sans-serif;
-  font-weight: 500; color: #dbe4ee;
+  font-weight: 500; color: var(--fin-text-table);
 }
 table.fin-table tbody tr:last-child td { border-bottom: none; }
-table.fin-table tbody tr:hover td { background: #222b3c; }
-table.fin-table tbody tr:hover td.fin-label { background: #222b3c; }
-table.fin-table td.fin-cagr { color: #cbd5e1; background: rgba(255,255,255,0.015); }
-table.fin-table td.fin-cagr-pos { color: #4ade80; }
-table.fin-table td.fin-cagr-neg { color: #f87171; }
-table.fin-table td.fin-val-pos { color: #4ade80; }
-table.fin-table td.fin-val-neg { color: #f87171; }
+table.fin-table tbody tr:hover td { background: var(--fin-hover); }
+table.fin-table tbody tr:hover td.fin-label { background: var(--fin-hover); }
+table.fin-table td.fin-cagr { color: var(--fin-neutral-chip-text); background: var(--fin-surface-tint); }
+table.fin-table td.fin-cagr-pos { color: var(--fin-pos-text); }
+table.fin-table td.fin-cagr-neg { color: var(--fin-neg-text); }
+table.fin-table td.fin-val-pos { color: var(--fin-pos-text); }
+table.fin-table td.fin-val-neg { color: var(--fin-neg-text); }
 .fin-unit-note {
-  font-size: 12px; color: #8b949e; padding: 2px 4px 8px;
+  font-size: 12px; color: var(--fin-muted); padding: 2px 4px 8px;
   font-family: "IBM Plex Sans Thai", "Inter", system-ui, sans-serif;
 }
 .fin-chart-note {
-  font-size: 11.5px; color: #8b949e; padding: 0 4px 6px;
+  font-size: 11.5px; color: var(--fin-muted); padding: 0 4px 6px;
   font-family: "IBM Plex Sans Thai", "Inter", system-ui, sans-serif;
 }
 </style>
@@ -7648,6 +7750,7 @@ _FIN_ROW_SPECS = {
 
 def _fin_stacked_charts(frames: dict, statement_type: str, chart_type: str,
                         row_count: int, view: str) -> None:
+    _t = _pt()
     specs = _FIN_ROW_SPECS[statement_type][:row_count]
     dates = list(frames.get("dates") or [])
     if not dates:
@@ -7690,7 +7793,7 @@ def _fin_stacked_charts(frames: dict, statement_type: str, chart_type: str,
                 )
         if spec.get("zero_line"):
             fig.update_yaxes(
-                zeroline=True, zerolinecolor="rgba(230, 237, 243, 0.45)",
+                zeroline=True, zerolinecolor=_t["stack-zero"],
                 zerolinewidth=1.2, row=idx, col=1,
             )
         if spec.get("ref_line") is not None:
@@ -7703,32 +7806,32 @@ def _fin_stacked_charts(frames: dict, statement_type: str, chart_type: str,
                 annotation_position="top left",
             )
     x_tick = dict(
-        tickfont={"size": 10, "color": _FIN_MUTED, "family": _FIN_MONO},
-        gridcolor="rgba(139, 148, 158, 0.16)", gridwidth=1,
-        zerolinecolor="rgba(139, 148, 158, 0.3)",
-        linecolor=_FIN_BORDER,
+        tickfont={"size": 10, "color": _t["muted"], "family": _FIN_MONO},
+        gridcolor=_t["stack-grid"], gridwidth=1,
+        zerolinecolor=_t["stack-zero-soft"],
+        linecolor=_t["border"],
     )
     fig.update_xaxes(**x_tick)
     if view == "quarterly":
         fig.update_xaxes(tickformat="%Y-%m-%d", tickangle=30, tickfont={"size": 9,
-                        "color": _FIN_MUTED, "family": _FIN_MONO})
+                        "color": _t["muted"], "family": _FIN_MONO})
     fig.update_yaxes(
-        gridcolor="rgba(139, 148, 158, 0.16)", gridwidth=1,
-        zerolinecolor="rgba(139, 148, 158, 0.3)",
-        tickfont={"size": 10, "color": _FIN_MUTED, "family": _FIN_MONO},
-        linecolor=_FIN_BORDER,
+        gridcolor=_t["stack-grid"], gridwidth=1,
+        zerolinecolor=_t["stack-zero-soft"],
+        tickfont={"size": 10, "color": _t["muted"], "family": _FIN_MONO},
+        linecolor=_t["border"],
     )
     fig.update_layout(
-        paper_bgcolor=_FIN_PANEL, plot_bgcolor=_FIN_PANEL,
-        font={"family": _FIN_FONT, "color": _FIN_TEXT, "size": 12},
+        paper_bgcolor=_t["panel"], plot_bgcolor=_t["panel"],
+        font={"family": _FIN_FONT, "color": _t["text"], "size": 12},
         hovermode="x unified",
-        hoverlabel={"bgcolor": "#0e1117", "bordercolor": "#3a4659",
-                    "font": {"color": "#e6edf3", "size": 12}},
+        hoverlabel={"bgcolor": _t["bg"], "bordercolor": _t["border-strong"],
+                    "font": {"color": _t["text"], "size": 12}},
         barmode="group",
         legend={
             "orientation": "h", "yanchor": "bottom", "y": 1.02,
             "xanchor": "right", "x": 1, "bgcolor": "rgba(0,0,0,0)",
-            "font": {"size": 11, "color": "#cbd5e1"},
+            "font": {"size": 11, "color": _t["legend-text"]},
         },
         height=215 * len(specs) + 90,
         margin={"l": 52, "r": 52, "t": 46, "b": 40},
@@ -7947,13 +8050,6 @@ def render_dcf_sensitivity(valuation: dict, growth_pct: float,
     )
     frame.index.name = "Discount Rate (แนวตั้ง)"
     frame.columns.name = "DCF Growth (แนวนอน)"
-
-    def highlight(value):
-        if value is None or (isinstance(value, float) and math.isnan(value)):
-            return ""
-        if price is not None and value > price:
-            return "background-color: #dcfce7; color: #0f172a; font-weight: 600;"
-        return ""
 
     # R5.7: Sensitivity → HTML table (สีเขียว = สูงกว่า Close Price)
     _sens_parts = [
@@ -8305,7 +8401,7 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
         'แพง / เสี่ยง</span>'
         '<span class="fin-legend-item"><span class="fin-dot fin-dot-na"></span>'
         'ข้อมูลบริบท / N/A (ไม่ให้เกรด)</span>'
-        '<span style="margin-left:auto;color:#7c899e;">'
+        '<span style="margin-left:auto;color:var(--fin-text-dim);">'
         'เกณฑ์มาตรฐานหุ้นใหญ่ — ปรับตาม Sector ได้ภายหลัง</span>'
         '</div>',
         unsafe_allow_html=True,
@@ -8459,7 +8555,7 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
             f'Last Audited FY Reference — {_fy_label}'
             f'<span class="fin-chip blue" style="margin-left:8px;">'
             f'{_fy_form} Audited</span></span>'
-            f'<span style="font-size:11.5px;color:#8b949e;" class="tabular">'
+            f'<span style="font-size:11.5px;color:var(--fin-muted);" class="tabular">'
             f'Period End {_fy_ref.get("period_end") or "N/A"} · '
             f'แยกจาก TTM 12 เดือน</span></div>'
             f'<div class="fin-table-card"><div class="fin-table-scroll">'
@@ -8524,10 +8620,10 @@ def render_multiples_overview(ticker: str, valuation: dict | None = None) -> Non
                if five_year_yield is not None else "N/A"),
         ]
         st.markdown(
-            '<div class="fin-fy-head" style="border-top:1px solid #2a3342;'
+            '<div class="fin-fy-head" style="border-top:1px solid var(--fin-border);'
             'padding-top:10px;">'
             '<span class="fin-chip blue">[Yahoo · Display-only]</span>'
-            f'<span style="font-size:11.5px;color:#8b949e;" class="tabular">'
+            f'<span style="font-size:11.5px;color:var(--fin-muted);" class="tabular">'
             f'{" · ".join(_yahoo_bits)}</span></div>',
             unsafe_allow_html=True,
         )
@@ -9548,7 +9644,7 @@ def render_product_showcase(ticker: str) -> None:
         with left:
             pie = build_revenue_mix_donut(rows, dimension)
             st.plotly_chart(_style_fin_fig(pie, hover_unified=False),
-                            use_container_width=True)
+                            use_container_width=True, theme=None)
         with right:
             table_rows = []
             for row in rows:
@@ -9684,7 +9780,7 @@ def render_dimension_structure(ticker: str, dimension: str, heading: str,
             traceorder="normal", bgcolor="rgba(0,0,0,0)",
         ),
     )
-    st.plotly_chart(_style_fin_fig(fig), use_container_width=True)
+    st.plotly_chart(_style_fin_fig(fig), use_container_width=True, theme=None)
     share_fig = go.Figure()
     for segment in shares.columns:
         segment_name = str(segment)
@@ -9726,7 +9822,7 @@ def render_dimension_structure(ticker: str, dimension: str, heading: str,
             traceorder="normal", bgcolor="rgba(0,0,0,0)",
         ),
     )
-    st.plotly_chart(_style_fin_fig(share_fig), use_container_width=True)
+    st.plotly_chart(_style_fin_fig(share_fig), use_container_width=True, theme=None)
     st.caption(
         "หน่วยรายได้: USD Millions (แปลง FX เป็น USD) · "
         "hover แสดงมูลค่า USD Millions และ % share ของยอดรวมในปีนั้น"
@@ -9809,6 +9905,7 @@ def build_geographical_revenue_map_data(data: dict) -> list[dict]:
 
 def build_geographical_revenue_choropleth(map_data: list[dict]):
     """Natural-earth world choropleth for latest FY country revenue/share."""
+    _t = _pt()
     mapped = [row for row in (map_data or []) if row.get("iso3")]
     if not mapped:
         return None
@@ -9831,7 +9928,7 @@ def build_geographical_revenue_choropleth(map_data: list[dict]):
         customdata=customdata,
         colorscale="Blues",
         marker_line_width=0.4,
-        marker_line_color="rgba(15,23,42,0.35)",
+        marker_line_color=_t["geo-marker-line"],
         colorbar=dict(title="Share (%)"),
         hovertemplate=(
             "Country: %{customdata[0]}<br>"
@@ -9847,10 +9944,10 @@ def build_geographical_revenue_choropleth(map_data: list[dict]):
             projection=dict(type="natural earth"),
             showframe=False,
             bgcolor="rgba(0,0,0,0)",
-            landcolor="#1f2937",
+            landcolor=_t["geo-land"],
             oceancolor="rgba(0,0,0,0)",
             showocean=False,
-            countrycolor="rgba(148,163,184,0.25)",
+            countrycolor=_t["border-slate"],
         ),
         paper_bgcolor="rgba(0,0,0,0)",
     )
@@ -10149,7 +10246,7 @@ def render_geographical_revenue(ticker: str) -> None:
         choropleth = build_geographical_revenue_choropleth(map_data)
         if choropleth is not None:
             st.plotly_chart(_style_fin_fig(choropleth, hover_unified=False),
-                            use_container_width=True)
+                            use_container_width=True, theme=None)
     else:
         st.caption(
             "ไม่พบประเทศที่แมปบนแผนที่ได้ (ข้อมูลภูมิภาคเป็น broad regions หรือ Other) "
@@ -10197,7 +10294,7 @@ def render_geographical_revenue(ticker: str) -> None:
             traceorder="normal", bgcolor="rgba(0,0,0,0)",
         ),
     )
-    st.plotly_chart(_style_fin_fig(fig), use_container_width=True)
+    st.plotly_chart(_style_fin_fig(fig), use_container_width=True, theme=None)
 
     has_residual_row = any(
         str(row.get("segment_name") or "") == OTHER_COUNTRIES_RESIDUAL_LABEL
@@ -10573,10 +10670,11 @@ def render_segment_kpis(ticker: str, segments: list[str],
         if date_key:
             date_to_label[date_key] = _rpo_period_label(row)
     x_labels = [date_to_label.get(date_key, date_key) for date_key in all_dates]
+    _kpi_t = _pt()
     fig = go.Figure()
     for metric_key, display_name, color in (
-        ("rpo", "RPO (ASC 606)", "#2563eb"),
-        ("backlog", "Order Backlog", "#f59e0b"),
+        ("rpo", "RPO (ASC 606)", _kpi_t["kpi-rpo"]),
+        ("backlog", "Order Backlog", _kpi_t["warn"]),
     ):
         series_by_date = {
             str(row.get("period_end_date") or ""): _safe_float(row.get("value_usd"))
@@ -10602,7 +10700,7 @@ def render_segment_kpis(ticker: str, segments: list[str],
         legend=dict(orientation="h", y=-0.25),
         hovermode="x unified",
     )
-    st.plotly_chart(_style_fin_fig(fig), use_container_width=True)
+    st.plotly_chart(_style_fin_fig(fig), use_container_width=True, theme=None)
     st.caption(
         "หน่วย USD ($) — แปลง FX จาก canonical_financials / existing FX pipeline; "
         "ไม่หารด้วย adr_ratio และไม่เติม 0 เมื่อไม่เปิดเผย"
@@ -10678,7 +10776,7 @@ def render_bank_income_mix(breakdown: dict, currency: str) -> None:
                 positive_rows, "BANK_INCOME", title="Income Composition Mix"
             )
             st.plotly_chart(_style_fin_fig(donut, hover_unified=False),
-                            use_container_width=True)
+                            use_container_width=True, theme=None)
         else:
             st.info("ไม่มีแหล่งรายได้ที่เป็นบวกให้แสดงใน Donut Chart")
     with right:
@@ -10724,7 +10822,7 @@ def render_bank_income_trend(breakdown: dict) -> None:
     fig.update_layout(barmode="stack", height=360,
                       title="Income Composition — annual",
                       legend=dict(orientation="h", y=-0.2))
-    st.plotly_chart(_style_fin_fig(fig), use_container_width=True)
+    st.plotly_chart(_style_fin_fig(fig), use_container_width=True, theme=None)
     positive = values.clip(lower=0)
     totals = positive.sum(axis=1)
     shares = positive.div(totals.replace(0, np.nan), axis=0) * 100.0
@@ -10739,7 +10837,7 @@ def render_bank_income_trend(breakdown: dict) -> None:
             ))
     share_fig.update_layout(barmode="stack", height=320, title="% Share",
                             legend=dict(orientation="h", y=-0.2))
-    st.plotly_chart(_style_fin_fig(share_fig), use_container_width=True)
+    st.plotly_chart(_style_fin_fig(share_fig), use_container_width=True, theme=None)
 
 
 def render_bank_spread(breakdown: dict, currency: str) -> None:
@@ -10762,7 +10860,7 @@ def render_bank_spread(breakdown: dict, currency: str) -> None:
     ], textposition="outside"))
     fig.update_layout(height=350, title="Interest Spread / Provisions",
                       margin=dict(t=40, b=80, l=20, r=20))
-    st.plotly_chart(_style_fin_fig(fig), use_container_width=True)
+    st.plotly_chart(_style_fin_fig(fig), use_container_width=True, theme=None)
     table = pd.DataFrame([
         {"รายการ": label, "มูลค่าล่าสุด": format_enterprise_value(value, currency)}
         for label, value in rows
@@ -11337,7 +11435,7 @@ def render_segment_operating_margin(ticker: str) -> None:
             traceorder="normal", bgcolor="rgba(0,0,0,0)",
         ),
     )
-    st.plotly_chart(_style_fin_fig(fig), use_container_width=True)
+    st.plotly_chart(_style_fin_fig(fig), use_container_width=True, theme=None)
 
     table_rows = []
     for row in data.get("rows", []):
@@ -11586,6 +11684,7 @@ def build_price_figure(data: pd.DataFrame | None, ticker: str, timeframe: str,
     if data is None or len(data) < 26:
         return None
 
+    _t = _pt()
     frame = data.copy()
     ema_periods = ema_periods or []
     fig = make_subplots(
@@ -11604,17 +11703,19 @@ def build_price_figure(data: pd.DataFrame | None, ticker: str, timeframe: str,
             high=frame["High"],
             low=frame["Low"],
             close=frame["Close"],
-            increasing_line_color="#16a34a",
-            increasing_fillcolor="#16a34a",
-            decreasing_line_color="#dc2626",
-            decreasing_fillcolor="#dc2626",
+            increasing_line_color=_t["price-up"],
+            increasing_fillcolor=_t["price-up"],
+            decreasing_line_color=_t["price-down"],
+            decreasing_fillcolor=_t["price-down"],
             name=ticker,
         ),
         row=1,
         col=1,
     )
 
-    ema_colors = {20: "#2563eb", 50: "#f59e0b", 200: "#7c3aed"}
+    ema_colors = {
+        20: _t["price-ema20"], 50: _t["price-ema50"], 200: _t["price-ema200"],
+    }
     for period in ema_periods:
         ema = compute_ema(frame["Close"], int(period))
         fig.add_trace(
@@ -11623,14 +11724,14 @@ def build_price_figure(data: pd.DataFrame | None, ticker: str, timeframe: str,
                 y=ema,
                 mode="lines",
                 name=f"EMA {period}",
-                line={"width": 1.4, "color": ema_colors.get(int(period), "#6b7280")},
+                line={"width": 1.4, "color": ema_colors.get(int(period), _t["price-ema-fallback"])},
             ),
             row=1,
             col=1,
         )
 
     volume_colors = np.where(
-        frame["Close"] >= frame["Open"], "#16a34a", "#dc2626"
+        frame["Close"] >= frame["Open"], _t["price-up"], _t["price-down"]
     )
     fig.add_trace(
         go.Bar(
@@ -11645,7 +11746,7 @@ def build_price_figure(data: pd.DataFrame | None, ticker: str, timeframe: str,
     )
 
     macd_line, signal_line, histogram = compute_macd(frame["Close"])
-    hist_colors = np.where(histogram >= 0, "#16a34a", "#dc2626")
+    hist_colors = np.where(histogram >= 0, _t["price-up"], _t["price-down"])
     fig.add_trace(
         go.Bar(x=frame.index, y=histogram, marker_color=hist_colors,
                opacity=0.55, name="Histogram"),
@@ -11654,13 +11755,13 @@ def build_price_figure(data: pd.DataFrame | None, ticker: str, timeframe: str,
     )
     fig.add_trace(
         go.Scatter(x=frame.index, y=macd_line, mode="lines", name="MACD",
-                   line={"width": 1.4, "color": "#2563eb"}),
+                   line={"width": 1.4, "color": _t["price-ema20"]}),
         row=3,
         col=1,
     )
     fig.add_trace(
         go.Scatter(x=frame.index, y=signal_line, mode="lines", name="Signal",
-                   line={"width": 1.2, "color": "#f59e0b"}),
+                   line={"width": 1.2, "color": _t["price-ema50"]}),
         row=3,
         col=1,
     )
@@ -11668,12 +11769,12 @@ def build_price_figure(data: pd.DataFrame | None, ticker: str, timeframe: str,
     rsi = compute_rsi(frame["Close"])
     fig.add_trace(
         go.Scatter(x=frame.index, y=rsi, mode="lines", name="RSI (14)",
-                   line={"width": 1.4, "color": "#7c3aed"}),
+                   line={"width": 1.4, "color": _t["price-ema200"]}),
         row=4,
         col=1,
     )
-    fig.add_hline(y=70, line_dash="dash", line_color="#dc2626", row=4, col=1)
-    fig.add_hline(y=30, line_dash="dash", line_color="#16a34a", row=4, col=1)
+    fig.add_hline(y=70, line_dash="dash", line_color=_t["price-down"], row=4, col=1)
+    fig.add_hline(y=30, line_dash="dash", line_color=_t["price-up"], row=4, col=1)
 
     fig.update_layout(
         height=900,
@@ -11681,18 +11782,18 @@ def build_price_figure(data: pd.DataFrame | None, ticker: str, timeframe: str,
         hovermode="x unified",
         legend={"orientation": "h", "y": 1.02, "x": 0},
         xaxis_rangeslider_visible=False,
-        template="plotly_dark",
-        paper_bgcolor="#0d121a",
-        plot_bgcolor="#0d121a",
+        template=PLOT_TEMPLATES.get(_theme_name(), "plotly_dark"),
+        paper_bgcolor=_t["plot-bg"],
+        plot_bgcolor=_t["plot-bg"],
         font={"family": '"IBM Plex Sans Thai", "Inter", sans-serif',
-              "color": "#e6edf3"},
-        hoverlabel={"bgcolor": "#141923", "bordercolor": "#3a4659",
-                    "font": {"color": "#e6edf3"}},
+              "color": _t["text"]},
+        hoverlabel={"bgcolor": _t["panel"], "bordercolor": _t["border-strong"],
+                    "font": {"color": _t["text"]}},
     )
-    fig.update_xaxes(gridcolor="#1c2433", linecolor="#232c3d",
-                     zerolinecolor="#1c2433")
-    fig.update_yaxes(gridcolor="#1c2433", linecolor="#232c3d",
-                     zerolinecolor="#1c2433")
+    fig.update_xaxes(gridcolor=_t["plot-grid"], linecolor=_t["plot-axis"],
+                     zerolinecolor=_t["plot-grid"])
+    fig.update_yaxes(gridcolor=_t["plot-grid"], linecolor=_t["plot-axis"],
+                     zerolinecolor=_t["plot-grid"])
     fig.update_yaxes(title_text="Price", row=1, col=1)
     fig.update_yaxes(title_text="Volume", row=2, col=1)
     fig.update_yaxes(title_text="MACD", row=3, col=1)
@@ -11742,7 +11843,7 @@ def render_price_chart(ticker: str) -> None:
     if figure is None:
         st.info("ยังไม่สามารถสร้างกราฟราคาได้จากข้อมูลที่มี")
         return
-    st.plotly_chart(figure, use_container_width=True)
+    st.plotly_chart(figure, use_container_width=True, theme=None)
 
 
 def _safe_float(value) -> float | None:
@@ -12292,7 +12393,7 @@ def render_market_snapshot(snapshot: dict | None) -> None:
             f'style="width:{_pos:.1f}%"></div>'
             f'<div class="fin-range-dot" style="left:{_pos:.1f}%"></div></div>'
             f'<div class="fin-range-meta tabular"><span>จุดต่ำ {low:,.2f}</span>'
-            f'<span style="color:#4ade80;font-weight:600;">'
+            f'<span style="color:var(--fin-pos-text);font-weight:600;">'
             f'{_pos:.1f}% · ตำแหน่งกรอบ</span></div></div>'
         )
     else:
@@ -12458,8 +12559,8 @@ def render_company_identity(ticker: str, company_name: str) -> None:
         metadata_parts.append(
             '<span style="display:inline-flex;align-items:center;'
             "padding:2px 8px;border-radius:999px;"
-            "border:1px solid rgba(128,128,128,0.28);"
-            "background:rgba(128,128,128,0.08);"
+            "border:1px solid var(--fin-meta-border);"
+            "background:var(--fin-meta-bg);"
             "font-size:0.84rem;line-height:1.25;opacity:0.9;"
             f'white-space:nowrap;">{html.escape(str(text))}</span>'
         )
@@ -12488,7 +12589,7 @@ def render_company_identity(ticker: str, company_name: str) -> None:
         '<div style="width:60px;height:60px;flex:0 0 60px;box-sizing:border-box;'
         'padding:4px;border-radius:14px;overflow:hidden;display:flex;'
         'align-items:center;justify-content:center;'
-        'border:1px solid rgba(128,128,128,0.28);background:rgba(255,255,255,0.04);">'
+        'border:1px solid var(--fin-meta-border);background:var(--fin-logo-bg);">'
         f'{logo_html}</div>'
         '<div style="min-width:0;">'
         '<div style="font-size:2rem;font-weight:700;line-height:1.15;'
@@ -12578,11 +12679,11 @@ NEWS_CSS = """
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap');
 .news-card {
   font-family: "IBM Plex Sans Thai", "Inter", "Noto Sans Thai", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  border: 1px solid var(--border-color, #2a3342);
+  border: 1px solid var(--fin-border);
   border-radius: 14px;
   overflow: hidden;
-  background: var(--secondary-background-color, #141923);
-  color: var(--text-color, #e6edf3);
+  background: var(--fin-panel);
+  color: var(--fin-text);
   min-height: 430px;
   display: flex;
   flex-direction: column;
@@ -12592,7 +12693,7 @@ NEWS_CSS = """
   position: relative;
   width: 100%;
   aspect-ratio: 16 / 9;
-  background: linear-gradient(135deg, #1b2230, #141923);
+  background: linear-gradient(135deg, var(--fin-surface), var(--fin-panel));
   overflow: hidden;
 }
 .news-image-fallback {
@@ -12606,7 +12707,7 @@ NEWS_CSS = """
   font-size: .82rem;
   font-weight: 600;
   letter-spacing: .02em;
-  color: #8b949e;
+  color: var(--fin-muted);
 }
 .news-image-wrap img {
   position: absolute;
@@ -12624,17 +12725,17 @@ NEWS_CSS = """
   border-radius: 999px;
   font-size: .72rem;
   font-weight: 600;
-  background: rgba(59,130,246,.12);
-  color: #2563eb;
+  background: var(--fin-news-badge-bg);
+  color: var(--fin-news-badge-text);
 }
-.news-meta { font-size: .78rem; color: var(--text-color, #64748b); opacity: .68; }
+.news-meta { font-size: .78rem; color: var(--fin-faint); opacity: .68; }
 .news-title-th { font-size: 1.05rem; font-weight: 600; line-height: 1.65; margin: .15rem 0; }
 .news-original { font-size: .88rem; line-height: 1.65; opacity: .66; }
 .news-summary { font-size: .88rem; line-height: 1.65; opacity: .82; }
 .news-link {
   margin-top: auto;
   padding-top: .55rem;
-  color: #38bdf8;
+  color: var(--fin-accent);
   font-size: .85rem;
   font-weight: 600;
   text-decoration: none;
@@ -14256,9 +14357,9 @@ def render_stock_analysis() -> None:
                 padding: 0.35rem 0.45rem;
                 min-height: 4.2rem;
                 box-sizing: border-box;
-                border: 1px solid #2a3342;
+                border: 1px solid var(--fin-border);
                 border-radius: 8px;
-                background: #141923;
+                background: var(--fin-panel);
                 overflow: visible;
             }
             .st-key-overview_multiples_compact [data-testid="stMarkdownContainer"] p {
@@ -14274,7 +14375,7 @@ def render_stock_analysis() -> None:
                 margin-top: 0.85rem;
                 padding-top: 0.6rem;
                 padding-left: 2px;
-                border-top: 1px solid #2a3342;
+                border-top: 1px solid var(--fin-border);
                 overflow: visible;
             }
             .st-key-overview_multiples_compact [data-testid="stExpander"] {
@@ -14394,12 +14495,18 @@ def render_stock_analysis() -> None:
 
 def main() -> None:
     st.set_page_config(page_title="Stock Analysis Platform", layout="wide")
-    st.markdown(_GLOBAL_DARK_CSS, unsafe_allow_html=True)
+    # R5.8: inject per-theme CSS variables first, then the global var-driven CSS
+    st.markdown(css_vars(_theme_name()) + _GLOBAL_DARK_CSS, unsafe_allow_html=True)
     init_db()
     query_ticker = consume_ticker_query_param()
     auto_refresh_macro_indicators_once()
     auto_refresh_yahoo_portfolio_once()
     st.sidebar.title("Stock Analysis")
+    st.sidebar.selectbox(
+        "Theme", list(THEMES.keys()),
+        index=list(THEMES.keys()).index(DEFAULT_THEME),
+        key="theme",
+    )
     nav_options = ["Market Overview", "Stock Analysis", "Stock Ranking",
                    "สถานะข้อมูล"]
     if query_ticker and query_ticker in {
