@@ -738,6 +738,40 @@ def _as_date(value) -> date | None:
         return None
 
 
+def _safe_filing_attr(filing, *names):
+    """Read the first present filing attribute without letting a property raise.
+
+    edgartools 6.6 FilingHomepage.period_of_report does ``_, _, period =
+    self.get_filing_dates()``; old filings whose cover page lacks
+    ``formGrouping`` make get_filing_dates() return None and the property raises
+    TypeError. Callers must fall back to report_date/period_end_date.
+    """
+    for name in names:
+        try:
+            value = getattr(filing, name)
+        except Exception:
+            continue
+        if callable(value):
+            try:
+                value = value()
+            except Exception:
+                continue
+        if value is not None and str(value).strip() != "":
+            return value
+    return None
+
+
+def _filing_period_end_date(filing) -> date | None:
+    """Safe period-of-report date: period_of_report → report_date → period_end_date."""
+    return _as_date(_safe_filing_attr(
+        filing, "period_of_report", "report_date", "period_end_date", "period_end"
+    ))
+
+
+def _filing_filed_date(filing) -> date | None:
+    return _as_date(_safe_filing_attr(filing, "filing_date", "filed_date"))
+
+
 def _normalize_taxonomy(value: str | None) -> str:
     key = (value or "").strip().lower()
     if key in ("us-gaap", "ifrs-full", "dei"):
@@ -2038,8 +2072,8 @@ def _extract_filing_facts(
 ) -> _FilingFacts:
     accession = getattr(filing, "accession_no", "") or ""
     form_type = getattr(filing, "form", "") or ""
-    filed = _as_date(getattr(filing, "filing_date", None))
-    period_end = _as_date(getattr(filing, "period_of_report", None))
+    filed = _filing_filed_date(filing)
+    period_end = _filing_period_end_date(filing)
     base = _FilingFacts(filing, accession, form_type, filed, period_end, [], "queued")
 
     if not parse:
@@ -2987,7 +3021,7 @@ def _parse_6k_statement_html(
 
 def _facts_from_6k_html(filing, reporting_currency: str, local_index: int) -> tuple[list[RawFact], str]:
     """สแกนเอกสารแนบ 6-K เพื่อหางบการเงิน HTML; ข้ามประกาศปันผล/ยอดขายรายเดือน"""
-    period_end = _as_date(getattr(filing, "period_of_report", None))
+    period_end = _filing_period_end_date(filing)
     if period_end is None:
         return [], "6-K not a quarterly financial statement"
 
@@ -6535,37 +6569,13 @@ def backfill_market_dividends(tickers: Iterable[str] | None = None) -> dict:
 def _filing_period_keys(filing) -> list[str]:
     """Extract comparable filing period keys from an edgartools filing."""
     keys: list[str] = []
-    for attribute in ("period_of_report", "period_end_date", "period_end",
-                      "report_date"):
-        value = getattr(filing, attribute, None)
-        if callable(value):
-            try:
-                value = value()
-            except Exception:
-                value = None
-        if value is None:
-            continue
-        parsed = _as_date(value)
-        if parsed is not None:
-            keys.append("end:" + parsed.isoformat())
-            break
-    for fiscal_year_attr, fiscal_period_attr in (
-        ("fiscal_year", "fiscal_period"),
-    ):
-        fy = getattr(filing, fiscal_year_attr, None)
-        fp = getattr(filing, fiscal_period_attr, None)
-        if callable(fy):
-            try:
-                fy = fy()
-            except Exception:
-                fy = None
-        if callable(fp):
-            try:
-                fp = fp()
-            except Exception:
-                fp = None
-        if fy is not None and fp:
-            keys.append(f"fp:{fy}:{str(fp).upper()}")
+    period_end = _filing_period_end_date(filing)
+    if period_end is not None:
+        keys.append("end:" + period_end.isoformat())
+    fy = _safe_filing_attr(filing, "fiscal_year")
+    fp = _safe_filing_attr(filing, "fiscal_period")
+    if fy is not None and fp:
+        keys.append(f"fp:{fy}:{str(fp).upper()}")
     return keys
 
 
@@ -6929,14 +6939,8 @@ def _adr_poll_due(state: dict, fye_mmdd: str | None, now: datetime | None = None
 
 
 def _filing_attr(filing, *names, default=None):
-    for name in names:
-        try:
-            value = getattr(filing, name)
-        except Exception:
-            value = None
-        if value is not None and str(value).strip() != "":
-            return value
-    return default
+    value = _safe_filing_attr(filing, *names)
+    return value if value is not None else default
 
 
 def fetch_latest_adr_annual_metadata(ticker: str) -> dict | None:
@@ -6955,8 +6959,8 @@ def fetch_latest_adr_annual_metadata(ticker: str) -> dict | None:
         if not filings:
             continue
         filing = filings[0]
-        period_end = _as_date(_filing_attr(filing, "period_of_report", "period_end_date"))
-        filed_date = _as_date(_filing_attr(filing, "filing_date", "filed_date"))
+        period_end = _filing_period_end_date(filing)
+        filed_date = _filing_filed_date(filing)
         accession = str(_filing_accession_number(filing) or "").strip()
         if not accession:
             continue
@@ -6986,7 +6990,7 @@ def fetch_latest_adr_quarter_metadata(ticker: str) -> dict | None:
             filings = []
         today = _today_utc().date()
         for filing in filings:
-            period_end = _as_date(_filing_attr(filing, "period_of_report", "period_end_date"))
+            period_end = _filing_period_end_date(filing)
             if period_end is None or period_end.month not in (3, 6, 9, 12):
                 continue
             if period_end.day < 20:
@@ -6996,7 +7000,7 @@ def fetch_latest_adr_quarter_metadata(ticker: str) -> dict | None:
             accession = str(_filing_accession_number(filing) or "").strip()
             if not accession:
                 continue
-            filed_date = _as_date(_filing_attr(filing, "filing_date", "filed_date")) or date.min
+            filed_date = _filing_filed_date(filing) or date.min
             if filed_date != date.min and period_end > filed_date:
                 continue
             candidates.append({

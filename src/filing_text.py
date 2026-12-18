@@ -59,7 +59,10 @@ def _filing_field(filing: Any, *names: str) -> Any:
                 return filing.get(name)
         return None
     for name in names:
-        value = getattr(filing, name, None)
+        try:
+            value = getattr(filing, name, None)
+        except Exception:
+            continue
         if value is not None:
             return value
     return None
@@ -821,8 +824,8 @@ def fetch_latest_annual_filing(
     )
     filed_date = _iso_date(_filing_field(filing, "filing_date", "filed_date"))
     period_of_report = _iso_date(
-        _filing_field(filing, "period_of_report", "period_end_date",
-                      "period_end")
+        _filing_field(filing, "period_of_report", "report_date",
+                      "period_end_date", "period_end")
     )
     return {
         "ticker": ticker,

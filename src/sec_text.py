@@ -256,11 +256,21 @@ def extract_filing_narrative(ticker: str, filing_text: str | None = None) -> dic
         if text is None:
             text = filing.text()
         parsed = extract_narrative_from_text(text, filing.form)
+        period_value = None
+        for period_attr in ("period_of_report", "report_date",
+                            "period_end_date", "period_end"):
+            try:
+                candidate = getattr(filing, period_attr, None)
+            except Exception:
+                candidate = None
+            if candidate is not None and str(candidate).strip():
+                period_value = candidate
+                break
         return {
             "ticker": ticker,
             "form_type": filing.form,
             "accession_number": filing.accession_number,
-            "period_end": str(filing.period_of_report or "")[:10] or None,
+            "period_end": str(period_value or "")[:10] or None,
             "filing_url": getattr(filing, "homepage_url", None),
             **parsed,
         }
