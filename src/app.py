@@ -168,6 +168,14 @@ from src.themes import (  # noqa: E402
     css_vars,
     plot_theme,
 )
+from src.market_quality import (  # noqa: E402
+    SNAPSHOT_NOTE_PREFIX,
+    build_mc_share_flag,
+    mc_share_divergence,
+    merge_quality_notes,
+    multiclass_evidence,
+    parse_snapshot_note,
+)
 
 
 def _theme_name() -> str:
@@ -12015,20 +12023,12 @@ def _fetch_yahoo_snapshot(ticker: str) -> dict | None:
     }
 
 
-YAHOO_SNAPSHOT_NOTE_PREFIX = "__YAHOO_SNAPSHOT_JSON__:"
+YAHOO_SNAPSHOT_NOTE_PREFIX = SNAPSHOT_NOTE_PREFIX
 
 
 def _parse_yahoo_snapshot_note(note) -> dict:
-    if not note:
-        return {}
-    text = str(note)
-    if text.startswith(YAHOO_SNAPSHOT_NOTE_PREFIX):
-        text = text[len(YAHOO_SNAPSHOT_NOTE_PREFIX):]
-    try:
-        parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception:
-        return {}
+    """Extract the snapshot JSON from quality_notes (tolerant of trailing flags)."""
+    return parse_snapshot_note(note)
 
 
 def _clean_snapshot_payload(snapshot: dict | None) -> dict:
@@ -12173,18 +12173,33 @@ def _persist_yahoo_snapshot_to_market_daily(
     conn = get_connection()
     try:
         row = conn.execute(
-            "SELECT price_date, quality_notes FROM market_daily WHERE ticker=?"
+            "SELECT price_date, quality_notes, close_price_usd,"
+            " shares_outstanding, market_cap_usd FROM market_daily WHERE ticker=?"
             " ORDER BY price_date DESC LIMIT 1",
             (ticker,),
         ).fetchone()
         note_text = YAHOO_SNAPSHOT_NOTE_PREFIX + json.dumps(
             snap, ensure_ascii=False, default=str
         )
+        existing_notes = row["quality_notes"] if row is not None else None
         now_text = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        _evidence = multiclass_evidence(conn, ticker)
         if row is None:
             price = _safe_float(snap.get("price"))
             if price is None:
                 return False
+            _snap_shares = _safe_float(snap.get("shares_outstanding"))
+            _snap_mc = _safe_float(snap.get("market_cap"))
+            _div = mc_share_divergence(price, _snap_mc, _snap_shares)
+            _flag = build_mc_share_flag(
+                price, _snap_mc, _snap_shares, multiclass_evidence=_evidence
+            )
+            merged_notes = merge_quality_notes(
+                existing_notes,
+                snapshot_note=note_text,
+                flag=_flag,
+                clear_flag=(_div is not None),
+            )
             cols = [
                 "ticker", "price_date", "close_price_local", "fx_to_usd",
                 "close_price_usd", "shares_outstanding", "market_cap_usd",
@@ -12195,12 +12210,12 @@ def _persist_yahoo_snapshot_to_market_daily(
             ]
             vals = [
                 ticker, str(snap.get("price_date") or date.today().isoformat()),
-                price, 1.0, price, _safe_float(snap.get("shares_outstanding")),
-                _safe_float(snap.get("market_cap")), _safe_float(snap.get("beta")),
+                price, 1.0, price, _snap_shares,
+                _snap_mc, _safe_float(snap.get("beta")),
                 _safe_float(snap.get("forward_eps")),
                 _safe_float(snap.get("growth_estimate")),
                 snap.get("next_earnings_date") or snap.get("earnings_date"),
-                "yfinance", "OK", note_text, now_text,
+                "yfinance", "OK", merged_notes, now_text,
                 _safe_float(snap.get("dividend_yield")),
                 _safe_float(snap.get("dividend_rate")),
                 _safe_float(snap.get("five_year_avg_yield")),
@@ -12213,8 +12228,25 @@ def _persist_yahoo_snapshot_to_market_daily(
             )
         else:
             existing = dict(row)
+            # effective post-update values (snapshot wins when update_core)
+            _eff_price = _safe_float(snap.get("price")) if update_core else None
+            _eff_mc = _safe_float(snap.get("market_cap")) if update_core else None
+            _eff_shares = _safe_float(snap.get("shares_outstanding")) if update_core else None
+            _eff_price = _eff_price if _eff_price is not None else _safe_float(existing.get("close_price_usd"))
+            _eff_mc = _eff_mc if _eff_mc is not None else _safe_float(existing.get("market_cap_usd"))
+            _eff_shares = _eff_shares if _eff_shares is not None else _safe_float(existing.get("shares_outstanding"))
+            _div = mc_share_divergence(_eff_price, _eff_mc, _eff_shares)
+            _flag = build_mc_share_flag(
+                _eff_price, _eff_mc, _eff_shares, multiclass_evidence=_evidence
+            )
+            merged_notes = merge_quality_notes(
+                existing_notes,
+                snapshot_note=note_text,
+                flag=_flag,
+                clear_flag=(_div is not None),
+            )
             updates = ["quality_notes=?", "fetched_at=?"]
-            params: list = [note_text, now_text]
+            params: list = [merged_notes, now_text]
             if update_core:
                 mapping = [
                     ("price", "close_price_usd"),

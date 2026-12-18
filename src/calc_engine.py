@@ -3418,6 +3418,24 @@ def _latest_basic_wa_any_period(conn, ticker: str) -> float | None:
     return _f(row[0]) if row else None
 
 
+def _latest_diluted_q(conn, ticker: str) -> float | None:
+    """Newest quarterly weighted-average diluted shares (Tier 1 fallback).
+
+    Used only when no FY diluted_wa row exists (e.g. a 10-Q-only new filer
+    such as SPCX). NOTE: loss-making filers report diluted_wa == basic_wa
+    (anti-dilutive securities excluded), so this fallback can understate the
+    fully-diluted share count for such companies.
+    """
+    row = conn.execute(
+        "SELECT value_usd FROM canonical_financials"
+        " WHERE ticker=? AND statement_type='IS' AND line_item='shares_diluted_wa'"
+        " AND period_type='Q' AND value_usd IS NOT NULL"
+        " ORDER BY period_end_date DESC, value_usd DESC LIMIT 1",
+        (ticker.upper(),),
+    ).fetchone()
+    return _f(row[0]) if row else None
+
+
 def _latest_macro(conn, series_code: str) -> float | None:
     row = conn.execute(
         "SELECT value FROM macro_rates WHERE series_code=? ORDER BY observation_date DESC LIMIT 1",
@@ -3480,6 +3498,9 @@ def _non_adr_share_denominator_override(
     than 3% (otherwise fail closed); (b) upward-only — a diluted-derived
     target is returned only when market_shares < 0.97 * diluted_total, and a
     rejected diluted target never falls through to market_cap / price.
+    Tier 1: when no FY diluted row exists (no 10-K), the latest quarterly
+    diluted_wa is used instead (once at the top; any failure still returns
+    None and never falls through to market_cap / price).
     """
     try:
         security_type = str(company["security_type"] or "").strip().upper()
@@ -3536,6 +3557,15 @@ def _non_adr_share_denominator_override(
         diluted_total = (
             diluted / ratio if diluted is not None and diluted > 0 else None
         )
+        # Tier 1: no FY (10-K) diluted row (e.g. 10-Q-only new filer such as
+        # SPCX) -> fall back to the latest quarterly diluted_wa under the same
+        # guards below. NOTE: loss-making filers with basic == diluted
+        # (anti-dilutive securities excluded) report an understated diluted_wa,
+        # so this fallback can understate the fully-diluted count too.
+        if diluted_total is None:
+            qdil = _latest_diluted_q(conn, ticker)
+            if qdil is not None and qdil > 0:
+                diluted_total = qdil / ratio
         price = _f(market["close_price_usd"]) if market is not None else None
         market_cap = _f(market["market_cap_usd"]) if market is not None else None
         market_cap_per_share = (

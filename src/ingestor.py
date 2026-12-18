@@ -68,6 +68,12 @@ from src.database import (
     upsert_product_showcase, upsert_revenue_segment, upsert_segment_kpi,
 )
 from src import product_summary
+from src.market_quality import (
+    build_mc_share_flag,
+    mc_share_divergence,
+    merge_quality_notes,
+    multiclass_evidence,
+)
 
 ENGINE_VERSION = "step4-0.4.0"
 DEFAULT_SEC_IDENTITY = "StockAnalysisLocal research@stockanalysis.local"
@@ -5984,6 +5990,43 @@ def stamp_portfolio_yahoo_refresh_timestamp(db_path=None, now_utc=None) -> bool:
                 pass
 
 
+def _apply_mc_share_flag_to_row(conn, row: dict) -> None:
+    """Tier 1: merge MC_SHARES_INCONSISTENT into a prepared market_daily row.
+
+    Computed from the row's own Yahoo fields (close_price_usd / market_cap_usd
+    / shares_outstanding) plus multiclass_evidence(); preserves any existing
+    snapshot JSON / plain notes in quality_notes. Never raises — a missing
+    canonical table (new ticker / temp test DB) just yields evidence=None.
+    """
+    ticker = row.get("ticker")
+    price_date = row.get("price_date")
+    existing_notes = None
+    try:
+        existing = conn.execute(
+            "SELECT quality_notes FROM market_daily WHERE ticker=? AND price_date=?",
+            (ticker, price_date),
+        ).fetchone()
+        existing_notes = existing[0] if existing is not None else None
+    except sqlite3.Error:
+        existing_notes = None
+    divergence = mc_share_divergence(
+        row.get("close_price_usd"), row.get("market_cap_usd"), row.get("shares_outstanding")
+    )
+    flag = build_mc_share_flag(
+        row.get("close_price_usd"), row.get("market_cap_usd"), row.get("shares_outstanding"),
+        multiclass_evidence=multiclass_evidence(conn, str(ticker or "")),
+    )
+    seed = existing_notes
+    plain_note = row.get("quality_notes")
+    if plain_note and plain_note not in (seed or ""):
+        seed = f"{seed} | {plain_note}" if seed else plain_note
+    row["quality_notes"] = merge_quality_notes(
+        seed,
+        flag=flag,
+        clear_flag=(divergence is not None),
+    )
+
+
 def refresh_yahoo_portfolio_batch(
     tickers: Iterable[str],
     include_dividends: bool = True,
@@ -6142,6 +6185,7 @@ def refresh_yahoo_portfolio_batch(
         verify_schema_contract(conn)
         conn.execute("BEGIN IMMEDIATE")
         for row in prepared:
+            _apply_mc_share_flag_to_row(conn, row)
             columns = list(MARKET_COLUMNS)
             placeholders = ",".join("?" for _ in columns)
             conn.execute(
@@ -6322,6 +6366,7 @@ def pipeline_market_daily(tickers: Iterable[str]) -> dict:
         verify_schema_contract(conn)
         conn.execute("BEGIN IMMEDIATE")
         for row in prepared:
+            _apply_mc_share_flag_to_row(conn, row)
             columns = list(MARKET_COLUMNS)
             placeholders = ",".join("?" for _ in columns)
             conn.execute(
