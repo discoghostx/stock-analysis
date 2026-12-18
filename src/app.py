@@ -27,9 +27,16 @@ import os
 from decimal import Decimal, ROUND_HALF_UP
 import re
 import sqlite3
+import subprocess
 import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
+
+try:
+    from zoneinfo import ZoneInfo
+    _BANGKOK_TZ = ZoneInfo("Asia/Bangkok")
+except Exception:  # pragma: no cover - tzdata unavailable fallback (Thailand = UTC+7, no DST)
+    _BANGKOK_TZ = timezone(timedelta(hours=7))
 
 import numpy as np
 import pandas as pd
@@ -99,6 +106,7 @@ from src.canonical import (  # noqa: E402
 )
 from src.database import (  # noqa: E402
     DEFAULT_DB_PATH,
+    SCHEMA_VERSION,
     delete_ai_analysis,
     delete_ticker_assumptions,
     get_connection,
@@ -1775,7 +1783,7 @@ def cached_dcf_fair_value(ticker: str, mode: str | None = None) -> dict | None:
         return None
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner=False)
 def cached_sector_fair_value(ticker: str) -> dict | None:
     try:
         return calculate_sector_fair_value(ticker)
@@ -4345,7 +4353,12 @@ _load_market_ticker_strip_cached = _load_market_ticker_groups_cached
 def load_market_ticker_groups(allow_network: bool | None = None) -> list[dict]:
     """Load all 4 stacked market groups with 1-hour TTL cache + fallbacks."""
     if allow_network is None:
-        allow_network = not skip_enabled("STOCK_APP_SKIP_MARKET_TICKER_STRIP")
+        # Ticker strip is RAM-only display data (cached @st.cache_data 1h; never
+        # writes SQLite/files) so STOCK_APP_READ_ONLY=1 does NOT disable live
+        # Yahoo here — only an explicit STOCK_APP_SKIP_MARKET_TICKER_STRIP=1 does.
+        allow_network = (
+            os.environ.get("STOCK_APP_SKIP_MARKET_TICKER_STRIP", "").strip() != "1"
+        )
     cached = _load_market_ticker_groups_cached(bool(allow_network))
     return [
         {
@@ -4705,17 +4718,114 @@ MARKET_HEATMAP_TIMEFRAMES = ("1D", "5D", "1M", "YTD")
 
 
 def _fallback_market_heatmap_item(ticker: str) -> dict:
+    """Neutral placeholder when neither Yahoo nor SQLite has real data.
+
+    Keeps every numeric field None (never 0.0 / $1) so the UI renders -- / N/A;
+    the treemap still draws a 1.0-size box via _heatmap_row_cap for sizing only.
+    """
     return {
         "ticker": ticker,
         "sector": "Other",
         "industry": "General",
-        "market_cap": 1.0,
+        "market_cap": None,
         "price": None,
-        "returns": {"1D": 0.0, "5D": 0.0, "1M": 0.0, "YTD": 0.0},
-        "return_1d": 0.0,
-        "return_5d": 0.0,
-        "return_1m": 0.0,
-        "return_ytd": 0.0,
+        "returns": {"1D": None, "5D": None, "1M": None, "YTD": None},
+        "return_1d": None,
+        "return_5d": None,
+        "return_1m": None,
+        "return_ytd": None,
+        "source": "unavailable",
+        "as_of": None,
+    }
+
+
+def _sqlite_snapshot_heatmap_item(ticker: str) -> dict | None:
+    """Read-only fallback from market_daily / __YAHOO_SNAPSHOT_JSON__ (no writes).
+
+    Prefers the latest row that carries a snapshot JSON (sector, industry,
+    market_cap, price, 1D change_pct); otherwise uses the latest market_daily
+    price row only. 5D / 1M / YTD are always None here (no real history stored).
+    """
+    ticker = str(ticker or "").upper()
+    conn = None
+    row = None
+    try:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT price_date, fetched_at, close_price_usd, close_price_local,"
+                " market_cap_usd, quality_notes FROM market_daily"
+                " WHERE ticker=?"
+                " ORDER BY CASE WHEN quality_notes LIKE '%__YAHOO_SNAPSHOT_JSON__%'"
+                " THEN 0 ELSE 1 END, price_date DESC, fetched_at DESC LIMIT 1",
+                (ticker,),
+            ).fetchone()
+        except Exception:
+            row = conn.execute(
+                "SELECT price_date, close_price_usd, close_price_local,"
+                " market_cap_usd, quality_notes FROM market_daily"
+                " WHERE ticker=? AND quality_notes LIKE '%__YAHOO_SNAPSHOT_JSON__%'"
+                " ORDER BY price_date DESC LIMIT 1",
+                (ticker,),
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT price_date, close_price_usd, close_price_local,"
+                    " market_cap_usd, quality_notes FROM market_daily"
+                    " WHERE ticker=? ORDER BY price_date DESC LIMIT 1",
+                    (ticker,),
+                ).fetchone()
+    except Exception:
+        row = None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    if row is None:
+        return None
+    data = dict(row)
+    extras = _parse_yahoo_snapshot_note(data.get("quality_notes"))
+    sector = str(extras.get("sector") or "").strip() or "Other"
+    industry = str(extras.get("industry") or "").strip() or "General"
+    market_cap = _coerce_float(data.get("market_cap_usd"))
+    if market_cap is None or market_cap <= 0:
+        market_cap = _coerce_float(extras.get("market_cap"))
+    if market_cap is not None and market_cap <= 0:
+        market_cap = None
+    price = _coerce_float(data.get("close_price_usd"))
+    if price is None:
+        price = _coerce_float(data.get("close_price_local"))
+    if price is None:
+        price = _coerce_float(extras.get("price"))
+    change_1d = _coerce_float(extras.get("change_pct"))
+    if change_1d is None:
+        previous = _coerce_float(extras.get("previous_close"))
+        if price is not None and previous not in (None, 0):
+            change_1d = (price - previous) / abs(previous) * 100.0
+    price_date = data.get("price_date")
+    fetched_at = data.get("fetched_at")
+    as_of_parts = []
+    if price_date:
+        as_of_parts.append(str(price_date))
+    if fetched_at:
+        as_of_parts.append(f"fetched {fetched_at}")
+    return {
+        "ticker": ticker,
+        "sector": sector,
+        "industry": industry,
+        "market_cap": market_cap,
+        "price": price,
+        "returns": {"1D": change_1d, "5D": None, "1M": None, "YTD": None},
+        "return_1d": change_1d,
+        "return_5d": None,
+        "return_1m": None,
+        "return_ytd": None,
+        "source": "sqlite_snapshot",
+        "as_of": " · ".join(as_of_parts) or None,
+        "price_date": price_date,
+        "fetched_at": fetched_at,
     }
 
 
@@ -4759,13 +4869,13 @@ def _extract_close_series_with_dates(history) -> tuple[list[float], list]:
         return [], []
 
 
-def _pct_return_from_base(latest: float | None, base: float | None) -> float:
+def _pct_return_from_base(latest: float | None, base: float | None) -> float | None:
     if latest is None or base is None or base == 0:
-        return 0.0
+        return None
     try:
         return float((latest - base) / abs(base) * 100.0)
     except Exception:
-        return 0.0
+        return None
 
 
 def _compute_heatmap_returns(closes: list[float], dates: list, info: dict) -> dict:
@@ -4775,27 +4885,27 @@ def _compute_heatmap_returns(closes: list[float], dates: list, info: dict) -> di
     if len(closes) < 2 or latest is None:
         one_day = _coerce_float(info.get("regularMarketChangePercent"))
         return {
-            "1D": float(one_day or 0.0),
-            "5D": 0.0, "1M": 0.0, "YTD": 0.0,
+            "1D": one_day, "5D": None, "1M": None, "YTD": None,
         }
     r1 = _pct_return_from_base(latest, closes[-2])
-    r5 = _pct_return_from_base(latest, closes[-6] if len(closes) >= 6 else closes[0])
-    r1m = _pct_return_from_base(latest, closes[-22] if len(closes) >= 22 else closes[0])
-    rytd = 0.0
+    # Missing real history -> None (never invent 0.0% / approximate period returns)
+    r5 = _pct_return_from_base(latest, closes[-6]) if len(closes) >= 6 else None
+    r1m = _pct_return_from_base(latest, closes[-22]) if len(closes) >= 22 else None
+    rytd = None
     valid = [(day, close) for day, close in zip(dates, closes) if day is not None]
     if valid:
         last_day, last_close = valid[-1]
         prior_year = [(day, close) for day, close in valid if day.year < last_day.year]
-        base = prior_year[-1][1] if prior_year else valid[0][1]
-        rytd = _pct_return_from_base(last_close, base)
-    else:
-        rytd = _pct_return_from_base(latest, closes[0])
+        if prior_year:
+            rytd = _pct_return_from_base(last_close, prior_year[-1][1])
     return {"1D": r1, "5D": r5, "1M": r1m, "YTD": rytd}
 
 
-def _fetch_market_heatmap_item(ticker: str) -> dict:
-    """Fetch strictly display-only yfinance data for one ticker."""
-    item = _fallback_market_heatmap_item(ticker)
+def _fetch_market_heatmap_item(ticker: str) -> dict | None:
+    """Fetch strictly display-only yfinance data for one ticker.
+
+    Returns None on failure so the caller can try the read-only SQLite snapshot fallback.
+    """
     ticker_obj = None
     info: dict = {}
     try:
@@ -4807,13 +4917,13 @@ def _fetch_market_heatmap_item(ticker: str) -> dict:
         except Exception:
             info = {}
     except Exception:
-        return item
+        return None
     try:
         sector = str(info.get("sector") or "").strip() or "Other"
         industry = str(info.get("industry") or "").strip() or "General"
         market_cap = _coerce_float(info.get("marketCap"))
-        if market_cap is None or market_cap <= 0:
-            market_cap = 1.0
+        if market_cap is not None and market_cap <= 0:
+            market_cap = None
         history = None
         for period, interval in (("1y", "1d"), ("6mo", "1d"), ("3mo", "1d")):
             try:
@@ -4841,21 +4951,30 @@ def _fetch_market_heatmap_item(ticker: str) -> dict:
             price = _coerce_float(info.get("regularMarketPrice"))
         if price is None and closes:
             price = closes[-1]
+        has_live_data = bool(
+            closes or price is not None or market_cap is not None
+            or sector != "Other" or industry != "General"
+        )
+        if not has_live_data:
+            return None
         returns = _compute_heatmap_returns(closes, dates, info)
-        item.update({
+        valid_days = [day for day in dates if day is not None]
+        return {
+            "ticker": str(ticker or "").upper(),
             "sector": sector,
             "industry": industry,
-            "market_cap": float(market_cap),
+            "market_cap": market_cap,
             "price": price,
             "returns": returns,
             "return_1d": returns["1D"],
             "return_5d": returns["5D"],
             "return_1m": returns["1M"],
             "return_ytd": returns["YTD"],
-        })
-        return item
+            "source": "yfinance",
+            "as_of": str(valid_days[-1]) if valid_days else None,
+        }
     except Exception:
-        return item
+        return None
 
 
 def _load_stored_company_tickers() -> list[str]:
@@ -4887,12 +5006,20 @@ def _build_market_heatmap_items(
 ) -> list[dict]:
     items: list[dict] = []
     for ticker in tickers:
+        item = None
         if allow_network:
             try:
                 item = _fetch_market_heatmap_item(ticker)
             except Exception:
-                item = _fallback_market_heatmap_item(ticker)
-        else:
+                item = None
+        if item is None:
+            # Yahoo failed/skipped: read-only fallback from __YAHOO_SNAPSHOT_JSON__
+            # / market_daily; per-ticker isolation so one failure can't kill the treemap.
+            try:
+                item = _sqlite_snapshot_heatmap_item(ticker)
+            except Exception:
+                item = None
+        if item is None:
             item = _fallback_market_heatmap_item(ticker)
         items.append(item)
     return items
@@ -4916,7 +5043,11 @@ def load_market_heatmap_data(
             str(ticker).strip().upper() for ticker in tickers if str(ticker).strip()
         )
     if allow_network is None:
-        allow_network = not skip_enabled("STOCK_APP_SKIP_MARKET_HEATMAP")
+        # Pattern matches ticker strip: RO enables RAM-only live display data;
+        # only an explicit STOCK_APP_SKIP_MARKET_HEATMAP=1 disables network.
+        allow_network = (
+            os.environ.get("STOCK_APP_SKIP_MARKET_HEATMAP", "").strip() != "1"
+        )
     cached = _load_market_heatmap_data_cached(
         normalized_tickers, bool(allow_network)
     )
@@ -4926,15 +5057,21 @@ def load_market_heatmap_data(
 setattr(load_market_heatmap_data, "clear", _load_market_heatmap_data_cached.clear)
 
 
-def _heatmap_row_cap(row: dict) -> float:
+def _heatmap_row_real_cap(row: dict) -> float | None:
     for key in ("market_cap", "marketCap", "market_cap_usd", "cap"):
         value = _coerce_float(row.get(key))
         if value is not None and value > 0:
             return value
-    return 1.0
+    return None
 
 
-def _heatmap_row_return(row: dict, timeframe: str) -> float:
+def _heatmap_row_cap(row: dict) -> float:
+    """Treemap sizing weight only (placeholder 1.0 when cap is unknown)."""
+    value = _heatmap_row_real_cap(row)
+    return value if value is not None else 1.0
+
+
+def _heatmap_row_return(row: dict, timeframe: str) -> float | None:
     returns = row.get("returns")
     if isinstance(returns, dict):
         for key in (timeframe, timeframe.upper(), timeframe.lower()):
@@ -4948,11 +5085,12 @@ def _heatmap_row_return(row: dict, timeframe: str) -> float:
         parsed = _coerce_float(row.get(key))
         if parsed is not None:
             return parsed
-    parsed = _coerce_float(row.get(timeframe))
-    return parsed if parsed is not None else 0.0
+    return _coerce_float(row.get(timeframe))
 
 
-def _format_heatmap_market_cap(value: float) -> str:
+def _format_heatmap_market_cap(value: float | None) -> str:
+    if value is None:
+        return "--"
     try:
         number = float(value)
     except (TypeError, ValueError):
@@ -4998,20 +5136,27 @@ def build_market_heatmap_figure(rows: list[dict], timeframe: str = "1D"):
         sector_id = f"SECTOR::{sector}"
         industry_map = grouped[sector]
         sector_cap = 0.0
-        prepared: dict[str, list[tuple[str, float, float, str, str, str]]] = {}
+        sector_real_cap = 0.0
+        prepared: dict[str, list[tuple[str, float, float | None, str, str, str, str, str]]] = {}
         for industry in sorted(industry_map):
             leaves = []
             for row in sorted(industry_map[industry],
                               key=lambda r: str(r.get("ticker") or r.get("Ticker") or "")):
                 ticker = str(row.get("ticker") or row.get("Ticker") or "").strip().upper()
                 cap = _heatmap_row_cap(row)
+                real_cap = _heatmap_row_real_cap(row)
                 pct = _heatmap_row_return(row, timeframe)
                 price = _coerce_float(row.get("price") or row.get("Price"))
                 price_text = f"${price:,.2f}" if price is not None else "--"
-                pct_text = f"{pct:+.2f}%"
-                cap_text = _format_heatmap_market_cap(cap)
-                leaves.append((ticker, cap, pct, price_text, pct_text, cap_text))
+                pct_text = f"{pct:+.2f}%" if pct is not None else "N/A"
+                cap_text = _format_heatmap_market_cap(real_cap)
+                source_label = str(row.get("source") or "").strip() or "N/A"
+                as_of_text = str(row.get("as_of") or "").strip() or "--"
+                leaves.append((ticker, cap, pct, price_text, pct_text, cap_text,
+                               source_label, as_of_text))
                 sector_cap += cap
+                if real_cap is not None:
+                    sector_real_cap += real_cap
             prepared[industry] = leaves
         labels.append(sector)
         ids.append(sector_id)
@@ -5019,11 +5164,19 @@ def build_market_heatmap_figure(rows: list[dict], timeframe: str = "1D"):
         values.append(sector_cap)
         colors.append(0.0)
         texts.append(f"<b>{html.escape(sector)}</b>")
-        customdata.append([sector, sector, "", "", "", _format_heatmap_market_cap(sector_cap)])
+        customdata.append([
+            sector, sector, "", "", "",
+            _format_heatmap_market_cap(sector_real_cap if sector_real_cap > 0 else None),
+            "", "",
+        ])
         for industry in sorted(prepared):
             industry_id = f"INDUSTRY::{sector}::{industry}"
             leaves = prepared[industry]
             industry_cap = sum(leaf[1] for leaf in leaves)
+            industry_real_cap = sum(
+                (_heatmap_row_real_cap(row) or 0.0)
+                for row in industry_map[industry]
+            )
             labels.append(industry)
             ids.append(industry_id)
             parents.append(sector_id)
@@ -5032,17 +5185,20 @@ def build_market_heatmap_figure(rows: list[dict], timeframe: str = "1D"):
             texts.append(f"<b>{html.escape(industry)}</b>")
             customdata.append([
                 industry, sector, industry, "", "",
-                _format_heatmap_market_cap(industry_cap),
+                _format_heatmap_market_cap(industry_real_cap if industry_real_cap > 0 else None),
+                "", "",
             ])
-            for ticker, cap, pct, price_text, pct_text, cap_text in leaves:
+            for (ticker, cap, pct, price_text, pct_text, cap_text,
+                 source_label, as_of_text) in leaves:
                 labels.append(ticker)
                 ids.append(f"TICKER::{sector}::{industry}::{ticker}")
                 parents.append(industry_id)
                 values.append(cap)
-                colors.append(pct)
+                colors.append(0.0 if pct is None else pct)
                 texts.append(f"<b>{html.escape(ticker)}</b><br>{pct_text}")
                 customdata.append([
                     ticker, sector, industry, price_text, pct_text, cap_text,
+                    source_label, as_of_text,
                 ])
     figure = go.Figure(go.Treemap(
         type="treemap",
@@ -5080,7 +5236,9 @@ def build_market_heatmap_figure(rows: list[dict], timeframe: str = "1D"):
             "Industry: %{customdata[2]}<br>"
             "Price: %{customdata[3]}<br>"
             "% Change: %{customdata[4]}<br>"
-            "Market Cap: %{customdata[5]}<extra></extra>"
+            "Market Cap: %{customdata[5]}<br>"
+            "Source: %{customdata[6]}<br>"
+            "As Of: %{customdata[7]}<extra></extra>"
         ),
         tiling=dict(pad=2),
         branchvalues="total",
@@ -5712,7 +5870,6 @@ def render_market_overview() -> None:
     latest = load_latest_macro()
     render_sentiment_gauges(latest)
     render_market_heatmap()
-    render_market_overview_company_status()
 
 
 RANKING_SORT_FIELDS = {
@@ -11545,6 +11702,10 @@ def render_revenue_margin(ticker: str) -> None:
 
 PRICE_SOURCE_LABEL = "Powered by Yahoofinance"
 
+# Display-only price history fetch timeout (same 90s as ingestor HTTP_TIMEOUT_SECONDS).
+# Single attempt only — no retry loop on 429/rate limits.
+PRICE_HISTORY_FETCH_TIMEOUT_SECONDS = 90
+
 PRICE_TIMEFRAMES = {
     "1H": {"interval": "1h", "period": "6mo"},
     "1D": {"interval": "1d", "period": "2y"},
@@ -11581,10 +11742,12 @@ def compute_rsi(close: pd.Series, period: int = 14) -> pd.Series:
     return rsi
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner=False)
 def load_ohlcv(ticker: str, timeframe: str) -> pd.DataFrame | None:
-    """OHLCV สำหรับกราฟราคาเท่านั้น — ไม่เขียน DB/ไม่แตะ financial engine"""
-    if skip_enabled("STOCK_APP_SKIP_YAHOO_SNAPSHOT"):
+    """OHLCV สำหรับกราฟราคาเท่านั้น — RAM-only (@st.cache_data 1h), ไม่เขียน DB/ไฟล์"""
+    # Explicit skip only: STOCK_APP_READ_ONLY=1 must NOT block live display-only
+    # chart history; STOCK_APP_SKIP_PRICE_HISTORY=1 disables it directly.
+    if os.environ.get("STOCK_APP_SKIP_PRICE_HISTORY", "").strip() == "1":
         return None
     config = PRICE_TIMEFRAMES.get(timeframe)
     if config is None:
@@ -11594,7 +11757,7 @@ def load_ohlcv(ticker: str, timeframe: str) -> pd.DataFrame | None:
             period=config["period"],
             interval=config["interval"],
             auto_adjust=False,
-            timeout=90,
+            timeout=PRICE_HISTORY_FETCH_TIMEOUT_SECONDS,
         )
     except Exception:
         return None
@@ -11622,8 +11785,16 @@ def _parse_candle_summary_fields(summary: str | None) -> dict:
 
 
 def load_ohlcv_from_sqlite(ticker: str, timeframe: str = "1D") -> pd.DataFrame | None:
-    """Hydrate daily OHLCV immediately from persisted SQLite market_daily rows."""
+    """Hydrate OHLCV from persisted SQLite market_daily rows for the requested timeframe.
+
+    - 1H: returns None (market_daily has daily rows only — never mix daily into 1H)
+    - 1D / ALL: daily rows as stored
+    - 1W / 1M: resampled from daily rows (returns None when fewer than 2 bars result)
+    """
     ticker = str(ticker or "").upper()
+    tf = str(timeframe or "1D").strip().upper()
+    if tf == "1H":
+        return None
     conn = get_connection()
     try:
         rows = conn.execute(
@@ -11674,6 +11845,22 @@ def load_ohlcv_from_sqlite(ticker: str, timeframe: str = "1D") -> pd.DataFrame |
         return None
     frame = pd.DataFrame(points).set_index("Date").sort_index()
     frame = frame[["Open", "High", "Low", "Close", "Volume"]]
+    if tf in ("1W", "1M"):
+        rule = "W-FRI" if tf == "1W" else "ME"
+        try:
+            resampled = (
+                frame.resample(rule)
+                .agg({
+                    "Open": "first", "High": "max", "Low": "min",
+                    "Close": "last", "Volume": "sum",
+                })
+                .dropna(subset=["Open", "High", "Low", "Close"])
+            )
+        except Exception:
+            return None
+        if len(resampled) < 2:
+            return None
+        return resampled
     return frame
 
 
@@ -11693,7 +11880,11 @@ def get_price_history_for_chart(ticker: str, timeframe: str, state=None) -> pd.D
             state[chart_key] = hydrated
     if not state.get(auto_key):
         state[auto_key] = True
-        skip_network = skip_enabled("STOCK_APP_SKIP_YAHOO_SNAPSHOT")
+        # Explicit skip only (same policy as load_ohlcv): RO allows RAM-only
+        # live chart history; STOCK_APP_SKIP_PRICE_HISTORY=1 disables it.
+        skip_network = (
+            os.environ.get("STOCK_APP_SKIP_PRICE_HISTORY", "").strip() == "1"
+        )
         if not skip_network:
             fetched = load_ohlcv(ticker, timeframe)
             if fetched is not None and not fetched.empty:
@@ -12458,11 +12649,16 @@ def render_market_snapshot(snapshot: dict | None) -> None:
             '<span class="fin-chip slate">ไม่มีข้อมูล</span></div>'
         )
     # --- การ์ด 3: Market Cap / Beta ---
+    _beta_chip = (
+        f'<span class="fin-chip slate tabular">β {beta:,.2f}</span>'
+        if beta is not None
+        else '<span class="fin-chip slate tabular">β N/A</span>'
+    )
     _cap_html = (
         f'<div class="fin-snap-card"><div class="fin-snap-title">'
         f'Market Cap / Beta</div>'
         f'<div class="fin-snap-val tabular">{format_market_cap(cap)}</div>'
-        f'<span class="fin-chip slate tabular">β {beta:,.2f}</span></div>'
+        f'{_beta_chip}</div>'
         if cap is not None
         else '<div class="fin-snap-card"><div class="fin-snap-title">'
              'Market Cap / Beta</div><div class="fin-snap-val tabular">N/A</div>'
@@ -14594,15 +14790,321 @@ def render_stock_analysis() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Push Online (desktop-only) — data allowlist = data/stock_analysis.db + data/logos/*.png
+# ---------------------------------------------------------------------------
+
+PUSH_ONLINE_DB_RELPATH = "data/stock_analysis.db"
+PUSH_ONLINE_LOGOS_RELDIR = "data/logos"
+PUSH_ONLINE_ALLOWLIST_PATTERNS = ("data/stock_analysis.db", "data/logos/*.png")
+PUSH_ONLINE_GIT_TIMEOUT_SECONDS = 120
+_PUSH_ONLINE_STATE_KEY = "push_online_confirm_step"
+_PUSH_ONLINE_RESULT_KEY = "push_online_result"
+
+
+def _push_online_repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def _push_online_git(args: list[str], repo_root: Path,
+                     timeout: int = PUSH_ONLINE_GIT_TIMEOUT_SECONDS):
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+
+
+def push_online_last_update_text(repo_root=None) -> str:
+    """'Push Online ครั้งสุดท้าย DD MM YY' (Asia/Bangkok) from git log; '--' on any error."""
+    prefix = "Push Online ครั้งสุดท้าย "
+    root = Path(repo_root) if repo_root is not None else _push_online_repo_root()
+    try:
+        result = _push_online_git(
+            ["log", "-1", "--format=%ct", "--", "data/stock_analysis.db", "data/logos"],
+            root,
+        )
+        if result.returncode != 0:
+            return prefix + "--"
+        raw = (result.stdout or "").strip()
+        if not raw:
+            return prefix + "--"
+        timestamp = int(raw.splitlines()[0].strip())
+        stamp = datetime.fromtimestamp(timestamp, tz=timezone.utc).astimezone(_BANGKOK_TZ)
+        return prefix + stamp.strftime("%d %m %y")
+    except Exception:
+        return prefix + "--"
+
+
+def push_online_allowlist_files(repo_root=None) -> list[str]:
+    """Existing files strictly inside the data allowlist (db + logos/*.png)."""
+    root = Path(repo_root) if repo_root is not None else _push_online_repo_root()
+    files: list[str] = []
+    if (root / PUSH_ONLINE_DB_RELPATH).is_file():
+        files.append(PUSH_ONLINE_DB_RELPATH)
+    logos_dir = root / PUSH_ONLINE_LOGOS_RELDIR
+    if logos_dir.is_dir():
+        for path in sorted(logos_dir.glob("*.png")):
+            if path.is_file():
+                files.append(f"{PUSH_ONLINE_LOGOS_RELDIR}/{path.name}")
+    return files
+
+
+def _push_online_is_allowlisted(path: str) -> bool:
+    p = str(path or "").strip().replace("\\", "/")
+    if p.startswith("./"):
+        p = p[2:]
+    return p == PUSH_ONLINE_DB_RELPATH or (
+        p.startswith(PUSH_ONLINE_LOGOS_RELDIR + "/") and p.lower().endswith(".png")
+    )
+
+
+def _push_online_parse_porcelain(output: str) -> list[str]:
+    changed: list[str] = []
+    for entry in str(output or "").split("\0"):
+        if len(entry) < 4 or entry[2] != " ":
+            continue
+        path = entry[3:].strip().replace("\\", "/")
+        if not _push_online_is_allowlisted(path):
+            continue
+        if path not in changed:
+            changed.append(path)
+    return sorted(changed)
+
+
+def push_online_changed_files(repo_root=None, timeout=None) -> tuple[list[str] | None, str | None]:
+    """Read-only git status limited to allowlist pathspecs -> changed db/logos/*.png."""
+    root = Path(repo_root) if repo_root is not None else _push_online_repo_root()
+    timeout = int(timeout or PUSH_ONLINE_GIT_TIMEOUT_SECONDS)
+    try:
+        result = _push_online_git(
+            ["status", "--porcelain", "-z", "--",
+             PUSH_ONLINE_DB_RELPATH, "data/logos/*.png"],
+            root, timeout=timeout,
+        )
+    except Exception as exc:
+        return None, (f"ตรวจสอบรายการไฟล์ข้อมูลไม่สำเร็จ: {type(exc).__name__}: {exc}"
+                      " — ยังไม่มีการ stage/commit/push")
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip().replace("\n", " ")[:200]
+        return None, ("ตรวจสอบรายการไฟล์ข้อมูลไม่สำเร็จ (git status ล้มเหลว)"
+                      + (f": {detail}" if detail else "")
+                      + " — ยังไม่มีการ stage/commit/push")
+    return _push_online_parse_porcelain(result.stdout), None
+
+
+def push_online_check_db(db_path) -> tuple[bool, str]:
+    """Run PRAGMA wal_checkpoint(TRUNCATE) + integrity_check; ok only if integrity == 'ok'."""
+    path = Path(db_path)
+    if not path.is_file():
+        return False, f"ตรวจสอบฐานข้อมูลไม่ผ่าน: ไม่พบไฟล์ {path} — หยุด Push Online"
+    conn = None
+    try:
+        conn = sqlite3.connect(str(path), timeout=30)
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        row = conn.execute("PRAGMA integrity_check").fetchone()
+        value = str(row[0]).strip() if row else ""
+        if value.lower() != "ok":
+            return False, (
+                f"ตรวจสอบความสมบูรณ์ของฐานข้อมูลไม่ผ่าน (integrity_check = {value or 'N/A'})"
+                " — หยุด Push Online ทันที ยังไม่มีการ stage/commit/push"
+            )
+        return True, "integrity_check = ok"
+    except Exception as exc:
+        return False, (
+            f"ตรวจสอบฐานข้อมูลไม่ผ่าน: {type(exc).__name__}: {exc}"
+            " — หยุด Push Online ทันที ยังไม่มีการ stage/commit/push"
+        )
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _push_online_unstage(repo_root: Path, files: list[str], timeout: int) -> None:
+    if not files:
+        return
+    try:
+        _push_online_git(["reset", "-q", "HEAD", "--", *files], repo_root, timeout=timeout)
+    except Exception:
+        pass
+
+
+def push_online_perform(repo_root=None, db_path=None, timeout=None) -> dict:
+    """Validate DB, then commit + push ONLY allowlisted data files (never src/tests).
+
+    Never uses `git add -A` or `--force`; every git command has a timeout.
+    On commit/push/add failure or timeout -> unstage only the files added by this run.
+    """
+    root = Path(repo_root) if repo_root is not None else _push_online_repo_root()
+    db_file = Path(db_path) if db_path is not None else (root / PUSH_ONLINE_DB_RELPATH)
+    timeout = int(timeout or PUSH_ONLINE_GIT_TIMEOUT_SECONDS)
+    ok, db_msg = push_online_check_db(db_file)
+    if not ok:
+        return {"ok": False, "status": "db_check_failed", "message": db_msg, "files": []}
+    changed, status_err = push_online_changed_files(root, timeout=timeout)
+    if status_err is not None:
+        return {"ok": False, "status": "git_status_failed",
+                "message": status_err, "files": []}
+    changed = [path for path in (changed or []) if _push_online_is_allowlisted(path)]
+    if not changed:
+        return {"ok": True, "status": "up_to_date",
+                "message": ("ข้อมูลเป็นปัจจุบันแล้ว — ไม่มีไฟล์ข้อมูลใน allowlist "
+                            "ที่ต้อง Push Online (ไม่สร้าง empty commit)"),
+                "files": []}
+    stamp = datetime.now(tz=_BANGKOK_TZ).strftime("%d %m %y %H:%M")
+    commit_message = f"data: Push Online {stamp} — stock_analysis.db + logos"
+    added: list[str] = []
+
+    def _fail(status: str, step: str, result=None, timed_out: bool = False):
+        _push_online_unstage(root, added, timeout)
+        if timed_out:
+            detail = f"{step} ใช้เวลานานเกินกำหนด ({timeout} วินาที)"
+        else:
+            raw = ""
+            if result is not None:
+                raw = (result.stderr or result.stdout or "").strip().replace("\n", " ")[:200]
+            detail = f"{step} ล้มเหลว" + (f" ({raw})" if raw else "")
+        return {
+            "ok": False,
+            "status": status,
+            "message": (
+                f"Push Online ไม่สำเร็จ: {detail} — ยกเลิกการ stage เฉพาะไฟล์ข้อมูล"
+                " ที่เพิ่มไว้แล้ว (ไฟล์โค้ด/ไฟล์อื่นที่แก้ค้างไม่ถูกแตะ)"
+            ),
+            "files": list(added),
+        }
+
+    # 1) git add -- <explicit allowlisted files> (never -A)
+    try:
+        add_res = _push_online_git(["add", "--", *changed], root, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        added = list(changed)
+        return _fail("git_add_timeout", "git add", timed_out=True)
+    except Exception as exc:
+        added = list(changed)
+        return _fail("git_add_failed", f"git add ({type(exc).__name__}: {exc})")
+    added = list(changed)
+    if add_res.returncode != 0:
+        return _fail("git_add_failed", "git add", result=add_res)
+
+    # 2) git commit only the allowlisted paths (pathspec prevents including staged code)
+    try:
+        commit_res = _push_online_git(
+            ["commit", "-m", commit_message, "--", *changed], root, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        return _fail("git_commit_timeout", "git commit", timed_out=True)
+    except Exception as exc:
+        return _fail("git_commit_failed", f"git commit ({type(exc).__name__}: {exc})")
+    if commit_res.returncode != 0:
+        return _fail("git_commit_failed", "git commit", result=commit_res)
+
+    # 3) git push (plain push, never --force)
+    try:
+        push_res = _push_online_git(["push"], root, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return _fail("git_push_timeout", "git push", timed_out=True)
+    except Exception as exc:
+        return _fail("git_push_failed", f"git push ({type(exc).__name__}: {exc})")
+    if push_res.returncode != 0:
+        return _fail("git_push_failed", "git push", result=push_res)
+
+    return {
+        "ok": True,
+        "status": "pushed",
+        "message": f"Push Online สำเร็จ — อัปโหลด {len(changed)} ไฟล์ข้อมูลขึ้น GitHub แล้ว",
+        "files": added,
+    }
+
+
+def render_push_online_sidebar() -> None:
+    """Sidebar Push Online button with 2-step confirmation (desktop only)."""
+    if is_read_only():
+        return
+    sidebar = st.sidebar
+    if sidebar.button("Push Online", key="push_online_button"):
+        st.session_state[_PUSH_ONLINE_STATE_KEY] = 1
+        st.session_state.pop(_PUSH_ONLINE_RESULT_KEY, None)
+    step = int(st.session_state.get(_PUSH_ONLINE_STATE_KEY) or 0)
+    if step <= 0:
+        result = st.session_state.get(_PUSH_ONLINE_RESULT_KEY)
+        if isinstance(result, dict) and result.get("message"):
+            if result.get("ok"):
+                sidebar.success(result["message"])
+            else:
+                sidebar.warning(result["message"])
+        return
+    root = _push_online_repo_root()
+    sidebar.markdown("**Push Online — ยืนยัน 2 ขั้นตอน**")
+    sidebar.caption("Allowlist (เท่านั้น): data/stock_analysis.db และ data/logos/*.png")
+    changed, err = push_online_changed_files(root)
+    if err:
+        sidebar.warning(err)
+    elif changed:
+        sidebar.caption("ไฟล์ข้อมูลใน allowlist ที่จะอัปโหลด:")
+        for path in changed:
+            sidebar.caption(f"• {path}")
+    else:
+        sidebar.caption("ไม่มีไฟล์เปลี่ยนแปลงใน allowlist (ข้อมูลเป็นปัจจุบันแล้ว)")
+    if step == 1:
+        if sidebar.button("ยืนยันขั้นที่ 1/2 — ตรวจสอบรายการไฟล์", key="push_online_confirm_1"):
+            st.session_state[_PUSH_ONLINE_STATE_KEY] = 2
+            step = 2
+        elif sidebar.button("ยกเลิก", key="push_online_cancel_1"):
+            st.session_state[_PUSH_ONLINE_STATE_KEY] = 0
+            return
+    if step == 2:
+        sidebar.warning(
+            "ยืนยันอีกครั้ง: ระบบจะรัน PRAGMA wal_checkpoint(TRUNCATE) + "
+            "PRAGMA integrity_check แล้ว commit/push เฉพาะ data/stock_analysis.db "
+            "และ data/logos/*.png (ไม่รวม src/ หรือ tests/)"
+        )
+        if sidebar.button("ยืนยันขั้นที่ 2/2 — Push Online จริง", key="push_online_confirm_2"):
+            result = push_online_perform(root)
+            st.session_state[_PUSH_ONLINE_RESULT_KEY] = result
+            st.session_state[_PUSH_ONLINE_STATE_KEY] = 0
+            if result.get("ok"):
+                sidebar.success(result.get("message") or "Push Online สำเร็จ")
+            else:
+                sidebar.warning(result.get("message") or "Push Online ไม่สำเร็จ")
+        elif sidebar.button("ยกเลิก", key="push_online_cancel_2"):
+            st.session_state[_PUSH_ONLINE_STATE_KEY] = 0
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+
+
+def _read_only_db_ready() -> bool:
+    """True when the DB file exists and PRAGMA user_version == SCHEMA_VERSION."""
+    try:
+        db_path = Path(DEFAULT_DB_PATH)
+        if not db_path.is_file():
+            return False
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            row = conn.execute("PRAGMA user_version").fetchone()
+            return bool(row and int(row[0]) == SCHEMA_VERSION)
+        finally:
+            conn.close()
+    except Exception:
+        return False
 
 
 def main() -> None:
     st.set_page_config(page_title="Stock Analysis Platform", layout="wide")
     # R5.8: inject per-theme CSS variables first, then the global var-driven CSS
     st.markdown(css_vars(_theme_name()) + _GLOBAL_DARK_CSS, unsafe_allow_html=True)
-    init_db()
+    if not (is_read_only() and _read_only_db_ready()):
+        init_db()
     query_ticker = consume_ticker_query_param()
     auto_refresh_macro_indicators_once()
     auto_refresh_yahoo_portfolio_once()
@@ -14622,8 +15124,11 @@ def main() -> None:
         "Navigation", nav_options, key="navigation_page"
     )
     st.sidebar.caption("ข้อมูลจาก SEC EDGAR + yfinance + FRED · local SQLite")
+    st.sidebar.caption(push_online_last_update_text())
     if is_read_only():
         st.sidebar.caption("🔒 Read-Only mode — ปิดการเขียน DB/ไฟล์ และ auto refresh")
+    else:
+        render_push_online_sidebar()
     if page == "Market Overview":
         render_market_overview()
     elif page == "Stock Analysis":

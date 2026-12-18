@@ -66,9 +66,16 @@ def test_batch_yahoo_chunks_default_50_and_scales(tmp_path, monkeypatch):
         download_calls.append(selected)
         return _make_batch_frame(selected)
 
-    def _fake_ticker_factory(*args, **kwargs):
-        raise AssertionError("include_dividends=False must not call Ticker")
+    detail_calls = []
 
+    def _fake_details(ticker, include_dividends):
+        detail_calls.append((ticker, bool(include_dividends)))
+        return ticker, {"marketCap": 1_000_000_000.0, "sharesOutstanding": 1000.0}, None
+
+    def _fake_ticker_factory(*args, **kwargs):
+        raise AssertionError("details must be fetched via _fetch_portfolio_ticker_details")
+
+    monkeypatch.setattr(ingestor, "_fetch_portfolio_ticker_details", _fake_details)
     monkeypatch.setattr(ingestor.yf, "download", _fake_download)
     monkeypatch.setattr(ingestor.yf, "Ticker", _fake_ticker_factory)
     stats = ingestor.refresh_yahoo_portfolio_batch(
@@ -79,11 +86,136 @@ def test_batch_yahoo_chunks_default_50_and_scales(tmp_path, monkeypatch):
     assert stats["rows"] == 120
     assert stats["dividend_rows"] == 0
     assert stats["errors"] == [] or not any("no price history" in e for e in stats["errors"])
+    # New price_date rows with no existing fundamentals -> details fetched (flag False)
+    assert sorted(t for t, _ in detail_calls) == sorted(tickers)
+    assert all(flag is False for _, flag in detail_calls)
     conn = database.get_connection(db_path)
     try:
         assert conn.execute(
             "SELECT COUNT(*) FROM market_daily WHERE ticker LIKE 'T%'"
         ).fetchone()[0] == 120
+        assert conn.execute(
+            "SELECT COUNT(*) FROM market_daily WHERE ticker LIKE 'T%'"
+            " AND market_cap_usd IS NOT NULL AND fetch_status='OK'"
+        ).fetchone()[0] == 120
+    finally:
+        conn.close()
+
+
+def test_hourly_price_only_skips_details_when_existing_target_row_has_fundamentals(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "hourly_complete.db"
+    monkeypatch.setattr(database, "DEFAULT_DB_PATH", db_path)
+    monkeypatch.setattr(database, "DATA_DIR", tmp_path)
+    database.init_db(db_path)
+    tickers = ["FULL1", "FULL2"]
+    conn = database.get_connection(db_path)
+    try:
+        conn.executemany(
+            "INSERT INTO companies(ticker,cik,company_name,security_type,reporting_currency)"
+            " VALUES (?,?,?,?,?)",
+            [(t, f"{i:010d}", f"Full {i}", "US", "USD") for i, t in enumerate(tickers)],
+        )
+        conn.executemany(
+            "INSERT INTO market_daily(ticker,price_date,close_price_local,close_price_usd,"
+            "market_cap_usd,beta,shares_outstanding,forward_eps_usd,growth_estimate,"
+            "source,fetch_status,fetched_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            [(t, "2026-12-12", 100.5, 100.5, 102500.0, 1.1, 1000.0, 5.0, 0.1,
+              "yfinance", "OK", "2026-12-18T00:00:00.000Z") for t in tickers],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    monkeypatch.setattr(
+        ingestor.yf, "download",
+        lambda *a, **k: _make_batch_frame(list(k.get("tickers") or (a[0] if a else []))),
+    )
+
+    def _must_not_fetch(*args, **kwargs):
+        raise AssertionError("details must not be fetched for complete same-date rows")
+
+    monkeypatch.setattr(ingestor, "_fetch_portfolio_ticker_details", _must_not_fetch)
+    stats = ingestor.refresh_yahoo_portfolio_batch(tickers, include_dividends=False)
+    assert stats["rows"] == 2 and stats["details_tickers"] == []
+    conn = database.get_connection(db_path)
+    try:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT ticker, close_price_usd, market_cap_usd, beta, fetch_status,"
+            " quality_notes FROM market_daily WHERE price_date='2026-12-12' ORDER BY ticker"
+        ).fetchall()]
+        assert all(r["market_cap_usd"] == 102500.0 and r["beta"] == 1.1 for r in rows)
+        assert all(r["fetch_status"] == "OK" and r["quality_notes"] is None for r in rows)
+        assert all(r["close_price_usd"] != 100.5 for r in rows)
+    finally:
+        conn.close()
+
+
+def test_hourly_price_only_fetches_details_for_new_or_null_market_cap_rows(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "hourly_partial.db"
+    monkeypatch.setattr(database, "DEFAULT_DB_PATH", db_path)
+    monkeypatch.setattr(database, "DATA_DIR", tmp_path)
+    database.init_db(db_path)
+    tickers = ["NEW1", "NUL1", "FULL1", "EMPTY1"]
+    conn = database.get_connection(db_path)
+    try:
+        conn.executemany(
+            "INSERT INTO companies(ticker,cik,company_name,security_type,reporting_currency)"
+            " VALUES (?,?,?,?,?)",
+            [(t, f"{i:010d}", f"T {i}", "US", "USD") for i, t in enumerate(tickers)],
+        )
+        conn.execute(
+            "INSERT INTO market_daily(ticker,price_date,close_price_local,close_price_usd,"
+            "market_cap_usd,beta,shares_outstanding,forward_eps_usd,growth_estimate,"
+            "source,fetch_status,fetched_at) VALUES ('NUL1','2026-12-12',100.5,100.5,"
+            "NULL,NULL,NULL,NULL,NULL,'yfinance','PARTIAL','2026-12-18T00:00:00.000Z')"
+        )
+        conn.execute(
+            "INSERT INTO market_daily(ticker,price_date,close_price_local,close_price_usd,"
+            "market_cap_usd,beta,shares_outstanding,forward_eps_usd,growth_estimate,"
+            "source,fetch_status,fetched_at) VALUES ('FULL1','2026-12-12',100.5,100.5,"
+            "102500.0,1.1,1000.0,5.0,0.1,'yfinance','OK','2026-12-18T00:00:00.000Z')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    monkeypatch.setattr(
+        ingestor.yf, "download",
+        lambda *a, **k: _make_batch_frame(list(k.get("tickers") or (a[0] if a else []))),
+    )
+    detail_calls = []
+
+    def _fake_details(ticker, include_dividends):
+        detail_calls.append((ticker, bool(include_dividends)))
+        if ticker == "EMPTY1":
+            return ticker, {}, None
+        prices = {"NEW1": 102.5, "NUL1": 103.5}
+        return ticker, {"marketCap": prices[ticker] * 1000.0, "beta": 2.0,
+                        "sharesOutstanding": 1000.0, "forwardEps": 3.0,
+                        "earningsGrowth": 0.2}, None
+
+    monkeypatch.setattr(ingestor, "_fetch_portfolio_ticker_details", _fake_details)
+    stats = ingestor.refresh_yahoo_portfolio_batch(tickers, include_dividends=False)
+    assert stats["rows"] == 4
+    assert sorted(t for t, _ in detail_calls) == ["EMPTY1", "NEW1", "NUL1"]
+    assert all(flag is False for _, flag in detail_calls)
+    assert "FULL1" not in [t for t, _ in detail_calls]
+    conn = database.get_connection(db_path)
+    try:
+        rows = {r["ticker"]: dict(r) for r in conn.execute(
+            "SELECT ticker, market_cap_usd, beta, fetch_status, quality_notes"
+            " FROM market_daily WHERE price_date='2026-12-12'"
+        ).fetchall()}
+        assert rows["NEW1"]["market_cap_usd"] == 102500.0 and rows["NEW1"]["fetch_status"] == "OK"
+        assert rows["NUL1"]["market_cap_usd"] == 103500.0 and rows["NUL1"]["beta"] == 2.0
+        assert rows["NUL1"]["fetch_status"] == "OK" and rows["NUL1"]["quality_notes"] is None
+        assert rows["FULL1"]["market_cap_usd"] == 102500.0 and rows["FULL1"]["fetch_status"] == "OK"
+        # No info and no existing fundamentals -> must NOT be OK; PARTIAL + quality note
+        assert rows["EMPTY1"]["market_cap_usd"] is None
+        assert rows["EMPTY1"]["fetch_status"] == "PARTIAL"
+        assert rows["EMPTY1"]["quality_notes"] == "info empty"
     finally:
         conn.close()
 

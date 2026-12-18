@@ -6143,14 +6143,48 @@ def refresh_yahoo_portfolio_batch(
                 stats["errors"].append(f"{ticker}: no price history")
                 continue
             prepared_histories[ticker] = hist
+    # When include_dividends=False (hourly price-only), per-ticker .info details
+    # are fetched only for tickers whose target price_date row is missing or has
+    # NULL market_cap_usd (never write NULL fundamentals into a new/partial row).
     details: dict[str, tuple[dict, object]] = {}
+    target_has_fundamentals: dict[str, bool] = {}
+    if prepared_histories:
+        check_conn = get_connection()
+        try:
+            for ticker, hist in prepared_histories.items():
+                closes = (
+                    hist["Close"].dropna()
+                    if "Close" in hist.columns else pd.Series(dtype=float)
+                )
+                if len(closes) == 0:
+                    target_has_fundamentals[ticker] = False
+                    continue
+                target_date = _as_date(closes.index[-1]) or date.today()
+                row = check_conn.execute(
+                    "SELECT market_cap_usd FROM market_daily"
+                    " WHERE ticker=? AND price_date=?",
+                    (ticker, target_date.isoformat()),
+                ).fetchone()
+                target_has_fundamentals[ticker] = bool(
+                    row is not None and row[0] is not None
+                )
+        finally:
+            check_conn.close()
     if include_dividends and prepared_histories:
         worker_tickers = list(prepared_histories.keys())
+    else:
+        worker_tickers = [
+            ticker for ticker in prepared_histories
+            if not target_has_fundamentals.get(ticker, False)
+        ]
+    stats["details_tickers"] = list(worker_tickers)
+    if worker_tickers:
         try:
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = [
                     executor.submit(
-                        _fetch_portfolio_ticker_details, ticker, True
+                        _fetch_portfolio_ticker_details, ticker,
+                        bool(include_dividends)
                     )
                     for ticker in worker_tickers
                 ]
@@ -6177,8 +6211,11 @@ def refresh_yahoo_portfolio_batch(
         price = float(closes.iloc[-1])
         info = {}
         dividends = None
-        if include_dividends:
+        if ticker in details:
             info, dividends = details.get(ticker, ({}, None))
+        has_target_fundamentals = bool(
+            target_has_fundamentals.get(ticker, False) or info
+        )
         ex_date = _yahoo_timestamp_date(info.get("exDividendDate"))
         if ex_date is not None and not (1990 <= ex_date.year <= today.year + 2):
             ex_date = None
@@ -6202,8 +6239,8 @@ def refresh_yahoo_portfolio_batch(
             "yahoo_ex_dividend_date": ex_date.isoformat() if ex_date else None,
             **_compute_technical_indicators(hist),
             "source": "yfinance",
-            "fetch_status": "OK" if (info or not include_dividends) else "PARTIAL",
-            "quality_notes": None if (info or not include_dividends) else "info empty",
+            "fetch_status": "OK" if has_target_fundamentals else "PARTIAL",
+            "quality_notes": None if has_target_fundamentals else "info empty",
         })
         if include_dividends:
             close_points = _history_close_points(hist)

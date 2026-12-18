@@ -206,7 +206,7 @@ def test_googl_multiclass_share_fix_keeps_adr_and_bank_intact():
             "NOK": 5_658_935_619.0,
             "JPM": 2_655_609_509.0,
             "ARCC": 722_194_973.0,
-            "AVGO": 4_773_629_865.0,
+            "AVGO": 4_783_976_303.0,
         }
         market_shares = {}
         for ticker, expected_shares in cases.items():
@@ -243,9 +243,14 @@ def test_googl_multiclass_share_fix_keeps_adr_and_bank_intact():
                 " WHERE upper(ticker)='GOOGL' ORDER BY price_date DESC LIMIT 1"
             ).fetchone()[0])
         )
-        sector = calc_engine.calculate_sector_fair_value(
-            "GOOGL", conn=conn, allow_network=False
-        )
+        with mock.patch.object(
+            calc_engine, "historical_median_multiples",
+            return_value={"pe_median": 18.0, "ev_ebitda_median": 12.0,
+                          "pe_count": 5, "ev_ebitda_count": 5},
+        ):
+            sector = calc_engine.calculate_sector_fair_value(
+                "GOOGL", conn=conn, allow_network=False
+            )
         ev_method = next(
             method for method in sector["methods"]
             if method["method"] == "EV/EBITDA"

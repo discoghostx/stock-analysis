@@ -414,9 +414,13 @@ def main() -> int:
     check("valuation slider AVGO: unified DCF single-source (params ไม่เปลี่ยน dcf_value — UI read-only)",
           close(custom["dcf_value"], default["dcf_value"], tol=1e-9),
           (custom["dcf_value"], default["dcf_value"]))
-    expected_mos = (custom["dcf_value"] - custom["price"]) / custom["dcf_value"] * 100
+    expected_mos = (
+        (custom["dcf_value"] - custom["price"]) / custom["dcf_value"] * 100
+        if custom is not None and custom.get("dcf_value") not in (None, 0)
+        else None
+    )
     check("valuation slider AVGO: MOS ตรงสูตร",
-          close(custom["margin_of_safety"], expected_mos))
+          expected_mos is not None and close(custom["margin_of_safety"], expected_mos))
 
     sensitivity = app.build_dcf_sensitivity_matrix(
         app.cached_default_valuation("AVGO"), 10.0, 2.5, 9.0, 5
@@ -3506,6 +3510,7 @@ def main() -> int:
     auto_calls = []
     fetched_price_frame = frame.copy()
     old_skip_yahoo = os.environ.pop("STOCK_APP_SKIP_YAHOO_SNAPSHOT", None)
+    old_skip_price = os.environ.pop("STOCK_APP_SKIP_PRICE_HISTORY", None)
     old_skip_chart = os.environ.pop("STOCK_APP_SKIP_PRICE_CHART", None)
     try:
         app.load_ohlcv = lambda ticker, tf: (
@@ -3518,7 +3523,7 @@ def main() -> int:
         calls_after_same_tf = list(auto_calls)
         app.get_price_history_for_chart("AVGO", "1W", state=auto_state)
         calls_after_tf_switch = list(auto_calls)
-        os.environ["STOCK_APP_SKIP_YAHOO_SNAPSHOT"] = "1"
+        os.environ["STOCK_APP_SKIP_PRICE_HISTORY"] = "1"
         skip_state = {}
         skipped_auto = app.get_price_history_for_chart("AVGO", "1D", state=skip_state)
         calls_after_skip = list(auto_calls)
@@ -3528,6 +3533,10 @@ def main() -> int:
             os.environ["STOCK_APP_SKIP_YAHOO_SNAPSHOT"] = old_skip_yahoo
         else:
             os.environ.pop("STOCK_APP_SKIP_YAHOO_SNAPSHOT", None)
+        if old_skip_price is not None:
+            os.environ["STOCK_APP_SKIP_PRICE_HISTORY"] = old_skip_price
+        else:
+            os.environ.pop("STOCK_APP_SKIP_PRICE_HISTORY", None)
         if old_skip_chart is not None:
             os.environ["STOCK_APP_SKIP_PRICE_CHART"] = old_skip_chart
         else:
@@ -3745,8 +3754,11 @@ def main() -> int:
                    len(at.get("plotly_chart")),
                    [(item.label, list(item.options), item.value)
                     for item in at.radio])))
-        check("Market Overview: แสดง ranking top-10 (ตารางยังอยู่ที่หน้านี้ตาม design ปัจจุบัน)",
-              len(at.dataframe) >= 1, str(len(at.dataframe)))
+        check("Market Overview: ไม่แสดงตารางสถานะหลักของหุ้น (Core TTM) แล้ว",
+              len(at.dataframe) == 0
+              and not any("สถานะหลักของหุ้น (Core TTM)" in str(getattr(item, "value", ""))
+                          for item in at.subheader),
+              str((len(at.dataframe), [getattr(item, "value", "") for item in at.subheader])))
         check("Market Overview: ไม่มีปุ่ม Refresh Macro / Check Updates (auto-refresh แทน)",
               not any("Refresh Macro" in item.label for item in at.button)
               and not any("Check Updates" in item.label or "เช็กงบใหม่จาก SEC" in item.label
@@ -4930,10 +4942,10 @@ def main() -> int:
               and {"1. DCF Fair Value (Base)", "2. Sector/Relative Fair Value",
                    "3. Graham Fair Value"} <= set(metric_labels),
               str(metric_labels))
-        check("Valuation: Sector แสดง Historical median/Fallback",
+        check("Valuation: Sector แสดง Historical median หรือ N/A (ไม่มี fallback 12/9.5/18x)",
               any(("Historical median" in str(item.value)
-                   or "Fallback" in str(item.value))
-                  and "x" in str(item.value) for item in at.caption),
+                   or "N/A — 5Y historical median unavailable" in str(item.value))
+                  for item in at.caption),
               str([item.value for item in at.caption][:12]))
         check("Valuation: EV/EBITDA reference EBITDA + D&A USD",
               any("Company-level EBITDA (USD): $63.50B" in value
@@ -4984,7 +4996,7 @@ def main() -> int:
               str((metric_text(at, "Historical EPS CAGR (3Y)"),
                    metric_text(at, "Historical EPS CAGR (5Y)"))))
         check("Valuation: Market Growth Reference block",
-              metric_text(at, "Yahoo Finance Earnings Growth") == "84.6%"
+              metric_text(at, "Yahoo Finance Earnings Growth") == "84.5%"
               and any("Market Growth Reference" in str(item.value)
                       for item in at.caption)
               and not any("Market Growth Reference" in value
@@ -6619,20 +6631,45 @@ def main() -> int:
     app._load_market_heatmap_data_cached.clear()
     with mock.patch.object(app.yf, "Ticker", side_effect=RuntimeError("network down")):
         failed_heat_items = app.load_market_heatmap_data(
-            tickers=["AVGO", "PM"], allow_network=True
+            tickers=["AVGO", "PM", "ZZZNOPE"], allow_network=True
         )
     failed_fig = app.build_market_heatmap_figure(failed_heat_items, "1D")
-    check("Heatmap data: failed yfinance calls return safe display-only fallbacks without crashing",
-          len(failed_heat_items) == 2
-          and all(item["sector"] == "Other" and item["industry"] == "General"
-                  and float(item["market_cap"]) == 1.0
-                  and item["price"] is None
-                  and all(abs(float(v)) < 1e-9 for v in item["returns"].values())
-                  for item in failed_heat_items)
-          and failed_fig is not None
-          and failed_fig.data[0].type == "treemap"
-          and "AVGO" in list(failed_fig.data[0].labels),
-          str(failed_heat_items))
+    _fail_trace = failed_fig.data[0] if failed_fig is not None else None
+    _fail_labels = list(getattr(_fail_trace, "labels", ()))
+    _fail_texts = list(getattr(_fail_trace, "text", ()))
+    _fail_custom = list(getattr(_fail_trace, "customdata", ()))
+    _avgo_fb = next((it for it in failed_heat_items if it.get("ticker") == "AVGO"), {})
+    _pm_fb = next((it for it in failed_heat_items if it.get("ticker") == "PM"), {})
+    _none_fb = next((it for it in failed_heat_items if it.get("ticker") == "ZZZNOPE"), {})
+    _avgo_custom = next((c for c in _fail_custom
+                         if isinstance(c, (list, tuple)) and c and c[0] == "AVGO"), [])
+    _none_custom = next((c for c in _fail_custom
+                         if isinstance(c, (list, tuple)) and c and c[0] == "ZZZNOPE"), [])
+    check("Heatmap data: failed yfinance → read-only SQLite snapshot fallback + missing fields --/N/A (no crash)",
+          len(failed_heat_items) == 3
+          and _avgo_fb.get("source") == "sqlite_snapshot"
+          and _avgo_fb.get("sector") != "Other" and _avgo_fb.get("industry") != "General"
+          and _avgo_fb.get("price") is not None
+          and _avgo_fb.get("market_cap") is not None
+          and float(_avgo_fb["market_cap"]) > 1
+          and _avgo_fb.get("returns", {}).get("1D") is not None
+          and _avgo_fb.get("returns", {}).get("5D") is None
+          and _avgo_fb.get("returns", {}).get("1M") is None
+          and _avgo_fb.get("returns", {}).get("YTD") is None
+          and "fetched" in str(_avgo_fb.get("as_of"))
+          and _pm_fb.get("source") == "sqlite_snapshot"
+          and _none_fb.get("source") == "unavailable"
+          and _none_fb.get("market_cap") is None and _none_fb.get("price") is None
+          and all(v is None for v in _none_fb.get("returns", {}).values())
+          and failed_fig is not None and failed_fig.data[0].type == "treemap"
+          and "AVGO" in _fail_labels and "ZZZNOPE" in _fail_labels
+          and "sqlite_snapshot" in str(_avgo_custom)
+          and any("<b>ZZZNOPE</b><br>N/A" == text for text in _fail_texts)
+          and _none_custom[3] == "--" and _none_custom[4] == "N/A"
+          and _none_custom[5] == "--"
+          and "Source:" in str(failed_fig.data[0].hovertemplate)
+          and "As Of:" in str(failed_fig.data[0].hovertemplate),
+          str((_avgo_fb, _none_fb, _avgo_custom, _none_custom)))
     app._load_market_heatmap_data_cached.clear()
     class _HeatTickerMock:
         def __init__(self, ticker):
@@ -7575,6 +7612,50 @@ def main() -> int:
         os.environ.pop("STOCK_APP_SKIP_NEWS", None)
         os.environ["STOCK_APP_READ_ONLY"] = "1"
 
+        # Ticker strip: RO must NOT disable live Yahoo (RAM-only cache); only an
+        # explicit STOCK_APP_SKIP_MARKET_TICKER_STRIP=1 disables network.
+        _strip_calls = []
+        _orig_cached_groups = app._load_market_ticker_groups_cached
+
+        def _capture_groups(allow_network=True):
+            _strip_calls.append(bool(allow_network))
+            return []
+
+        app._load_market_ticker_groups_cached = _capture_groups
+        try:
+            app.load_market_ticker_groups()
+            os.environ["STOCK_APP_SKIP_MARKET_TICKER_STRIP"] = "1"
+            app.load_market_ticker_groups()
+        finally:
+            app._load_market_ticker_groups_cached = _orig_cached_groups
+            os.environ.pop("STOCK_APP_SKIP_MARKET_TICKER_STRIP", None)
+        check("R6.0: RO ไม่ปิด network ticker strip (allow_network=True) แต่ STOCK_APP_SKIP_MARKET_TICKER_STRIP=1 ปิดได้",
+              app.skip_enabled("STOCK_APP_SKIP_MARKET_TICKER_STRIP") is True
+              and _strip_calls == [True, False],
+              str(_strip_calls))
+
+        # Heatmap: RO must NOT disable live Yahoo (RAM-only cache); only an
+        # explicit STOCK_APP_SKIP_MARKET_HEATMAP=1 disables network.
+        _heat_calls = []
+        _orig_cached_heat = app._load_market_heatmap_data_cached
+
+        def _capture_heat(tickers, allow_network=True):
+            _heat_calls.append(bool(allow_network))
+            return []
+
+        app._load_market_heatmap_data_cached = _capture_heat
+        try:
+            app.load_market_heatmap_data(tickers=["AAPL"])
+            os.environ["STOCK_APP_SKIP_MARKET_HEATMAP"] = "1"
+            app.load_market_heatmap_data(tickers=["AAPL"])
+        finally:
+            app._load_market_heatmap_data_cached = _orig_cached_heat
+            os.environ.pop("STOCK_APP_SKIP_MARKET_HEATMAP", None)
+        check("R6.0: RO ไม่ปิด network heatmap (allow_network=True) แต่ STOCK_APP_SKIP_MARKET_HEATMAP=1 ปิดได้",
+              app.skip_enabled("STOCK_APP_SKIP_MARKET_HEATMAP") is True
+              and _heat_calls == [True, False],
+              str(_heat_calls))
+
         # Handler guards: direct calls must not write DB / .env in read-only mode
         app._save_env_value("STOCK_APP_RO_TEST_KEY", "x")
         _ro_stats, _ro_market = app.ingest_ticker("AAPL", force_refresh=True)
@@ -7587,6 +7668,13 @@ def main() -> int:
 
         try:
             from streamlit.testing.v1 import AppTest as _RoAppTest
+            # Explicit skips keep this AppTest offline/deterministic; live RO
+            # ticker-strip / heatmap / price-history network are covered separately
+            # (app.load_market_ticker_groups / load_market_heatmap_data /
+            # tests/test_stock_analysis_readonly_fetch.py).
+            os.environ["STOCK_APP_SKIP_MARKET_TICKER_STRIP"] = "1"
+            os.environ["STOCK_APP_SKIP_MARKET_HEATMAP"] = "1"
+            os.environ["STOCK_APP_SKIP_PRICE_HISTORY"] = "1"
             _ro_at = _RoAppTest.from_file(str(ROOT / "src" / "app.py"),
                                           default_timeout=150)
             _ro_at.run()
@@ -7594,10 +7682,13 @@ def main() -> int:
             _ro_caption_texts = [
                 str(c.value) for c in list(_ro_at.caption) + list(_ro_at.sidebar.caption)
             ]
-            check("R6.0: Read-Only → Market Overview รันผ่าน 0 exceptions + sidebar caption",
+            check("R6.0: Read-Only → Market Overview 0 exceptions + sidebar caption + ไม่มีสถานะหลักของหุ้น (Core TTM)",
                   not _ro_exc_overview
-                  and any("Read-Only mode" in t for t in _ro_caption_texts),
-                  str(_ro_exc_overview[:2]))
+                  and any("Read-Only mode" in t for t in _ro_caption_texts)
+                  and not any("สถานะหลักของหุ้น (Core TTM)" in str(getattr(item, "value", ""))
+                              for item in _ro_at.subheader)
+                  and len(_ro_at.dataframe) == 0,
+                  str(_ro_exc_overview[:2]) + " | df=" + str(len(_ro_at.dataframe)))
             _ro_at.sidebar.radio[0].set_value("Stock Analysis").run()
             _ro_at.selectbox[0].set_value("AAPL").run()
             _ro_exc_stock = [str(e.value)[:160] for e in _ro_at.exception]

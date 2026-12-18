@@ -823,6 +823,15 @@ def init_db(db_path: str | Path | None = None) -> Path:
     path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
     conn = get_connection(path)
     try:
+        version_row = conn.execute("PRAGMA user_version").fetchone()
+        current_version = (
+            int(version_row[0]) if version_row and version_row[0] is not None else 0
+        )
+        if current_version == SCHEMA_VERSION:
+            # Already on the current schema version: do not rewrite
+            # PRAGMA user_version or commit again (avoids a DB sha change on
+            # read-only/startup when schema & migrations are unchanged).
+            return path
         conn.executescript(SCHEMA_SQL)
         _migrate_sec_filings_form_constraint(conn)
         _migrate_capital_model_constraint(conn)

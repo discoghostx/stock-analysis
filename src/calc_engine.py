@@ -1798,6 +1798,10 @@ def _dcf_fair_value_impl(conn, ticker: str, valuation, company=None,
 
 _PRICE_HISTORY_CACHE: dict[str, dict[str, float]] = {}
 
+# Same 90s timeout as ingestor.HTTP_TIMEOUT_SECONDS (computer-side bound).
+# Single attempt only — no retry loop on 429/rate limits.
+PRICE_HISTORY_TIMEOUT_SECONDS = 90
+
 
 def _historical_price_series(conn, ticker: str, allow_network: bool = True) -> dict[str, float]:
     """Load historical closes from price_history if present, else yfinance."""
@@ -1822,10 +1826,19 @@ def _historical_price_series(conn, ticker: str, allow_network: bool = True) -> d
             ):
                 if row[1] is not None:
                     series[str(row[0])[:10]] = float(row[1])
-    if not series and allow_network and not skip_enabled("STOCK_APP_SKIP_PRICE_HISTORY"):
+    # Explicit skip only: STOCK_APP_READ_ONLY=1 must NOT block this display-only
+    # fetch; STOCK_APP_SKIP_PRICE_HISTORY=1 disables network directly.
+    if (
+        not series
+        and allow_network
+        and os.environ.get("STOCK_APP_SKIP_PRICE_HISTORY", "").strip() != "1"
+    ):
         try:
             import yfinance as yf
-            history = yf.Ticker(ticker).history(period="5y", auto_adjust=False)
+            history = yf.Ticker(ticker).history(
+                period="5y", auto_adjust=False,
+                timeout=PRICE_HISTORY_TIMEOUT_SECONDS,
+            )
             for index, row in history.iterrows():
                 close = row.get("Close")
                 if close is not None and not pd.isna(close):
@@ -1962,33 +1975,58 @@ def calculate_sector_fair_value(ticker: str, conn=None,
         methods = []
         primary = None
         primary_name = None
+        reason = None
         if model in {"asset_light", "asset_heavy"}:
             hist = historical_median_multiples(conn, ticker, 5, allow_network=allow_network)
-            fallback_ev = 12.0 if model == "asset_light" else 9.5
-            ev_multiple = hist["ev_ebitda_median"] or fallback_ev
-            pe_multiple = hist["pe_median"] or 18.0
-            ev_source = ("Historical median" if hist["ev_ebitda_median"] is not None
-                         else "Fallback group multiple")
-            pe_source = ("Historical median" if hist["pe_median"] is not None
-                         else "Fallback 18x")
-            ev_value = ev_ebitda_equity_value(
-                valuation.ebitda, ev_multiple, valuation.net_debt, valuation.shares
+            ev_multiple = hist.get("ev_ebitda_median")
+            pe_multiple = hist.get("pe_median")
+            ev_value = (
+                ev_ebitda_equity_value(
+                    valuation.ebitda, ev_multiple, valuation.net_debt, valuation.shares
+                )
+                if ev_multiple is not None else None
             )
-            pe_value = (valuation.ttm_eps * pe_multiple
-                        if valuation.ttm_eps is not None and valuation.ttm_eps > 0 else None)
+            pe_value = (
+                valuation.ttm_eps * pe_multiple
+                if pe_multiple is not None
+                and valuation.ttm_eps is not None and valuation.ttm_eps > 0
+                else None
+            )
+            ev_reason = None
+            if ev_multiple is None:
+                ev_reason = "NO_5Y_PRICE_HISTORY_OR_MEDIAN"
+            elif ev_value is None:
+                ev_reason = "EV_INPUT_MISSING"
+            pe_reason = None
+            if pe_multiple is None:
+                pe_reason = "NO_5Y_PRICE_HISTORY_OR_MEDIAN"
+            elif pe_value is None:
+                pe_reason = "EPS_MISSING_OR_NONPOSITIVE"
             methods = [
                 {"method": "EV/EBITDA", "fair_value": ev_value,
-                 "multiple": ev_multiple, "basis": f"{ev_multiple:.2f}x EBITDA",
-                 "multiple_source": ev_source,
-                 "history_count": hist["ev_ebitda_count"],
+                 "multiple": ev_multiple,
+                 "basis": (f"{ev_multiple:.2f}x EBITDA" if ev_multiple is not None
+                           else "N/A — 5Y historical median unavailable"),
+                 "multiple_source": ("Historical median" if ev_multiple is not None
+                                     else ev_reason),
+                 "reason": ev_reason,
+                 "history_count": hist.get("ev_ebitda_count", 0),
                  "ebitda": valuation.ebitda,
                  "depreciation_amortization": valuation.depreciation_amortization},
                 {"method": "Trailing P/E (vs Historical Median)", "fair_value": pe_value,
-                 "multiple": pe_multiple, "basis": f"{pe_multiple:.2f}x EPS",
-                 "multiple_source": pe_source,
-                 "history_count": hist["pe_count"]},
+                 "multiple": pe_multiple,
+                 "basis": (f"{pe_multiple:.2f}x EPS" if pe_multiple is not None
+                           else "N/A — 5Y historical median unavailable"),
+                 "multiple_source": ("Historical median" if pe_multiple is not None
+                                     else pe_reason),
+                 "reason": pe_reason,
+                 "history_count": hist.get("pe_count", 0)},
             ]
             primary, primary_name = ev_value or pe_value, "EV/EBITDA"
+            if primary is None:
+                reason = ("NO_5Y_PRICE_HISTORY_OR_MEDIAN"
+                          if ev_multiple is None and pe_multiple is None
+                          else "SECTOR_FAIR_VALUE_INPUTS_MISSING")
         elif model in {"bank", "insurance"}:
             coe = float((valuation.group_assumptions or {}).get("cost_of_equity_pct") or 10.0)
             growth = float((valuation.group_assumptions or {}).get("growth_pct") or 2.5)
@@ -2048,7 +2086,7 @@ def calculate_sector_fair_value(ticker: str, conn=None,
             primary, primary_name = ev_value or pe_value, "EV/EBITDA"
         return {"ticker": ticker, "capital_model": model,
                 "methods": methods, "primary_method": primary_name,
-                "fair_value": primary}
+                "fair_value": primary, "reason": reason}
     finally:
         if owns_conn:
             conn.close()
